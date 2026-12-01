@@ -1,6 +1,6 @@
 # Agent 365 MCP Server Evaluation Pipeline — Setup Instructions for AI Agents
 
-> **SCOPE — THIS FILE ONLY:** This file covers setting up the workstation and running the Agent 365 evaluation pipeline against an MCP server (`a365 develop-mcp evaluate`). It does **NOT** cover provisioning an agent (`a365 setup`), deploying code (`a365 deploy`), or adding observability. If the user asked to set up their agent for Agent 365, close this file and open `a365-setup-instructions.md` instead.
+> **SCOPE — THIS FILE ONLY:** This file covers setting up the workstation and running the Agent 365 evaluation pipeline against an MCP server (`a365 develop-mcp evaluate`). It does **NOT** cover provisioning an agent (`a365 setup`), deploying code, or adding observability. If the user asked to set up their agent for Agent 365, close this file and open `a365-setup-instructions.md` instead.
 
 ---
 
@@ -81,16 +81,17 @@ The Agent 365 CLI is a .NET global tool. Verify install + version:
 a365 --version
 ```
 
-- If the CLI is not installed: run `dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli --prerelease`
-- If installed but outdated: run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease`
+- If the CLI is not installed: run `dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli`
+- If installed but outdated: run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli`
+- To use a preview build instead of the stable release, append `--prerelease` to either command.
 
 ### Verify .NET is available
 
 ```bash
-dotnet --version
+dotnet --list-runtimes
 ```
 
-Confirm .NET 10.0 or later. If not installed, instruct the user to install .NET 10.0 from https://dotnet.microsoft.com/download.
+Confirm that `Microsoft.NETCore.App 10.x` (or a later major version) is listed; CLI 3.0 and later don't run on .NET 8 or .NET 9. If it's missing, instruct the user to install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime.
 
 ### Step 1 completion
 

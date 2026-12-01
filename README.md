@@ -17,7 +17,7 @@ The **Microsoft Agent 365 DevTools CLI** is a command-line interface tool design
 The Microsoft Agent 365 DevTools CLI can be used through the developer journey of an Agent 365 developer. The CLI provides the following commands:
 
 - **develop**: Manage MCP tool servers for agent development
-- **develop-mcp**: Manage MCP servers in Dataverse environments
+- **develop-mcp**: Manage MCP servers in Dataverse environments, register external MCP servers, grant agent identities access to them, and evaluate MCP tool schema quality
 - **setup**: Set up your Agent 365 environment by creating Azure resources, configuring permissions, and registering your agent blueprint for deployment
 - **publish**: Update agent manifest IDs and package the manifest for upload to the Microsoft 365 Admin Center. After uploading, hire your agent through Teams to complete onboarding.
 - **logs**: Export redacted CLI diagnostic logs safe to share with Microsoft support
@@ -37,29 +37,51 @@ This project is currently in active development. The CLI is being actively devel
 ### Prerequisites
 
 **System Requirements:**
-- **.NET 10.0 or higher**: The CLI requires the .NET 10.0 runtime or any newer version. [Download .NET](https://dotnet.microsoft.com/download)
+- **.NET 10 runtime or later**: CLI 3.0 and later run on the .NET 10 runtime or any newer version; they no longer run on .NET 8 or .NET 9. Installing a .NET tool also requires the .NET SDK, so install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime. Run `dotnet --list-runtimes` and look for `Microsoft.NETCore.App 10.x` or later to check what's installed.
 
-**Entra ID App Registration:**
+**Client app registration:**
 
-Before using the Agent365 CLI, you must create a custom Entra ID app registration with specific Microsoft Graph API permissions:
+The CLI signs in through a client application in your Microsoft Entra tenant. When `a365.config.json` specifies a `clientAppId`, the CLI uses that app. Otherwise, it uses the Microsoft-managed **Agent 365 CLI** enterprise application when it's available in your tenant, then falls back to a tenant-owned app named **Agent 365 CLI**.
+
+If you use a custom client app registration:
 
 1. **Custom Client App Registration**: Create an app in your Entra ID tenant
 2. **Required Permissions**: Configure **delegated** permissions (NOT Application) as defined in `AuthenticationConstants.RequiredClientAppPermissions` in the codebase
 3. **Admin Consent**: Grant admin consent for all permissions
 
-⚠️ **Important**: Use **Delegated** permissions (you sign in, CLI acts on your behalf), NOT Application permissions (for background services).
+**Important**: Use **Delegated** permissions (you sign in, CLI acts on your behalf), NOT Application permissions (for background services).
 
-📖 **Detailed Setup Guide**: [Custom Client App Registration](https://learn.microsoft.com/microsoft-agent-365/developer/custom-client-app-registration)
+**Detailed Setup Guide**: [Custom Client App Registration](https://learn.microsoft.com/microsoft-agent-365/developer/custom-client-app-registration)
 
 > **Why is this required?** The CLI needs elevated permissions to create and manage Agent Identity Blueprints in your tenant. You maintain control over which permissions are granted, and the app stays within your tenant's security boundaries.
 
-### Install the CLI
+### Install or update the CLI
 
-From NuGet (Production):
+The CLI is published to NuGet as the `Microsoft.Agents.A365.DevTools.Cli` .NET tool.
+
+Stable release:
 
 ```powershell
-dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+# Install
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli
+
+# Update an existing installation
+dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli
 ```
+
+Preview release (add `--prerelease`):
+
+```powershell
+# Install
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli --prerelease
+
+# Update an existing installation
+dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease
+```
+
+Run `a365 --version` to confirm the installed version.
+
+> **Upgrading from 2.x to 3.0?** Install the .NET 10 runtime first. CLI 3.0 doesn't start on a machine that only has .NET 8 or .NET 9. See [CHANGELOG.md](CHANGELOG.md) for all changes.
 
 ## Documentation
 

@@ -6,7 +6,9 @@ This workflow guides an AI agent through comprehensive integration testing of th
 **Test Type**: Integration Test with User Input  
 **Execution Mode**: Interactive (requires user participation)  
 **Duration**: Approximately 30-45 minutes  
-**Prerequisites**: Azure subscription, Entra ID admin access, custom client app with required permissions
+**Prerequisites**: Entra ID admin access, a client app with required permissions (or the Microsoft-managed Agent 365 CLI app), and the .NET 10 SDK
+
+> **CLI 2.0.0 and later:** The `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin` commands and the global `--config`/`-c` option were removed in version 2.0.0, and the CLI no longer creates or deploys to Azure App Service. Record Tests 2.3, 2.4, 3.2, 3.3, 5.2, 7.2, and all of Section 8 as SKIP. CLI 3.0 and later require the .NET 10 runtime or later.
 
 ---
 
@@ -15,9 +17,8 @@ This workflow guides an AI agent through comprehensive integration testing of th
 ### Prerequisites Checklist
 Before starting the workflow, verify:
 
-- [ ] Azure subscription is active and accessible
-- [ ] Azure CLI (`az`) is installed and authenticated: `az login`
-- [ ] .NET 10.0 SDK is installed: `dotnet --version`
+- [ ] Azure CLI (`az`) is installed and authenticated: `az login --allow-no-subscriptions`
+- [ ] .NET 10 SDK is installed (includes the runtime): `dotnet --list-runtimes` lists `Microsoft.NETCore.App 10.x` or later
 - [ ] Custom Entra ID client app is registered with required delegated permissions
 - [ ] Admin consent is granted for the custom client app
 - [ ] Test environment variables are ready:
@@ -49,8 +50,13 @@ Set-Location $testWorkspace
 
 #### Test 1.1: Install CLI from NuGet
 ```bash
-# Install the CLI
-dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+# Install the latest stable release
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli
+
+# Or, to test a preview build, add --prerelease
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli --prerelease
+
+# If the CLI is already installed, use 'dotnet tool update' with the same arguments
 
 # Expected: Successful installation message
 # Record: Installation succeeded (Yes/No)
@@ -119,7 +125,7 @@ a365 query-entra blueprint-scopes
 # Record: All required fields present (Yes/No)
 ```
 
-#### Test 2.3: Import Configuration from File
+#### Test 2.3: Import Configuration from File (SKIP: removed in CLI 2.0.0)
 ```bash
 # Create a test config file
 $testConfig = @{
@@ -143,7 +149,7 @@ a365 setup all --agent-name -c test-config.json
 # Record: Import succeeded (Yes/No)
 ```
 
-#### Test 2.4: Global Configuration
+#### Test 2.4: Global Configuration (SKIP: removed in CLI 2.0.0)
 ```bash
 # Create global configuration
 a365 setup all --agent-name --global
@@ -204,7 +210,7 @@ a365 setup requirements
 # Record: Any missing requirements
 ```
 
-#### Test 3.2: Create Infrastructure (Dry Run)
+#### Test 3.2: Create Infrastructure (Dry Run) (SKIP: removed in CLI 2.0.0)
 ```bash
 # Dry run infrastructure creation
 a365 setup infrastructure --dry-run
@@ -217,7 +223,7 @@ a365 setup infrastructure --dry-run
 # Record: Dry run successful (Yes/No)
 ```
 
-#### Test 3.3: Create Infrastructure (Actual)
+#### Test 3.3: Create Infrastructure (Actual) (SKIP: removed in CLI 2.0.0)
 ```bash
 # Create actual infrastructure
 a365 setup infrastructure
@@ -426,7 +432,7 @@ a365 setup all
 # Record: Time taken (approximate)
 ```
 
-#### Test 5.2: Setup All - Skip Infrastructure
+#### Test 5.2: Setup All - Skip Infrastructure (SKIP: removed in CLI 2.0.0)
 ```bash
 # Run setup skipping infrastructure (if it already exists)
 a365 setup all --skip-infrastructure
@@ -465,10 +471,9 @@ a365 develop list-configured
 #### Test 6.3: Add MCP Server
 ```bash
 # Add an MCP server (user should choose one from available list)
-a365 develop add
+a365 develop add-mcp-servers <server-name>
 
-# Follow prompts to select and configure MCP server
-# Expected: MCP server added to configuration
+# Expected: MCP server added to ToolingManifest.json
 # Record: MCP server added (Yes/No)
 # Record: Server name
 ```
@@ -476,7 +481,7 @@ a365 develop add
 #### Test 6.4: Get Token for MCP Authentication
 ```bash
 # Get authentication token for MCP
-a365 develop gettoken
+a365 develop get-token
 
 # Expected: Displays access token for MCP authentication
 # Record: Token retrieved (Yes/No)
@@ -484,10 +489,10 @@ a365 develop gettoken
 
 #### Test 6.5: Add MCP Permissions
 ```bash
-# Add permissions for MCP tools
-a365 develop addpermissions
+# Add MCP server API permissions to a custom client application
+a365 develop add-permissions
 
-# Expected: Permissions added to blueprint for MCP tools
+# Expected: Permissions added to the custom application for MCP tools
 # Record: Permissions added (Yes/No)
 ```
 
@@ -504,10 +509,9 @@ a365 develop start-mock-tooling-server
 #### Test 6.7: Remove MCP Server
 ```bash
 # Remove previously added MCP server
-a365 develop remove
+a365 develop remove-mcp-servers <server-name>
 
-# Follow prompts to select server to remove
-# Expected: MCP server removed from configuration
+# Expected: MCP server removed from ToolingManifest.json
 # Record: MCP server removed (Yes/No)
 ```
 
@@ -521,8 +525,9 @@ a365 develop remove
 
 #### Test 7.1: List Dataverse MCP Servers
 ```bash
-# List MCP servers in Dataverse environment
-a365 develop-mcp list
+# List Dataverse environments, then the MCP servers in one of them
+a365 develop-mcp list-environments
+a365 develop-mcp list-servers -e <environment-id>
 
 # Expected: Shows MCP servers deployed to Dataverse
 # Record: List displayed (Yes/No)
@@ -530,12 +535,10 @@ a365 develop-mcp list
 
 #### Test 7.2: Add Dataverse MCP Server
 ```bash
-# Add MCP server to Dataverse (if applicable)
-a365 develop-mcp add
+# SKIP: 'develop-mcp add' doesn't exist. To publish a server, use
+# 'a365 develop-mcp publish -e <environment-id> -s <server-name> --dry-run'.
 
-# Expected: MCP server registered in Dataverse
-# Record: Server added (Yes/No)
-# Note: May require Dataverse environment setup
+# Record: SKIP
 ```
 
 **Section 7 Status**: ✅ Pass | ❌ Fail  
@@ -543,7 +546,7 @@ a365 develop-mcp add
 
 ---
 
-### Section 8: Deployment Commands
+### Section 8: Deployment Commands (SKIP: removed in CLI 2.0.0)
 **Objective**: Test application deployment to Azure
 
 #### Test 8.1: Create Test Application
@@ -834,19 +837,19 @@ a365 setup blueprint
 az logout
 
 # Try to run command
-a365 setup infrastructure
+a365 setup blueprint
 
 # Expected: Clear error about authentication failure
 # Record: Error handled gracefully (Yes/No)
 
 # Re-authenticate
-az login
+az login --allow-no-subscriptions
 ```
 
 #### Test 12.4: Verbose Logging
 ```bash
 # Test verbose mode
-a365 deploy --verbose
+a365 setup blueprint --dry-run --verbose
 
 # Expected: Detailed debug logs shown
 # Record: Verbose logging works (Yes/No)
@@ -856,12 +859,12 @@ a365 deploy --verbose
 ```bash
 # Test help for each command
 a365 --help
-a365 query-entra --help
 a365 setup --help
-a365 deploy --help
 a365 publish --help
 a365 query-entra --help
 a365 develop --help
+a365 develop-mcp --help
+a365 logs --help
 a365 cleanup --help
 
 # Expected: Help text displayed for all commands

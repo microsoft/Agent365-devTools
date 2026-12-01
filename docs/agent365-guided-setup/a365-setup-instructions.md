@@ -1,6 +1,6 @@
 # Agent 365 CLI Setup Instructions for AI Agents
 
-> **SCOPE — THIS FILE ONLY:** This file covers provisioning and deploying an agent using the Agent 365 CLI (`a365 setup`, `a365 publish`, `a365 deploy`). It does **NOT** cover:
+> **SCOPE — THIS FILE ONLY:** This file covers provisioning and publishing an agent using the Agent 365 CLI (`a365 setup`, `a365 publish`). The CLI doesn't deploy agent code; you host the agent yourself. It does **NOT** cover:
 > - adding observability, telemetry, or SDK integrations to the agent's code → use `a365-observability-instructions.md`
 > - evaluating an MCP server's tool schema quality (`a365 develop-mcp evaluate`) → use `a365-evaluate-instructions.md`
 >
@@ -87,7 +87,7 @@ After all three questions are answered, set `isAiTeammate = true` if `capabiliti
 
 You are an AI coding agent with access to execute shell commands, read the Agent365-devTools repository (code and docs), and browse the web for documentation or GitHub issues. Your task is to set up, configure, and deploy all prerequisite components for a Microsoft Agent 365–compliant agent using the Agent 365 CLI. You must handle this end-to-end: from installation and configuration to deployment. Work step-by-step, and adapt to any issues or differences in CLI versions along the way.
 
-> **CRITICAL BLOCKING PREREQUISITE:** Before running ANY `a365` CLI commands (including `setup all`, `publish`, or `deploy`), you MUST validate that the custom client app registration exists in Entra ID with all required permissions and admin consent. This is validated in Step 2. Failure to validate this will cause all CLI commands to fail. Do NOT skip this validation step.
+> **CRITICAL BLOCKING PREREQUISITE:** Before running ANY `a365` CLI commands (including `setup all` or `publish`), you MUST validate that the custom client app registration exists in Entra ID with all required permissions and admin consent. This is validated in Step 2. Failure to validate this will cause all CLI commands to fail. Do NOT skip this validation step.
 
 ---
 
@@ -98,18 +98,19 @@ You are an AI coding agent with access to execute shell commands, read the Agent
 Check if the Agent 365 CLI is installed and up-to-date:
 
 - Run a version check (e.g. `a365 --version` or `a365 -h`).
-- If the CLI is not installed or the command is not found, you need to install it. If it is installed but the version is outdated, you should update it to the latest preview version.
+- If the CLI is not installed or the command is not found, you need to install it. If it is installed but the version is outdated, you should update it.
 
 ### Ensure .NET is installed
 
-The Agent 365 CLI is a .NET global tool. Verify that you have .NET 10.0 (or a compatible version) available by running `dotnet --version`. If not, instruct the user to install .NET 10.0 or install it yourself if you have the ability (the CLI cannot run without this).
+The Agent 365 CLI is a .NET global tool. CLI 3.0 and later require the .NET 10 runtime or later and don't run on .NET 8 or .NET 9. Run `dotnet --list-runtimes` and confirm that `Microsoft.NETCore.App 10.x` (or a later major version) is listed. Installing the tool also requires the .NET SDK (`dotnet --list-sdks`). If .NET 10 is missing, instruct the user to install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime, or install it yourself if you have the ability (the CLI cannot run without this).
 
 ### Install or update the Agent 365 CLI
 
-Use the [official documentation](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/agent-365-cli#install-the-agent-365-cli) to install/update the CLI globally. Always include the `--prerelease` flag to get the latest preview:
+Use the [official documentation](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/agent-365-cli#install-the-agent-365-cli) to install/update the CLI globally. Install the latest stable release by default. Add `--prerelease` only when the user asks for a preview build, or when a command used later in this file isn't available in the stable release:
 
-- **If not installed:** run `dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli --prerelease`
-- **If an older version is installed:** run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease`
+- **If not installed (stable):** run `dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli`
+- **If an older version is installed (stable):** run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli`
+- **Preview build:** append `--prerelease` to either command, for example `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease`
 - **On Windows environments:** If the above command fails or if you prefer, you can use the provided PowerShell script from the repository to install the CLI. For example, run the `scripts/cli/install-cli.ps1` script (after uninstalling any existing version with `dotnet tool uninstall -g Microsoft.Agents.A365.DevTools.Cli`).
 
 ### Verify installation
@@ -118,7 +119,7 @@ After installing or updating, confirm the CLI is ready by running `a365 -h` to d
 
 ### Adapt to CLI version differences
 
-The CLI is under active development, and some commands may have changed in recent versions. The instructions in this prompt assume you have the latest version. If you discover that a command referenced later (such as `publish`) is not recognized, it means you have an older version – in that case, upgrade the CLI. Using the latest version is essential because the CLI evolves rapidly and newer versions include important fixes and new commands (e.g. `create-instance`, `publish`). If upgrading isn't possible, adjust your steps according to the older CLI's documentation, but prefer to upgrade if at all feasible.
+The CLI is under active development, and some commands may have changed in recent versions. The instructions in this prompt assume you have the latest version. If you discover that a command referenced later (such as `publish`) is not recognized, it means you have an older version – in that case, upgrade the CLI. Using the latest version is essential because the CLI evolves rapidly and newer versions include important fixes and new commands (e.g. `query-entra inheritance`, `logs export`). The `deploy`, `create-instance`, `config`, and `setup infrastructure` commands were removed in version 2.0.0; don't use them. If upgrading isn't possible, adjust your steps according to the older CLI's documentation, but prefer to upgrade if at all feasible.
 
 ### Step 1 completion
 
@@ -379,10 +380,13 @@ cd "<project_dir>" && a365 setup all
 ```
 
 This single command performs all necessary setup steps in sequence:
-- Creates or validates the Azure infrastructure (Resource Group, App Service Plan, Web App, Managed Identity)
+- Validates prerequisites
 - Creates the Agent 365 Blueprint in Microsoft Entra ID
 - Configures the blueprint's permissions
-- Registers the messaging endpoint
+- Creates the agent identity and registers the agent
+- Registers the messaging endpoint when you pass `--m365` (otherwise, configure it in Teams Developer Portal in Step 5)
+
+`a365 setup all` doesn't create Azure hosting resources (Resource Group, App Service Plan, Web App). Host the agent yourself.
 
 This command may take several minutes. Monitor output carefully:
 
@@ -392,8 +396,6 @@ This command may take several minutes. Monitor output carefully:
 
 **Important considerations:**
 
-- **Quota limits:** An error like "Operation cannot be completed without additional quota" means the Azure subscription has hit a capacity limit for that region/SKU. Report this to the user and halt. If possible, update `location` in the config (AI Teammate agent path) or ask the user for a new region (Standard path) and retry.
-- **Region support:** If an Azure resource is not available in the selected region, update the location and retry. Agent 365 preview supports only certain regions.
 - **Graph API permission errors:** A "Forbidden" or "Authorization_RequestDenied" error during blueprint creation indicates insufficient directory role or missing admin consent. Stop and resolve the permission issue (refer back to Step 2). After fixing, re-run `a365 setup all`.
 - **Interactive authentication — WAM on Windows / browser on Mac/Linux (expected on first run):**
   On the first run on a new machine the CLI's own token cache is empty. Even with `az login` done, the CLI may need the user to authenticate once to populate its cache. After that first auth, all subsequent runs are silent.
@@ -535,20 +537,17 @@ Run `a365 publish`. This step updates the agent's manifest identifiers and publi
 
 Watch for output messages. Successful publish will indicate that the agent manifest is updated and that you can proceed to create an instance of the agent. If there's an error during publish, read it closely. For example, if the CLI complains about being unable to update some manifest or reach the admin center, ensure your account has the necessary privileges and that the custom app registration has the permissions for `Application.ReadWrite.All` (since publish might call Graph to update applications). Also, ensure your internet connectivity is good.
 
-### Deploy the agent code to Azure
+### Deploy the agent code
 
-Run `a365 deploy`. This will take the agent's application (the code project you pointed to in the config) and deploy it to the Azure Web App that was set up earlier. Specifically, `a365 deploy` will typically:
+The Agent 365 CLI doesn't deploy agent code. The `a365 deploy` command was removed in version 2.0.0, and the CLI no longer creates or manages Azure App Service resources. Deploy the agent with the hosting tools the user already uses, for example the Azure CLI, the Azure Developer CLI, a CI/CD pipeline, or a [dev tunnel](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/test-with-devtunnels) for local testing. Ask the user how they host the agent; don't provision hosting resources without their approval.
 
-- Build your project (if it's .NET or Node, it will compile or bundle the code; if Python, it might collect requirements, etc.).
-- Package the build output and deploy it to the Azure App Service (the web app). This could be via zip deploy or other Azure deployment mechanism automated by the CLI.
-- Ensure that any required application settings (like environment variables, or any connection info) are configured. (For example, the CLI might convert a local `.env` to Azure App Settings for Python projects, as noted in its features.)
-- It will also finalize any remaining permission setups (for instance, adding any last-minute Microsoft 365 permissions through the Graph if needed for the agent's operation; the CLI documentation mentions "update Agent 365 Tool permissions," which likely happens here or in publish).
+After the agent is reachable over HTTPS, note its messaging endpoint URL (for example, `https://<your-app>/api/messages`). For an M365 agent, you can register it with the CLI:
 
-**Note:** If you only want to deploy code without touching permissions (say, on subsequent iterations), the CLI offers subcommands `a365 deploy app` (just deploy binaries) and `a365 deploy mcp` (update tool permissions). But in a first-time setup, just running the full `a365 deploy` is fine, as it covers everything.
+```bash
+a365 setup blueprint --endpoint-only --messaging-endpoint https://<your-app>/api/messages
+```
 
-Monitor this process. If the build fails (maybe due to code issues or missing build tools), address the build error (you might need to install additional dependencies or fix a build script). If the deployment fails (e.g., network issues uploading, or Azure App Service issues), note the error and retry as needed.
-
-On success, the CLI will indicate that the application was deployed. You should now have an Azure Web App running your agent's code.
+If the build or deployment fails, address the error (you might need to install additional dependencies or fix a build script) and retry.
 
 ### Post-deployment (User action required)
 
@@ -633,7 +632,9 @@ If any step results in an error, stop and analyze the error message carefully. F
 ### Quick tips
 
 - Run failing commands with `-v` / `--verbose` for detailed logs.
-- Check log files: Windows `%APPDATA%/a365/logs/`, Linux/Mac `~/.config/a365/logs/`.
+- Check log files: Windows `%LOCALAPPDATA%\Microsoft.Agents.A365.DevTools.Cli\logs\`, Linux/Mac `~/.config/a365/logs/` (or `$XDG_CONFIG_HOME/a365/logs/`).
+- To share a log, run `a365 logs export <command>` (for example, `a365 logs export setup`). It writes a redacted copy that's safe to share with Microsoft support.
+- If the CLI reports that an ID in configuration isn't a valid GUID, `a365.generated.config.json` was edited or is corrupted. The CLI validates agent IDs before it passes them to Azure CLI commands. Restore the correct value or re-run `a365 setup all`.
 - Most `a365` commands are idempotent — safe to re-run after fixing an issue.
 - Use `a365 cleanup azure` or `a365 cleanup blueprint` only as a last resort to remove created resources.
 
@@ -689,4 +690,4 @@ devtunnel port create <tunnel-name> --port-number <new-port>
 
 ### Escalating to GitHub
 
-If the issue appears to be a CLI bug, draft an issue with: CLI version (`a365 --version`), OS/shell, exact steps to reproduce, error output, and expected vs actual behavior. Present the draft to the user — do not create the issue unless authorized.
+If the issue appears to be a CLI bug, draft an issue with: CLI version (`a365 --version`), .NET runtime version (`dotnet --list-runtimes`), OS/shell, exact steps to reproduce, error output (attach a redacted log from `a365 logs export`), and expected vs actual behavior. See [SUPPORT.md](../../SUPPORT.md) for where to file issues and how to report security vulnerabilities. Present the draft to the user — do not create the issue unless authorized.

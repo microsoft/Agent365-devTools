@@ -6,41 +6,46 @@ There is reference documentation for each command.
 
 | Command | Description |
 | --- | --- |
-| [cleanup](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup) | Cleans up ALL resources (blueprint, instance, and Azure). Use subcommands for granular cleanup. |
-| [cleanup blueprint](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup#cleanup-blueprint) | Remove Entra ID blueprint application and service principal. |
+| [cleanup](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup) | Clean up ALL resources (blueprint, instance, Azure). Use subcommands for granular cleanup. |
+| [cleanup blueprint](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup#cleanup-blueprint) | Remove the Entra ID blueprint application and service principal. |
 | [cleanup azure](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup#cleanup-azure) | Remove Azure resources (App Service, App Service Plan). |
-| [cleanup instance](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup#cleanup-instance) | Remove agent instance identity and user from Entra ID. |
-| [create-instance](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/create-instance) | Create an agent instance and its associated identity resources. |
-| [deploy](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/deploy) | Deploy Agent 365 application binaries to the configured Azure App Service and update Agent 365 Tool permissions |
-| [deploy app](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/deploy#deploy-app) | Deploys your agent code to the Azure Web App created during setup. |
-| [deploy mcp](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/deploy#deploy-mcp) | Updates MCP server permissions on your agent blueprint. |
+| [cleanup instance](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/cleanup#cleanup-instance) | Remove the agent instance identity and user from Entra ID. |
 | [develop](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop) | Manage MCP tool servers for agent development. |
 | [develop list-available](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-list-available) | List all MCP servers available in the catalog (what you can install). |
 | [develop list-configured](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-list-configured) | List currently configured MCP servers from your local ToolingManifest.json. |
-| [develop add-mcp-servers](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-add-mcp-servers) | Add MCP Servers to the current agent configuration. |
-| [develop remove-mcp-servers](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-remove-mcp-servers) | Remove MCP Servers from the current agent configuration. |
-| [develop add-permissions](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-add-permissions) | Add MCP server API permissions to Microsoft Entra applications for development scenarios where you need to configure custom applications to access MCP servers. |
-| [develop get-token](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-get-token) | Retrieve bearer tokens for testing MCP servers during development using interactive browser authentication. |
-| [develop start-mock-tooling-server](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-start-mock-tooling-server) | Start a mock tooling server for testing and development purposes. |
+| [develop add-mcp-servers](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-add-mcp-servers) | Add MCP servers to the current agent configuration. |
+| [develop remove-mcp-servers](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-remove-mcp-servers) | Remove MCP servers from the current agent configuration. |
+| [develop add-permissions](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-add-permissions) | Add MCP server API permissions to a custom application. |
+| [develop get-token](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-get-token) | Retrieve bearer tokens for MCP server authentication. |
+| [develop start-mock-tooling-server](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop#develop-start-mock-tooling-server) | Start the Mock Tooling Server for local development and testing (alias: `mts`). |
 | [develop-mcp](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp) | Manage MCP servers in Dataverse environments. |
 | [develop-mcp list-environments](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-list-environments) | List all Dataverse environments available for MCP server management. |
 | [develop-mcp list-servers](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-list-servers) | List MCP servers in a specific Dataverse environment. |
 | [develop-mcp publish](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-publish) | Publish an MCP server to a Dataverse environment. |
 | [develop-mcp unpublish](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-unpublish) | Unpublish an MCP server from a Dataverse environment. |
-| [publish](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/publish) | Update manifest.json ID values and publish the package. Configure federated identity and app role assignments. |
-| [query-entra](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra) | Query Microsoft Entra ID for agent information including scopes, permissions, and consent status. |
-| [query-entra blueprint-scopes](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra#query-entra-blueprint-scopes) | List configured scopes and consent status for the agent blueprint. |
+| [develop-mcp register-external-mcp-server](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-register-external-mcp-server) | Register an external MCP server with Entra OAuth, external OAuth, API key, or no authentication. |
+| [develop-mcp grant-agents-access](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-grant-agents-access) | Grant the `Tools.ListInvoke.All` permission for an MCP server to agent identities that are missing it. |
+| [develop-mcp evaluate](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/develop-mcp#develop-mcp-evaluate) | Evaluate MCP server tool schema quality and generate an HTML report. |
+| [logs](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/logs) | Manage CLI diagnostic logs. |
+| [logs export](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/logs#logs-export) | Export a redacted copy of a CLI diagnostic log that's safe to share with Microsoft support. |
+| [publish](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/publish) | Update manifest IDs and create a package for upload to the Microsoft 365 admin center. |
+| [query-entra](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra) | Query Microsoft Entra ID for agent information (scopes, permissions, consent status). |
+| [query-entra blueprint-scopes](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra#query-entra-blueprint-scopes) | List delegated and application permissions granted on the agent blueprint service principal. |
 | [query-entra instance-scopes](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra#query-entra-instance-scopes) | List configured scopes and consent status for the agent instance. |
-| [setup](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup) | Set up your Agent 365 environment with granular control over each step. |
+| [query-entra inheritance](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/query-entra#query-entra-inheritance) | Verify that the blueprint's inheritable permissions are configured and effective for agent identities. |
+| [setup](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup) | Set up your Agent 365 environment. `a365 setup all` is the recommended entry point. |
 | [setup requirements](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-requirements) | Validate prerequisites for Agent 365 setup. |
-| [setup infrastructure](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-infrastructure) | Create Azure infrastructure. |
-| [setup blueprint](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-blueprint) | Create agent blueprint (Entra ID application registration). |
-| [setup permissions](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions) | Configure OAuth2 permission grants and inheritable permissions. |
+| [setup blueprint](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-blueprint) | Create the agent blueprint (Entra ID application registration). |
+| [setup permissions](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions) | Configure OAuth2 permission grants and inheritable permissions on the blueprint. |
 | [setup permissions mcp](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-mcp) | Configure MCP server OAuth2 grants and inheritable permissions. |
 | [setup permissions bot](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-bot) | Configure Messaging Bot API OAuth2 grants and inheritable permissions. |
-| [setup permissions copilotstudio](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-copilotstudio) | Configures OAuth2 permission grants and inheritable permissions for the agent blueprint to invoke Copilot Studio copilots via the Power Platform API. |
-| [setup permissions custom](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-custom) | Applies custom API permissions to your agent blueprint that go beyond the standard permissions required for agent operation. |
-| [setup all](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-all) | Perform all setup steps to set up your Agent 365 environment |
+| [setup permissions custom](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-custom) | Configure custom resource OAuth2 grants and inheritable permissions. |
+| [setup permissions copilotstudio](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-permissions-copilotstudio) | Configure the Power Platform `CopilotStudio.Copilots.Invoke` permission. |
+| [setup all](https://learn.microsoft.com/microsoft-agent-365/developer/reference/cli/setup#setup-all) | Run the complete Agent 365 setup (all steps in sequence). |
+
+The `deploy`, `create-instance`, `config`, `setup infrastructure`, and `setup admin` commands were removed in version 2.0.0. See [CHANGELOG.md](../../CHANGELOG.md) for replacements.
+
+The CLI requires the .NET 10 runtime or later. For install and update commands, see the [README](../../README.md#install-or-update-the-cli).
 
 ## Documentation policy
 

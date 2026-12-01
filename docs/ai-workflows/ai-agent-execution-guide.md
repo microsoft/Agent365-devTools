@@ -30,9 +30,8 @@ This workflow has 13 sections covering all major commands and edge cases.
 
 Estimated time: 30-45 minutes
 Prerequisites needed:
-- Azure subscription with admin access
-- Custom Entra ID client app with required permissions
-- .NET 10.0 SDK installed
+- Entra ID client app with required permissions (or the Microsoft-managed Agent 365 CLI app)
+- .NET 10 SDK installed (CLI 3.0 and later require the .NET 10 runtime)
 - Azure CLI authenticated
 
 Before we begin, I'll collect necessary information and verify prerequisites.
@@ -64,9 +63,9 @@ Would you like me to help you find any of these values?"
 Run verification commands:
 
 ```powershell
-# Check .NET SDK
-dotnet --version
-# Expected: 10.0.x or higher
+# Check .NET runtime (the CLI needs Microsoft.NETCore.App 10.x or later)
+dotnet --list-runtimes
+# Expected: Microsoft.NETCore.App 10.x or higher listed
 
 # Check Azure CLI
 az --version
@@ -84,7 +83,7 @@ a365 --version
 Document results:
 ```
 "Verification Results:
-✅ .NET SDK: 10.0.xxx
+✅ .NET runtime: Microsoft.NETCore.App 10.0.xxx
 ✅ Azure CLI: 2.xx.x (authenticated as user@domain.com)
 ❌ a365 CLI: Not installed (we'll install it in Section 1)
 
@@ -128,7 +127,8 @@ For each test section, follow this pattern:
 
 ```
 "Test 1.1: Install CLI from NuGet
-Command: dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+Command: dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli
+(Add --prerelease when the user wants to test a preview build.)
 
 [Execute command]
 
@@ -341,11 +341,11 @@ Resolution: Will investigate after workflow
 
 Always show commands before running:
 ```
-"Executing Test 3.2: Create Infrastructure (Dry Run)
+"Executing Test 4.1: Create Agent Blueprint (Dry Run)
 
 Command:
 ┌────────────────────────────────────────┐
-│ a365 setup infrastructure --dry-run   │
+│ a365 setup blueprint --dry-run         │
 └────────────────────────────────────────┘
 
 [Execute]
@@ -357,18 +357,17 @@ Command:
 Save both stdout and stderr:
 ```powershell
 # Use proper command execution
-$output = & a365 setup infrastructure 2>&1 | Out-String
+$output = & a365 setup blueprint --dry-run 2>&1 | Out-String
 ```
 
 ### Practice 3: Validate Success
 
 Don't just check exit codes:
 ```
-"Validating Test 3.3 result:
+"Validating Test 4.1 result:
 ✓ Exit code: 0
-✓ Resource group exists: [az group show]
-✓ Web app exists: [az webapp show]
-✓ Configuration updated: [Check a365.config.json]
+✓ Blueprint exists: [a365 query-entra blueprint-scopes]
+✓ Generated configuration updated: [Check a365.generated.config.json]
 
 Result: ✅ PASS"
 ```
@@ -377,14 +376,14 @@ Result: ✅ PASS"
 
 For long-running commands:
 ```
-"Test 8.3: Deploy Application
-This may take 3-5 minutes...
+"Test 5.1: Setup All
+This may take several minutes...
 
 [Progress indicators]
-- Building application... ✅ Done (1m 23s)
-- Packaging artifacts... ✅ Done (34s)
-- Uploading to Azure... ⏳ In progress (1m 12s elapsed)
-- Deployment... ⏳ Starting
+- Requirements check... ✅ Done (12s)
+- Blueprint creation... ✅ Done (48s)
+- Permissions... ⏳ In progress (1m 12s elapsed)
+- Agent registration... ⏳ Starting
 "
 ```
 
@@ -404,7 +403,7 @@ For each test, record in structured format:
   "status": "PASS|FAIL|SKIP",
   "timestamp": "2026-02-05T14:30:00Z",
   "duration": "12s",
-  "command": "dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease",
+  "command": "dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli",
   "exitCode": 0,
   "output": "[command output]",
   "error": null,
@@ -471,7 +470,7 @@ Sections Failed: 0 (minor test failures only)
 
 ## Performance Metrics
 - Fastest command: a365 --version (0.2s)
-- Slowest command: a365 deploy (4m 32s)
+- Slowest command: a365 setup all (4m 32s)
 - Average command time: 12.3s
 
 ## Environment Info

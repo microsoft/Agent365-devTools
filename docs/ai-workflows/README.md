@@ -20,15 +20,16 @@ AI workflows are structured markdown documents that guide AI agents (like GitHub
 
 **Covers**:
 - CLI installation and version checking
-- Configuration management (init, display, import)
-- Setup commands (infrastructure, blueprint, permissions)
+- Configuration bootstrap (`setup all --agent-name`) and validation
+- Setup commands (requirements, blueprint, permissions)
 - Development commands (MCP management, Dataverse integration)
-- Deployment to Azure (multi-platform support)
 - Publishing agent manifests for upload to Microsoft 365 Admin Center
 - Query operations (Entra ID scopes and permissions)
 - Cleanup operations (blueprint, instance, Azure resources)
 - Error handling and edge cases
 - Cross-platform compatibility
+
+Tests for commands removed in CLI 2.0.0 (`config`, `deploy`, `create-instance`, `setup infrastructure`) are kept for reference and recorded as SKIP.
 
 **Duration**: 30-45 minutes  
 **Test Sections**: 13  
@@ -388,6 +389,6 @@ That's it! The AI handles the execution details.
 
 **Last Updated**: February 5, 2026  
 **Workflows Version**: 1.0  
-**CLI Version Compatibility**: 0.5.x and higher
+**CLI Version Compatibility**: 2.0 and higher (CLI 3.0 and later require the .NET 10 runtime)
 
 For the latest workflows, always check this directory in the main branch.

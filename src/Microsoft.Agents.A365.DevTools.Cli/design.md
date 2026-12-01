@@ -12,14 +12,14 @@ This document describes the architecture of the main CLI application. For develo
 Microsoft.Agents.A365.DevTools.Cli/
 ├── Program.cs                    # CLI entry point, DI registration, command registration
 ├── Commands/                     # Command implementations
-│   ├── ConfigCommand.cs          # a365 config (init, display)
-│   ├── SetupCommand.cs           # a365 setup (blueprint + messaging endpoint)
-│   ├── CreateInstanceCommand.cs  # a365 create-instance (identity, licenses, notifications)
+│   ├── SetupCommand.cs           # a365 setup (requirements, blueprint, permissions, all)
+│   ├── CreateInstanceCommand.cs  # Not registered; create-instance was removed in 2.0.0
 │   ├── CleanupCommand.cs         # a365 cleanup (delete resources)
-│   ├── QueryEntraCommand.cs      # a365 query-entra (blueprint-scopes, instance-scopes)
+│   ├── QueryEntraCommand.cs      # a365 query-entra (blueprint-scopes, instance-scopes, inheritance)
 │   ├── DevelopCommand.cs         # a365 develop (development utilities)
 │   ├── DevelopMcpCommand.cs      # a365 develop-mcp (MCP server management)
 │   ├── PublishCommand.cs         # a365 publish (manifest packaging for upload)
+│   ├── LogsCommand.cs            # a365 logs (redacted log export)
 │   └── SetupSubcommands/         # Setup workflow components
 ├── Services/                     # Business logic services
 │   ├── ConfigService.cs          # Configuration management
