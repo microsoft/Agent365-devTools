@@ -102,11 +102,11 @@ Check if the Agent 365 CLI is installed and up-to-date:
 
 ### Ensure .NET is installed
 
-The Agent 365 CLI is a .NET global tool. CLI 3.0 and later require the .NET 10 runtime or later and don't run on .NET 8 or .NET 9. Run `dotnet --list-runtimes` and confirm that `Microsoft.NETCore.App 10.x` (or a later major version) is listed. Installing the tool also requires the .NET SDK (`dotnet --list-sdks`). If .NET 10 is missing, instruct the user to install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime, or install it yourself if you have the ability (the CLI cannot run without this).
+The Agent 365 CLI is a .NET global tool. Check `dotnet --list-sdks` before installing it. For CLI v3, run `dotnet --list-runtimes` and confirm that both `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` are listed at 10.0 or later. The [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) includes both.
 
 ### Install or update the Agent 365 CLI
 
-Use the [official documentation](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/agent-365-cli#install-the-agent-365-cli) to install/update the CLI globally. Install the latest stable release by default. Add `--prerelease` only when the user asks for a preview build, or when a command used later in this file isn't available in the stable release:
+Use the [official documentation](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/agent-365-cli#install-the-agent-365-cli) to install or update the CLI globally. Use the latest published stable release by default. If a command requires a preview, explain that before the user opts in:
 
 - **If not installed (stable):** run `dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli`
 - **If an older version is installed (stable):** run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli`

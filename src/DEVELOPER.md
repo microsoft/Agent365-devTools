@@ -745,17 +745,9 @@ Follow Semantic Versioning: `MAJOR.MINOR.PATCH[-PRERELEASE]`
 
 ### Create Release
 
-Version is managed automatically by [Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning) via `src/version.json`. The NuGet publish process is fully automated through GitHub Actions.
+[Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning) derives the NuGet package version from `src/version.json` and Git history. For a stable release, remove the preview suffix and date the changelog. Use the computed package version for the tag; the patch number can differ from the changelog heading.
 
-**Steps to release:**
-
-1. **Update CHANGELOG.md** — move items from `[Unreleased]` to a new version section (e.g., `[1.2.0] - YYYY-MM`). Update the comparison links at the bottom.
-
-2. **Merge to main** — CI runs automatically: builds, tests, and uploads the NuGet package as a build artifact.
-
-3. **Publish the GitHub release draft** — release-drafter auto-creates a draft release from merged PR titles and labels. Go to [GitHub Releases](https://github.com/microsoft/Agent365-devTools/releases), review the draft, set the correct version tag (e.g., `v1.2.0`), and click **Publish release**.
-
-4. **NuGet publish runs automatically** — the `release.yml` workflow triggers on `release: published` and pushes the package to NuGet.org using the `NUGET_API_KEY` repository secret.
+GitHub CI builds, tests, and uploads a package artifact. It does not publish to NuGet.org. Maintainers run the official CLI build against the release tag and approve publication of that build's signed package through the official release pipeline. Publishing a GitHub release does not publish the package.
 
 **Test locally before releasing:**
 ```bash

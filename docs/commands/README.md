@@ -45,7 +45,7 @@ There is reference documentation for each command.
 
 The `deploy`, `create-instance`, `config`, `setup infrastructure`, and `setup admin` commands were removed in version 2.0.0. See [CHANGELOG.md](../../CHANGELOG.md) for replacements.
 
-The CLI requires the .NET 10 runtime or later. For install and update commands, see the [README](../../README.md#install-or-update-the-cli).
+CLI v3 requires .NET 10 or later. See the [README](../../README.md#install-or-update-the-cli) to install the latest stable release or opt in to a preview.
 
 ## Documentation policy
 

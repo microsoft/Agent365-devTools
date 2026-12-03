@@ -17,7 +17,7 @@ Before starting, ensure you have:
 [ ] ~45 minutes of uninterrupted time
 ```
 
-> **Commands removed in CLI 2.0.0:** `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin`. Record tests that use them (2.3, 2.4, 3.2, 3.3, 5.2, 7.2, and all of Section 8) as SKIP. The CLI no longer creates or deploys to Azure App Service; host the agent yourself.
+> **Commands removed in CLI 2.0.0:** `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin`. Record Sections 2 and 8 and Tests 3.2, 3.3, 5.2, and 7.2 as SKIP. The CLI no longer creates or deploys to Azure App Service; host the agent yourself.
 
 ---
 
@@ -39,7 +39,7 @@ Set-Location $testWorkspace
 
 ### Verify Prerequisites
 ```powershell
-dotnet --list-runtimes # Should list Microsoft.NETCore.App 10.x or later
+dotnet --list-runtimes # For v3: Microsoft.NETCore.App and Microsoft.AspNetCore.App, both 10.0 or later
 az --version           # Should show version
 az account show        # Should show the signed-in account
 ```
@@ -54,8 +54,8 @@ az account show        # Should show the signed-in account
 - [ ] 1.3: Check for updates
 
 ### Section 2: Configuration ✅ ❌
-- [ ] 2.1: Interactive configuration wizard
-- [ ] 2.2: Validate generated configuration
+- [ ] 2.1: Interactive configuration wizard (SKIP)
+- [ ] 2.2: Validate wizard output (SKIP)
 - [ ] 2.3: Import configuration from file (SKIP)
 - [ ] 2.4: Global configuration (SKIP)
 

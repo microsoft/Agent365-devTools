@@ -63,9 +63,9 @@ Would you like me to help you find any of these values?"
 Run verification commands:
 
 ```powershell
-# Check .NET runtime (the CLI needs Microsoft.NETCore.App 10.x or later)
+# Check the shared runtimes for CLI v3
 dotnet --list-runtimes
-# Expected: Microsoft.NETCore.App 10.x or higher listed
+# Expected for v3: Microsoft.NETCore.App and Microsoft.AspNetCore.App, both 10.0 or later
 
 # Check Azure CLI
 az --version
@@ -83,7 +83,7 @@ a365 --version
 Document results:
 ```
 "Verification Results:
-✅ .NET runtime: Microsoft.NETCore.App 10.0.xxx
+✅ .NET runtimes: Microsoft.NETCore.App and Microsoft.AspNetCore.App 10.0.xxx
 ✅ Azure CLI: 2.xx.x (authenticated as user@domain.com)
 ❌ a365 CLI: Not installed (we'll install it in Section 1)
 
@@ -158,21 +158,8 @@ When you need user input:
 
 **Good:**
 ```
-"For Test 2.1, I need to run the interactive configuration wizard.
-This will prompt you for several values:
-
-1. Agent name (alphanumeric only)
-   - Suggestion: TestAgent$(Get-Random -Maximum 9999)
-   - Purpose: Unique identifier for your test agent
-
-2. Deployment project path
-   - Suggestion: ./test-app
-   - Purpose: Where your agent code will be located
-
-[Continue for all prompts]
-
-I'll run the command now. Please answer the prompts when they appear.
-Ready? Type 'yes' to proceed."
+"For the blueprint setup test, confirm the agent name and test tenant. This step
+creates resources in that tenant. I won't run it until you confirm both."
 ```
 
 **Poor:**
@@ -690,7 +677,7 @@ Which option would you prefer? (1/2/3)"
 
 ## Example Complete Test Execution
 
-Here's how a complete section should look:
+The transcript below illustrates the report format for the old configuration wizard. For CLI 2.x and later, skip this section; do not run the example commands.
 
 ```
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

@@ -10,7 +10,7 @@
 > **Note:**  
 > Use the information in this README to contribute to this open-source project. To learn about using this CLI in your projects, refer to the [Microsoft Agent 365 CLI documentation](https://learn.microsoft.com/en-us/microsoft-agent-365/developer/agent-365-cli).
 
-The **Microsoft Agent 365 DevTools CLI** is a command-line interface tool designed to streamline the development, deployment, and management of Microsoft Agent 365 applications. This CLI provides comprehensive tooling for configuration management, Azure resource provisioning, MCP (Model Context Protocol) server integration, and agent deployment workflows.
+The **Microsoft Agent 365 DevTools CLI** helps you register agent blueprints, configure permissions, integrate MCP (Model Context Protocol) servers, and package agents for Microsoft 365. You deploy and host your agent code separately.
 
 ## Features
 
@@ -18,7 +18,7 @@ The Microsoft Agent 365 DevTools CLI can be used through the developer journey o
 
 - **develop**: Manage MCP tool servers for agent development
 - **develop-mcp**: Manage MCP servers in Dataverse environments, register external MCP servers, grant agent identities access to them, and evaluate MCP tool schema quality
-- **setup**: Set up your Agent 365 environment by creating Azure resources, configuring permissions, and registering your agent blueprint for deployment
+- **setup**: Register your agent blueprint and configure permissions in Microsoft Entra ID
 - **publish**: Update agent manifest IDs and package the manifest for upload to the Microsoft 365 Admin Center. After uploading, hire your agent through Teams to complete onboarding.
 - **logs**: Export redacted CLI diagnostic logs safe to share with Microsoft support
 - **query-entra**: Query Microsoft Entra ID for agent information (scopes, permissions, consent status)
@@ -37,7 +37,7 @@ This project is currently in active development. The CLI is being actively devel
 ### Prerequisites
 
 **System Requirements:**
-- **.NET 10 runtime or later**: CLI 3.0 and later run on the .NET 10 runtime or any newer version; they no longer run on .NET 8 or .NET 9. Installing a .NET tool also requires the .NET SDK, so install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime. Run `dotnet --list-runtimes` and look for `Microsoft.NETCore.App 10.x` or later to check what's installed.
+- **For CLI v3 (including previews)**, install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) or later. It provides the `dotnet tool` command and both required shared runtimes. Run `dotnet --list-runtimes` and check for `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App`, both 10.0 or later.
 
 **Client app registration:**
 
@@ -59,7 +59,7 @@ If you use a custom client app registration:
 
 The CLI is published to NuGet as the `Microsoft.Agents.A365.DevTools.Cli` .NET tool.
 
-Stable release:
+Install or update to the latest **published stable** release. Until v3 is published as stable, these commands select 2.x:
 
 ```powershell
 # Install
@@ -69,7 +69,7 @@ dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli
 dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli
 ```
 
-Preview release (add `--prerelease`):
+To try v3 before its stable release, include preview versions with `--prerelease`:
 
 ```powershell
 # Install
@@ -81,7 +81,7 @@ dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease
 
 Run `a365 --version` to confirm the installed version.
 
-> **Upgrading from 2.x to 3.0?** Install the .NET 10 runtime first. CLI 3.0 doesn't start on a machine that only has .NET 8 or .NET 9. See [CHANGELOG.md](CHANGELOG.md) for all changes.
+> **Upgrading from 2.x to v3?** Install the .NET 10 SDK first. CLI v3 doesn't start on a machine that only has .NET 8 or .NET 9. See [CHANGELOG.md](CHANGELOG.md) for the changes.
 
 ## Documentation
 

@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [3.0.0] - Unreleased
 
 ### Breaking Changes
-- **The CLI now requires the .NET 10 runtime or later** because .NET 8 and .NET 9 have reached end of support; install [.NET 10](https://dotnet.microsoft.com/download) before you run `dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli` (add `--prerelease` for preview builds) (#532).
+- **CLI v3 requires .NET 10 or later**; install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) before upgrading from 2.x (#532).
 
 ### Added
 

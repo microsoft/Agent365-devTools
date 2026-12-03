@@ -91,7 +91,7 @@ a365 --version
 dotnet --list-runtimes
 ```
 
-Confirm that `Microsoft.NETCore.App 10.x` (or a later major version) is listed; CLI 3.0 and later don't run on .NET 8 or .NET 9. If it's missing, instruct the user to install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes the runtime.
+For CLI v3, confirm that both `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` are listed at 10.0 or later. If either is missing, install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), which includes both.
 
 ### Step 1 completion
 

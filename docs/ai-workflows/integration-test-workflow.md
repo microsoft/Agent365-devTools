@@ -8,7 +8,7 @@ This workflow guides an AI agent through comprehensive integration testing of th
 **Duration**: Approximately 30-45 minutes  
 **Prerequisites**: Entra ID admin access, a client app with required permissions (or the Microsoft-managed Agent 365 CLI app), and the .NET 10 SDK
 
-> **CLI 2.0.0 and later:** The `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin` commands and the global `--config`/`-c` option were removed in version 2.0.0, and the CLI no longer creates or deploys to Azure App Service. Record Tests 2.3, 2.4, 3.2, 3.3, 5.2, 7.2, and all of Section 8 as SKIP. CLI 3.0 and later require the .NET 10 runtime or later.
+> **CLI 2.0 and later:** The `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin` commands and the global `--config`/`-c` option were removed in 2.0. The CLI no longer creates or deploys to Azure App Service. Record Sections 2 and 8 and Tests 3.2, 3.3, 5.2, and 7.2 as SKIP.
 
 ---
 
@@ -18,7 +18,7 @@ This workflow guides an AI agent through comprehensive integration testing of th
 Before starting the workflow, verify:
 
 - [ ] Azure CLI (`az`) is installed and authenticated: `az login --allow-no-subscriptions`
-- [ ] .NET 10 SDK is installed (includes the runtime): `dotnet --list-runtimes` lists `Microsoft.NETCore.App 10.x` or later
+- [ ] For CLI v3, `dotnet --list-runtimes` lists `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App`, both 10.0 or later; the .NET 10 SDK includes both
 - [ ] Custom Entra ID client app is registered with required delegated permissions
 - [ ] Admin consent is granted for the custom client app
 - [ ] Test environment variables are ready:
@@ -85,45 +85,12 @@ a365 setup all --agent-name --help
 
 ---
 
-### Section 2: Configuration Management
+### Section 2: Configuration Management (SKIP: legacy configuration wizard)
 **Objective**: Test configuration initialization and validation
 
-#### Test 2.1: Interactive Configuration Wizard
-```bash
-# Start interactive configuration
-a365 setup all --agent-name
+#### Tests 2.1 and 2.2: Run the wizard and validate its output (SKIP)
 
-# User will be prompted for:
-# 1. Agent name (alphanumeric only) - suggest: "TestAgent$(Get-Random -Maximum 9999)"
-# 2. Deployment project path - use: "./test-app"
-# 3. Manager email - use: $env:AGENT365_TEST_MANAGER_EMAIL
-# 4. Azure subscription - select from list
-# 5. Resource group - create new or select existing
-# 6. Location - suggest: "westus" or "eastus"
-# 7. App Service Plan - create new or select existing
-
-# Expected: a365.config.json created in current directory
-# Record: Configuration wizard completed (Yes/No)
-```
-
-#### Test 2.2: Validate Generated Configuration
-```bash
-# Display blueprint permissions
-a365 query-entra blueprint-scopes
-
-# Expected: Shows all configuration values in table format
-# Verify required fields are present:
-# - tenantId
-# - subscriptionId
-# - resourceGroup
-# - location
-# - webAppName
-# - agentIdentityDisplayName
-# - agentUserPrincipalName
-# - deploymentProjectPath
-
-# Record: All required fields present (Yes/No)
-```
+The wizard was removed in 2.0. Do not substitute `a365 setup all`: it provisions resources rather than just writing a local configuration file.
 
 #### Test 2.3: Import Configuration from File (SKIP: removed in CLI 2.0.0)
 ```bash
