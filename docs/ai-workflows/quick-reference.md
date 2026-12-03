@@ -9,14 +9,15 @@ Quick reference for executing the Agent365 DevTools CLI integration test workflo
 Before starting, ensure you have:
 
 ```
-[ ] Azure subscription with admin access
-[ ] Custom Entra ID client app with delegated permissions
+[ ] Custom Entra ID client app with delegated permissions (or the Microsoft-managed Agent 365 CLI app in your tenant)
 [ ] Admin consent granted for client app
-[ ] .NET 10.0 SDK installed
+[ ] .NET 10 SDK installed (includes the .NET 10 runtime that CLI 3.0 and later require)
 [ ] Azure CLI installed and authenticated
 [ ] PowerShell 7+ (or bash for Linux/macOS)
 [ ] ~45 minutes of uninterrupted time
 ```
+
+> **Commands removed in CLI 2.0.0:** `config`, `deploy`, `create-instance`, `setup infrastructure`, and `setup admin`. Record Sections 2 and 8 and Tests 3.2, 3.3, 5.2, and 7.2 as SKIP. The CLI no longer creates or deploys to Azure App Service; host the agent yourself.
 
 ---
 
@@ -38,9 +39,9 @@ Set-Location $testWorkspace
 
 ### Verify Prerequisites
 ```powershell
-dotnet --version        # Should be 10.0.x+
+dotnet --list-runtimes # For v3: Microsoft.NETCore.App and Microsoft.AspNetCore.App, both 10.0 or later
 az --version           # Should show version
-az account show        # Should show subscription
+az account show        # Should show the signed-in account
 ```
 
 ---
@@ -53,15 +54,15 @@ az account show        # Should show subscription
 - [ ] 1.3: Check for updates
 
 ### Section 2: Configuration ✅ ❌
-- [ ] 2.1: Interactive configuration wizard
-- [ ] 2.2: Validate generated configuration
-- [ ] 2.3: Import configuration from file
-- [ ] 2.4: Global configuration
+- [ ] 2.1: Interactive configuration wizard (SKIP)
+- [ ] 2.2: Validate wizard output (SKIP)
+- [ ] 2.3: Import configuration from file (SKIP)
+- [ ] 2.4: Global configuration (SKIP)
 
 ### Section 3: Setup - Infrastructure ✅ ❌
 - [ ] 3.1: Check requirements
-- [ ] 3.2: Create infrastructure (dry run)
-- [ ] 3.3: Create infrastructure (actual)
+- [ ] 3.2: Create infrastructure (dry run) (SKIP)
+- [ ] 3.3: Create infrastructure (actual) (SKIP)
 
 ### Section 4: Setup - Blueprint ✅ ❌
 - [ ] 4.1: Create agent blueprint
@@ -71,7 +72,7 @@ az account show        # Should show subscription
 
 ### Section 5: Setup - All-in-One ✅ ❌
 - [ ] 5.1: Setup all (new environment)
-- [ ] 5.2: Setup all --skip-infrastructure
+- [ ] 5.2: Setup all --skip-infrastructure (SKIP)
 
 ### Section 6: Develop - MCP ✅ ❌
 - [ ] 6.1: List available MCP servers
@@ -84,9 +85,9 @@ az account show        # Should show subscription
 
 ### Section 7: Develop - Dataverse ✅ ❌
 - [ ] 7.1: List Dataverse MCP servers
-- [ ] 7.2: Add Dataverse MCP server
+- [ ] 7.2: Add Dataverse MCP server (SKIP)
 
-### Section 8: Deployment ✅ ❌
+### Section 8: Deployment (SKIP: removed in CLI 2.0.0)
 - [ ] 8.1: Create test application
 - [ ] 8.2: Deploy application (dry run)
 - [ ] 8.3: Deploy application (actual)
@@ -128,7 +129,14 @@ az account show        # Should show subscription
 
 ### Installation
 ```bash
-dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+# Stable release
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli
+dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli
+
+# Preview release
+dotnet tool install --global Microsoft.Agents.A365.DevTools.Cli --prerelease
+dotnet tool update --global Microsoft.Agents.A365.DevTools.Cli --prerelease
+
 a365 --version
 ```
 
@@ -141,33 +149,31 @@ a365 query-entra blueprint-scopes              # Show blueprint permissions
 ### Setup
 ```bash
 a365 setup requirements             # Check prerequisites
-a365 setup infrastructure           # Create Azure resources
 a365 setup blueprint                # Create agent blueprint
 a365 setup permissions mcp          # Configure MCP permissions
 a365 setup permissions bot          # Configure bot permissions
+a365 setup permissions custom       # Configure custom resource permissions
+a365 setup permissions copilotstudio # Configure Copilot Studio permissions
 a365 setup all                      # All steps at once
-a365 setup all --skip-infrastructure # Skip infrastructure
 ```
 
 ### Develop
 ```bash
 a365 develop list-available         # List MCP servers in catalog
 a365 develop list-configured        # List local MCP servers
-a365 develop add                    # Add MCP server
-a365 develop remove                 # Remove MCP server
-a365 develop gettoken               # Get auth token
-a365 develop addpermissions         # Add MCP permissions
-a365 develop start-mock-tooling-server # Start mock server
+a365 develop add-mcp-servers <name> # Add MCP server
+a365 develop remove-mcp-servers <name> # Remove MCP server
+a365 develop get-token              # Get auth token
+a365 develop add-permissions        # Add MCP permissions to a custom app
+a365 develop start-mock-tooling-server # Start mock server (alias: mts)
 ```
 
-### Deploy
+### Develop MCP
 ```bash
-a365 deploy                         # Deploy application
-a365 deploy --dry-run               # Show deployment plan
-a365 deploy --inspect               # Pause before deploy
-a365 deploy --restart               # Use existing build
-a365 deploy app                     # Deploy app only
-a365 deploy mcp                     # Update MCP only
+a365 develop-mcp list-environments  # List Dataverse environments
+a365 develop-mcp list-servers -e <environment-id>  # List MCP servers in an environment
+a365 develop-mcp register-external-mcp-server      # Register an external MCP server
+a365 develop-mcp evaluate -u <server-url>          # Evaluate MCP tool schema quality
 ```
 
 ### Publish
@@ -180,6 +186,12 @@ a365 publish --dry-run              # Show publish plan
 ```bash
 a365 query-entra blueprint-scopes   # List blueprint scopes
 a365 query-entra instance-scopes    # List instance scopes
+a365 query-entra inheritance        # Verify inheritable permissions
+```
+
+### Logs
+```bash
+a365 logs export setup              # Export a redacted copy of the setup log
 ```
 
 ### Cleanup
@@ -190,11 +202,10 @@ a365 cleanup instance               # Remove instance
 a365 cleanup                        # Remove everything
 ```
 
-### Global Options
+### Common Options
 ```bash
---config, -c <file>                 # Specify config file
---verbose, -v                       # Enable verbose logging
---dry-run                           # Show plan without executing
+--verbose, -v                       # Enable verbose logging (most commands)
+--dry-run                           # Show plan without executing (most commands)
 --help, -h                          # Show help
 ```
 
@@ -206,16 +217,14 @@ a365 cleanup                        # Remove everything
 ```json
 {
   "tenantId": "00000000-0000-0000-0000-000000000000",
-  "subscriptionId": "00000000-0000-0000-0000-000000000000",
-  "resourceGroup": "rg-a365-test",
-  "location": "westus",
-  "webAppName": "webapp-test-1234",
   "agentIdentityDisplayName": "Test Agent Identity",
   "agentUserPrincipalName": "test.agent@domain.onmicrosoft.com",
   "deploymentProjectPath": "./test-app",
   "managerEmail": "manager@domain.com"
 }
 ```
+
+The `subscriptionId`, `resourceGroup`, `location`, `appServicePlanName`, `appServicePlanSku`, and `webAppName` properties were removed in CLI 2.0.0.
 
 ### Test Agent Names
 Use these patterns for test agents:
@@ -259,9 +268,12 @@ Naming convention:
 # Verify installation
 dotnet tool list -g | Select-String "Agent365"
 
-# Reinstall if needed
+# Reinstall if needed (add --prerelease for a preview build)
 dotnet tool uninstall -g Microsoft.Agents.A365.DevTools.Cli
-dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli
+
+# If the CLI fails to start, confirm the .NET 10 runtime is installed
+dotnet --list-runtimes
 
 # Restart terminal
 ```
@@ -392,17 +404,14 @@ Issues: ___________________
 
 ### Full Happy Path (45 min)
 ```bash
-# Install
-dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli --prerelease
+# Install (add --prerelease for a preview build)
+dotnet tool install -g Microsoft.Agents.A365.DevTools.Cli
 
 # Configure and set up
 a365 setup all --agent-name <agent-base-name>
 
-# Create test app
+# Create and host a test app with your own tooling (the CLI doesn't deploy code)
 dotnet new webapi -n TestAgent
-
-# Deploy
-a365 deploy
 
 # Publish
 a365 publish
@@ -417,9 +426,8 @@ a365 cleanup
 ### Quick Sanity Check (5 min)
 ```bash
 a365 --version
-a365 setup all --agent-name <agent-base-name>
 a365 setup requirements
-a365 deploy --dry-run
+a365 setup all --agent-name <agent-base-name> --dry-run
 a365 cleanup --dry-run
 ```
 
@@ -445,10 +453,10 @@ Watch for these files:
 └── test-report-[date].md         # Test results
 ```
 
-Global config location:
+Global config and log location:
 ```
-Windows: %APPDATA%\Microsoft\Agent365DevTools\a365.config.json
-Linux/Mac: ~/.config/Microsoft/Agent365DevTools/a365.config.json
+Windows: %LOCALAPPDATA%\Microsoft.Agents.A365.DevTools.Cli\ (logs in the logs\ subfolder)
+Linux/Mac: ~/.config/a365/ (or $XDG_CONFIG_HOME/a365/; logs in the logs/ subfolder)
 ```
 
 ---
@@ -464,7 +472,7 @@ $env:AGENT365_TEST_CLIENT_ID
 $env:AGENT365_TEST_MANAGER_EMAIL
 
 # CLI configuration (optional)
-$env:AGENT365_CONFIG_PATH           # Override default config location
+$env:A365_ENVIRONMENT               # Target environment (defaults to prod)
 ```
 
 ---
@@ -501,6 +509,7 @@ Target metrics for a successful test run:
 
 For help during testing:
 - **Issues**: File at github.com/microsoft/Agent365-devTools/issues
+- **Support policy**: See SUPPORT.md
 - **Docs**: learn.microsoft.com/microsoft-agent-365
 - **Security**: See SECURITY.md
 
