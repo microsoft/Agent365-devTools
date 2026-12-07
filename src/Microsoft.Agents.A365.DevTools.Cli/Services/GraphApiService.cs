@@ -2022,6 +2022,8 @@ public class GraphApiService
     /// Acquires a delegated Graph token via the custom app token provider (.default scope) so the
     /// token includes AgentRegistration.ReadWrite.All, or falls back to the az CLI Graph token.
     /// Returns the new agent registration ID on success (200 OK), or null on failure.
+    /// <paramref name="sourceAgentId"/> and <paramref name="sourcePlatform"/> identify an agent hosted on an external
+    /// platform; when omitted, sourceAgentId is the agent identity and no originatingStore is sent.
     /// </summary>
     public virtual async Task<(string? Id, bool AlreadyExisted)> RegisterAgentInstanceAsyncV2(
         string tenantId,
@@ -2030,7 +2032,9 @@ public class GraphApiService
         string? blueprintId,
         string? agentIdentityId,
         string? clientAppId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? sourceAgentId = null,
+        string? sourcePlatform = null)
     {
         // Resolve current user ID from Graph (needed for ownerIds and createdBy).
         var currentUserId = await GetCurrentUserObjectIdAsync(tenantId, ct);
@@ -2061,9 +2065,13 @@ public class GraphApiService
             payload["description"] = description;
         if (!string.IsNullOrWhiteSpace(blueprintId))
             payload["agentIdentityBlueprintId"] = blueprintId;
-        // sourceAgentId is required by the contract. Use agentIdentityId when available,
-        // fall back to blueprintId as the stable external identifier.
-        payload["sourceAgentId"] = !string.IsNullOrWhiteSpace(agentIdentityId) ? agentIdentityId : blueprintId ?? string.Empty;
+        // sourceAgentId is required by the contract. An external platform's agent ID wins when given;
+        // otherwise use agentIdentityId when available, falling back to blueprintId as the stable external identifier.
+        payload["sourceAgentId"] = !string.IsNullOrWhiteSpace(sourceAgentId)
+            ? sourceAgentId.Trim()
+            : !string.IsNullOrWhiteSpace(agentIdentityId) ? agentIdentityId : blueprintId ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(sourcePlatform))
+            payload["originatingStore"] = sourcePlatform.Trim();
         if (!string.IsNullOrWhiteSpace(agentIdentityId))
             payload["agentIdentityId"] = agentIdentityId;
         // managedByAppId must be the AgentX service app ID, not the CLI client app ID.

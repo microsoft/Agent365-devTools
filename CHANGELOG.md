@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 develop-mcp register-external-mcp-server` accepts an optional HTTPS refresh URL for External OAuth servers through `--idp-refresh-url` or the `externalOAuth.refreshUrl` field in the `--input-file` JSON (#531).
 - A support policy ([SUPPORT.md](https://github.com/microsoft/Agent365-devTools/blob/main/SUPPORT.md)) explains where to get help, file issues, and report security vulnerabilities (#533).
+- `a365 setup all` accepts `--source-agent-id` and `--source-platform` (or `sourceAgentId` and `sourcePlatform` in `a365.config.json`) to register a blueprint agent hosted on an external platform, such as Amazon Bedrock, under that platform's agent ID so Connected Platform sync doesn't register it again.
 
 ### Fixed
 

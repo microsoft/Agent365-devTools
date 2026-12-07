@@ -705,6 +705,81 @@ public class SetupCommandTests
     // ── Observability API permissions ──────────────────────────────────────────
 
     /// <summary>
+    /// Invalid --source-agent-id / --source-platform input must abort before touching Azure.
+    /// </summary>
+    [Theory]
+    [InlineData(new[] { "--source-agent-id", "arn:aws:bedrock:us-east-1:123456789012:agent/ABC" }, "--source-agent-id and --source-platform must be used together")]
+    [InlineData(new[] { "--source-platform", "AmazonBedrock" }, "--source-agent-id and --source-platform must be used together")]
+    [InlineData(new[] { "--source-agent-id", "  ", "--source-platform", "AmazonBedrock" }, "--source-agent-id requires a value")]
+    [InlineData(new[] { "--source-agent-id", "agent-id", "--source-platform", " " }, "--source-platform requires a value")]
+    [InlineData(new[] { "--source-agent-id", "agent-id", "--source-platform", "Bedrock" }, "Invalid --source-platform value 'Bedrock'. Allowed values: AmazonBedrock,")]
+    [InlineData(new[] { "--aiteammate", "true", "--source-agent-id", "agent-id", "--source-platform", "AmazonBedrock" }, "apply only to blueprint agents")]
+    public async Task SetupAll_SourceAgent_InvalidInput_ExitsWithCode1(string[] sourceArgs, string expectedError)
+    {
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(Task.FromResult(BlueprintConfig()));
+        var parser = new CommandLineBuilder(BuildSetupCommand()).Build();
+
+        var result = await parser.InvokeAsync(["all", .. sourceArgs, "--dry-run"], new TestConsole());
+
+        result.Should().Be(1, because: "the source agent ID and platform must be supplied together, non-blank, with a known platform, for a blueprint agent");
+        _mockLogger.Received().Log(
+            LogLevel.Error,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains(expectedError)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    /// <summary>
+    /// The flags override the config pair, the platform is normalized to its canonical name, and without
+    /// either the plan shows no source agent (registration unchanged).
+    /// </summary>
+    [Theory]
+    [InlineData(null, null, "", null)]
+    [InlineData("config-id", "servicenow", "", "config-id (platform: ServiceNow)")]
+    [InlineData("config-id", "ServiceNow", "--source-agent-id flag-id --source-platform amazonbedrock", "flag-id (platform: AmazonBedrock)")]
+    public async Task SetupAll_SourceAgent_FlagsOverrideConfig(string? configId, string? configPlatform, string flags, string? expectedPlanText)
+    {
+        var config = new Agent365Config
+        {
+            TenantId = "tenant",
+            AgentIdentityDisplayName = "agent",
+            AgentBlueprintDisplayName = "TestBlueprint",
+            DeploymentProjectPath = ".",
+            AiTeammate = false,
+            UseBlueprint = true,
+            SourceAgentId = configId,
+            SourcePlatform = configPlatform,
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(Task.FromResult(config));
+        var parser = new CommandLineBuilder(BuildSetupCommand()).Build();
+
+        var result = await parser.InvokeAsync($"all --aiteammate false {flags} --dry-run", new TestConsole());
+
+        result.Should().Be(0, because: "a valid source agent pair from flags or config is accepted");
+        if (expectedPlanText is null)
+        {
+            _mockLogger.DidNotReceive().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("source agent ID")),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+        }
+        else
+        {
+            _mockLogger.Received().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("source agent ID: " + expectedPlanText)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+        }
+    }
+
+    // ── Observability API permissions ──────────────────────────────────────────
+
+    /// <summary>
     /// Registered blueprint agents export telemetry with an app-only token, so the default (OBO) plan must not
     /// request Observability API permissions — the admin consent they need is what this default removes.
     /// </summary>

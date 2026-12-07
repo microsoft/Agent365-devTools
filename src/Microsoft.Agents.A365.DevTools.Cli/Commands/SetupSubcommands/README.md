@@ -19,7 +19,7 @@ This folder contains the workflow components for the `a365 setup` command. The s
 | **RequirementsSubcommand** | `RequirementsSubcommand.cs` | Validates prerequisites (Azure CLI, permissions) |
 | **SetupHelpers** | `SetupHelpers.cs` | Shared helper methods; `EnsureResourcePermissionsAsync` used by standalone callers and `CopilotStudioSubcommand` |
 | **SetupResults** | `SetupResults.cs` | Result models for setup operations |
-| **SetupContext** | `SetupContext.cs` | Context bundle threaded through orchestrator steps; exposes `AuthMode`, `IsOboMode`, `IsS2sMode`, `IsBothMode` |
+| **SetupContext** | `SetupContext.cs` | Context bundle threaded through orchestrator steps; exposes `AuthMode`, `IsOboMode`, `IsS2sMode`, `IsBothMode`, `SourceAgentId`, `SourcePlatform` |
 | **NonDwBlueprintSetupOrchestrator** | `NonDwBlueprintSetupOrchestrator.cs` | Blueprint-based non-DW setup flow; stamps inheritable permissions + S2S grants on the blueprint, then gates agent identity grants by `authMode` (skipping the per-identity S2S grant when the role is already inherited) |
 
 ---
@@ -123,6 +123,45 @@ Automated messaging endpoint registration is not available for this tenant yet. 
 ```
 
 and the `a365 setup all` summary includes an "Action Required" entry with the Teams Developer Portal URL. The command does not fail — other setup steps still complete.
+
+---
+
+### Agents hosted on an external platform (`--source-agent-id`, `--source-platform`)
+
+When a blueprint agent runs on an external platform that an admin may also connect through Connected Platform sync (for example Amazon Bedrock or ServiceNow), pass the agent's ID on that platform. The agent registration then carries `sourceAgentId` = that ID and `originatingStore` = the platform, so Connected Platform sync recognizes the agent and doesn't register it a second time.
+
+```bash
+a365 setup all --source-agent-id arn:aws:bedrock:us-east-1:123456789012:agent/ABCDEFGHIJ --source-platform AmazonBedrock
+
+# Also works with --agent-registration-only
+a365 setup all --agent-registration-only --source-agent-id <id> --source-platform <platform>
+```
+
+- Both options are required together; a blank value, only one of the two, or an unknown platform fails with exit code 1. They apply to blueprint agents only (not `--aiteammate`).
+- `--source-platform` is case-insensitive and is normalized to the names in the table below.
+- `sourceAgentId` and `sourcePlatform` can also be set in `a365.config.json`; the options override them.
+- Without them, the registration is unchanged: `sourceAgentId` is the agent identity and no `originatingStore` is sent.
+- The values are applied only when the registration is created. If the agent is already registered, setup keeps the existing registration and warns; delete it (for example with `a365 cleanup`) and re-run setup to apply them.
+- The dry-run plan and setup summary show `Source agent ID: <id> (platform: <name>)`, `-v` logs the registration request body, and `a365.generated.config.json` records the `sourceAgentId` and `sourcePlatform` the stored registration (`agentRegistrationId`) was created with.
+
+Pass the ID **exactly** as Connected Platform sync builds it (matching ignores letter case and surrounding spaces, nothing else):
+
+| `--source-platform` | Agent | `--source-agent-id` | Notes |
+|---|---|---|---|
+| `AmazonBedrock` | Bedrock agent | Agent ARN: `arn:aws:bedrock:<region>:<account-id>:agent/<agent-id>` | |
+| `BedrockAgentCore` | AgentCore runtime or harness | The runtime's `agentRuntimeArn` (`arn:aws:bedrock-agentcore:<region>:<account-id>:runtime/<runtime-id>`), or the harness ARN, as AWS returns it | Harness ARN format to be confirmed |
+| `GoogleVertexAI` | Vertex AI Agent Engine | The reasoning engine's resource `name` (`projects/<project>/locations/<location>/reasoningEngines/<id>`), **URL-encoded** (`/` as `%2f`) | Whether `<project>` is the project number or ID: use `name` as the API returns it |
+| `GoogleGemini` | Gemini Enterprise agent | The agent's resource `name`, **URL-encoded** (`/` as `%2f`) | Resource path shape to be confirmed |
+| `Salesforce` | Agentforce agent | `salesforce:agentforce::<18-char org ID>:agent/<18-char BotDefinition ID>` | To be confirmed: used only when Connected Platform sync's structured-ID setting is on; otherwise the legacy `<instance host>--salesforce--<bot ID>` |
+| `ServiceNow` | AI Agent Studio agent | `servicenow:ai-agent-studio::<instance_id>:agent/<sys_id>` (32-character hex, lowercase) | Bare `sys_id` when the instance ID can't be read |
+| `UiPath` | Orchestrator agent | `uipath:orchestrator::<organization>:tenant/<tenant>/folder/<folder>/release/<release>` (GUIDs, lowercase) | Bare release key when a part can't be read |
+| `Databricks` | Genie space | `genie-<space-id>` | |
+| `DatabricksUnityCatalog`, `DatabricksUnityCatalogAws`, `DatabricksUnityCatalogGcp` | Unity Catalog MCP service (metastore on Azure, AWS, GCP) | `databricks:unity-catalog:<cloud>:<metastore-id>:mcp-service/<service-id>`, lowercase | |
+| `SnowflakeAI` | Cortex agent | `snowflake:cortex:<region-id>:<account-locator>:database/<db>/schema/<schema>/agent/<name>/created/<created-on-epoch-ms>`; `%`, `/` and `:` in the database, schema and name are percent-encoded | |
+| `AnthropicClaude` | Managed agent | `anthropic:managed-agents::<organization-uuid>:workspace/<workspace-id>/agent/<agent-id>` | |
+| `OpenAI` | Agents API agent | `openai:agents-api::project/<project-id>/agent/<agent-id>` | |
+| `SAP` | Agent Gateway agent | `sap:agent-gateway::<global-tenant-id>:agent/<ORD ID including :vN>` | |
+| `OCIGenAI` | OCI Generative AI agent | The agent's OCID (`id`) | |
 
 ---
 

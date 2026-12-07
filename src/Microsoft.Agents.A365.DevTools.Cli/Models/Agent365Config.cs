@@ -38,6 +38,7 @@ public class Agent365Config
 
         if (string.IsNullOrWhiteSpace(AgentIdentityDisplayName)) errors.Add("agentIdentityDisplayName is required.");
         ValidateAuthMode(AuthMode, errors);
+        ValidateSourceAgent(SourceAgentId, SourcePlatform, errors);
 
         // Validate custom blueprint permissions
         if (CustomBlueprintPermissions != null && CustomBlueprintPermissions.Count > 0)
@@ -109,6 +110,19 @@ public class Agent365Config
         {
             errors.Add($"authMode '{value}' is invalid. Allowed values: obo, s2s, both.");
         }
+    }
+
+    /// <summary>
+    /// Validates that sourceAgentId and sourcePlatform are set together and that the platform is a known one.
+    /// </summary>
+    private static void ValidateSourceAgent(string? sourceAgentId, string? sourcePlatform, List<string> errors)
+    {
+        var hasId = !string.IsNullOrWhiteSpace(sourceAgentId);
+        var hasPlatform = !string.IsNullOrWhiteSpace(sourcePlatform);
+        if (hasId != hasPlatform)
+            errors.Add("sourceAgentId and sourcePlatform must be set together.");
+        if (hasPlatform && SourcePlatforms.Normalize(sourcePlatform) is null)
+            errors.Add(SourcePlatforms.InvalidPlatformMessage("sourcePlatform", sourcePlatform!));
     }
 
     // ========================================================================
@@ -302,6 +316,20 @@ public class Agent365Config
     [JsonPropertyName("deploymentProjectPath")]
     public string DeploymentProjectPath { get; init; } = string.Empty;
 
+    /// <summary>
+    /// The agent's ID on the external platform it runs on (for example an Amazon Bedrock agent ARN), sent as the
+    /// registration's sourceAgentId. Set together with <see cref="SourcePlatform"/>; overridden by --source-agent-id.
+    /// </summary>
+    [JsonPropertyName("sourceAgentId")]
+    public string? SourceAgentId { get; init; }
+
+    /// <summary>
+    /// The external platform of <see cref="SourceAgentId"/>, one of <see cref="SourcePlatforms.All"/> (case-insensitive),
+    /// sent as the registration's originatingStore. Overridden by --source-platform.
+    /// </summary>
+    [JsonPropertyName("sourcePlatform")]
+    public string? SourcePlatform { get; init; }
+
     #endregion
 
     /// <summary>
@@ -420,6 +448,19 @@ public class Agent365Config
     /// </summary>
     [JsonPropertyName("agentRegistrationId")]
     public string? AgentRegistrationId { get; set; }
+
+    /// <summary>
+    /// Source agent ID the stored registration was created with; null when the CLI default (agent identity) was used.
+    /// [JsonIgnore] avoids a key collision with the static <see cref="SourceAgentId"/>, as for <see cref="BotMessagingEndpoint"/>.
+    /// </summary>
+    [JsonIgnore]
+    [JsonPropertyName("sourceAgentId")]
+    public string? RegisteredSourceAgentId { get; set; }
+
+    /// <summary>Source platform the stored registration was created with (generated config "sourcePlatform").</summary>
+    [JsonIgnore]
+    [JsonPropertyName("sourcePlatform")]
+    public string? RegisteredSourcePlatform { get; set; }
 
     /// <summary>
     /// Azure AD object ID for the agent blueprint application.
@@ -704,6 +745,8 @@ public class Agent365Config
             ManagerEmail = this.ManagerEmail,
             AgentUserUsageLocation = this.AgentUserUsageLocation,
             DeploymentProjectPath = this.DeploymentProjectPath,
+            SourceAgentId = this.SourceAgentId,
+            SourcePlatform = this.SourcePlatform,
             AgentDescription = this.AgentDescription,
             McpDefaultServers = this.McpDefaultServers,
             CustomBlueprintPermissions = permissions,
