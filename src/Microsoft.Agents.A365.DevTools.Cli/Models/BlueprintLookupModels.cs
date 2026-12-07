@@ -12,6 +12,7 @@ public class BlueprintLookupResult
     public string? ObjectId { get; set; }
     public string? AppId { get; set; }
     public string? DisplayName { get; set; }
+    public string? SignInAudience { get; set; }
     public string? LookupMethod { get; set; }
     public bool RequiresPersistence { get; set; }
     public string? ErrorMessage { get; set; }

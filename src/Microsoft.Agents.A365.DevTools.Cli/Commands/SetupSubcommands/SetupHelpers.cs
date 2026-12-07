@@ -17,6 +17,42 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 /// </summary>
 internal static class SetupHelpers
 {
+    /// <summary>Creates the shared --blueprint-audience option used by 'setup all' and 'setup blueprint'.</summary>
+    internal static System.CommandLine.Option<string?> CreateBlueprintAudienceOption() => new(
+        "--blueprint-audience",
+        description: "Sign-in audience for a newly created agent blueprint.\n" +
+                     $"  {ConfigConstants.BlueprintSignInAudienceMultiTenant} - multi-tenant (default).\n" +
+                     $"  {ConfigConstants.BlueprintSignInAudienceSingleTenant}        - single-tenant; use when tenant policy blocks multi-tenant apps.\n" +
+                     "Overrides agentBlueprintSignInAudience in a365.config.json. Has no effect on an existing blueprint.");
+
+    /// <summary>
+    /// Reads and validates --blueprint-audience. Returns false (and sets exit code 1) when the value is
+    /// specified but invalid; <paramref name="audience"/> is the canonical value or null when omitted.
+    /// </summary>
+    internal static bool TryGetBlueprintAudienceOption(
+        System.CommandLine.Invocation.InvocationContext context,
+        System.CommandLine.Option<string?> option,
+        ILogger logger,
+        out string? audience)
+    {
+        audience = null;
+        if (context.ParseResult.CommandResult.FindResultFor(option) is null)
+            return true;
+
+        var raw = context.ParseResult.GetValueForOption(option);
+        audience = ConfigConstants.NormalizeBlueprintSignInAudience(raw);
+        if (audience is not null)
+            return true;
+
+        logger.LogError(
+            "Invalid --blueprint-audience value '{Value}'. Allowed values: {MultiTenant}, {SingleTenant}.",
+            raw,
+            ConfigConstants.BlueprintSignInAudienceMultiTenant,
+            ConfigConstants.BlueprintSignInAudienceSingleTenant);
+        context.ExitCode = 1;
+        return false;
+    }
+
     // ── Dry-run layout helpers ─────────────────────────────────────────────────
     // Shared by PrintDwSetupAllDryRunPlan (DW path) and NonDwBlueprintSetupOrchestrator.PrintDryRunPlan
     // (non-DW path) so the column width and blueprint-reuse wording stay in sync.
@@ -1674,9 +1710,12 @@ internal static class SetupHelpers
         string[] rawArgs,
         Agent365Config? config = null,
         bool isM365 = false,
-        string? messagingEndpointOverride = null)
+        string? messagingEndpointOverride = null,
+        string? blueprintSignInAudience = null)
     {
         var sub = new string(' ', DryRunValCol);
+        var audienceLabel = ConfigConstants.GetBlueprintAudienceLabel(
+            ConfigConstants.ResolveBlueprintSignInAudience(blueprintSignInAudience, config?.AgentBlueprintSignInAudience));
 
         var cmdArgs = string.Join(' ', rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)));
         logger.LogInformation("Dry run: a365 {Args} --dry-run", cmdArgs);
@@ -1702,9 +1741,9 @@ internal static class SetupHelpers
         {
             var blueprintDisplayName = config?.AgentBlueprintDisplayName;
             if (!string.IsNullOrWhiteSpace(blueprintDisplayName))
-                logger.LogInformation(DryRunRow(3, "Blueprint") + "create (multi-tenant): {DisplayName}", blueprintDisplayName);
+                logger.LogInformation(DryRunRow(3, "Blueprint") + "create ({Audience}): {DisplayName}", audienceLabel, blueprintDisplayName);
             else
-                logger.LogInformation(DryRunRow(3, "Blueprint") + "create (multi-tenant)");
+                logger.LogInformation(DryRunRow(3, "Blueprint") + "create ({Audience})", audienceLabel);
             logger.LogInformation(sub + "create service principal");
             logger.LogInformation(sub + "create client secret");
             logger.LogInformation(sub + "create federated identity credential (FIC)");

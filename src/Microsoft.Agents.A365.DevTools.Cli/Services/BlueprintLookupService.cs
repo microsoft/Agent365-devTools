@@ -14,6 +14,8 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Services;
 /// </summary>
 public class BlueprintLookupService
 {
+    private const string BlueprintCollectionPath = "/beta/applications/microsoft.graph.agentIdentityBlueprint";
+
     private readonly ILogger<BlueprintLookupService> _logger;
     private readonly GraphApiService _graphApiService;
 
@@ -92,17 +94,17 @@ public class BlueprintLookupService
     }
 
     /// <summary>
-    /// Get blueprint application by display name and sign-in audience (fallback path for migration).
+    /// Get blueprint application by display name (fallback path for migration).
+    /// Only agent identity blueprints are matched; sign-in audience is not a criterion.
     /// </summary>
     /// <param name="tenantId">The tenant ID for authentication</param>
     /// <param name="displayName">The blueprint display name to search for</param>
-    /// <param name="signInAudience">The sign-in audience (default: AzureADMultipleOrgs)</param>
+    /// <param name="preferredObjectId">Stored object ID used to pick among multiple matches</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Lookup result with blueprint details if found</returns>
     public async Task<BlueprintLookupResult> GetApplicationByDisplayNameAsync(
         string tenantId,
         string displayName,
-        string signInAudience = "AzureADMultipleOrgs",
         string? preferredObjectId = null,
         CancellationToken cancellationToken = default)
     {
@@ -112,12 +114,13 @@ public class BlueprintLookupService
 
             // Escape single quotes in displayName for OData filter
             var escapedDisplayName = displayName.Replace("'", "''");
-            var filter = $"displayName eq '{escapedDisplayName}' and signInAudience eq '{signInAudience}'";
+            var filter = $"displayName eq '{escapedDisplayName}'";
 
+            // The type cast restricts matches to blueprints; this endpoint requires AgentIdentityBlueprint.* scopes.
             var response = await _graphApiService.GraphGetWithResponseAsync(
                 tenantId,
-                $"/beta/applications?$filter={Uri.EscapeDataString(filter)}",
-                scopes: [AuthenticationConstants.ApplicationReadAllScope],
+                $"{BlueprintCollectionPath}?$filter={Uri.EscapeDataString(filter)}",
+                scopes: [AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope],
                 ct: cancellationToken);
 
             if (!response.IsSuccess)
@@ -228,6 +231,10 @@ public class BlueprintLookupService
             var objectId = idElement.GetString();
             var appId = appIdElement.GetString();
             var foundDisplayName = displayNameElement.GetString();
+            var foundSignInAudience = selected.TryGetProperty("signInAudience", out var audienceElement) &&
+                audienceElement.ValueKind == JsonValueKind.String
+                    ? audienceElement.GetString()
+                    : null;
 
             if (!string.IsNullOrWhiteSpace(preferredObjectId) &&
                 !string.Equals(objectId, preferredObjectId, StringComparison.OrdinalIgnoreCase))
@@ -246,6 +253,7 @@ public class BlueprintLookupService
                 ObjectId = objectId,
                 AppId = appId,
                 DisplayName = foundDisplayName,
+                SignInAudience = foundSignInAudience,
                 LookupMethod = "displayName",
                 RequiresPersistence = true
             };

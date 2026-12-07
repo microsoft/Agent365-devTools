@@ -38,6 +38,7 @@ public class Agent365Config
 
         if (string.IsNullOrWhiteSpace(AgentIdentityDisplayName)) errors.Add("agentIdentityDisplayName is required.");
         ValidateAuthMode(AuthMode, errors);
+        ValidateBlueprintSignInAudience(AgentBlueprintSignInAudience, errors);
 
         // Validate custom blueprint permissions
         if (CustomBlueprintPermissions != null && CustomBlueprintPermissions.Count > 0)
@@ -83,6 +84,7 @@ public class Agent365Config
             ValidateGuid(ClientAppId, nameof(ClientAppId), errors);
         if (string.IsNullOrWhiteSpace(AgentIdentityDisplayName)) errors.Add("agentIdentityDisplayName is required.");
         ValidateAuthMode(AuthMode, errors);
+        ValidateBlueprintSignInAudience(AgentBlueprintSignInAudience, errors);
 
         return errors;
     }
@@ -108,6 +110,15 @@ public class Agent365Config
         if (normalised is not ("obo" or "s2s" or "both"))
         {
             errors.Add($"authMode '{value}' is invalid. Allowed values: obo, s2s, both.");
+        }
+    }
+
+    private static void ValidateBlueprintSignInAudience(string? value, List<string> errors)
+    {
+        if (value is null) return;
+        if (ConfigConstants.NormalizeBlueprintSignInAudience(value) is null)
+        {
+            errors.Add($"agentBlueprintSignInAudience '{value}' is invalid. Allowed values: {ConfigConstants.BlueprintSignInAudienceMultiTenant}, {ConfigConstants.BlueprintSignInAudienceSingleTenant}.");
         }
     }
 
@@ -257,6 +268,22 @@ public class Agent365Config
     /// </summary>
     [JsonPropertyName("agentBlueprintDisplayName")]
     public string? AgentBlueprintDisplayName { get; init; }
+
+    /// <summary>
+    /// Sign-in audience used when creating the agent blueprint application:
+    /// "AzureADMultipleOrgs" (default) or "AzureADMyOrg" (single-tenant). Ignored for existing blueprints.
+    /// </summary>
+    [JsonPropertyName("agentBlueprintSignInAudience")]
+    public string? AgentBlueprintSignInAudience { get => _agentBlueprintSignInAudience; init => _agentBlueprintSignInAudience = value; }
+    private string? _agentBlueprintSignInAudience;
+
+    /// <summary>Returns a shallow copy with <see cref="AgentBlueprintSignInAudience"/> replaced (used for CLI overrides).</summary>
+    internal Agent365Config WithBlueprintSignInAudience(string? audience)
+    {
+        var copy = (Agent365Config)MemberwiseClone();
+        copy._agentBlueprintSignInAudience = audience;
+        return copy;
+    }
 
     /// <summary>
     /// User Principal Name (UPN) for the agentic user to be created in Azure AD.
@@ -699,6 +726,7 @@ public class Agent365Config
             NeedAzureOpenAI = this.NeedAzureOpenAI,
             AgentIdentityDisplayName = this.AgentIdentityDisplayName,
             AgentBlueprintDisplayName = this.AgentBlueprintDisplayName,
+            AgentBlueprintSignInAudience = this.AgentBlueprintSignInAudience,
             AgentUserPrincipalName = this.AgentUserPrincipalName,
             AgentUserDisplayName = this.AgentUserDisplayName,
             ManagerEmail = this.ManagerEmail,

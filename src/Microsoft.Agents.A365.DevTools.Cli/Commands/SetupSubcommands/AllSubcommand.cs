@@ -165,6 +165,8 @@ internal static class AllSubcommand
                         "is a post-deploy artifact, so it can be set later with\n" +
                         "'a365 setup blueprint --endpoint-only --messaging-endpoint <url>'.");
 
+        var blueprintAudienceOption = SetupHelpers.CreateBlueprintAudienceOption();
+
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(skipInfrastructureOption);
@@ -177,6 +179,7 @@ internal static class AllSubcommand
         command.AddOption(authModeOption);
         command.AddOption(skipSpProvisioningOption);
         command.AddOption(messagingEndpointOption);
+        command.AddOption(blueprintAudienceOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -221,6 +224,9 @@ internal static class AllSubcommand
                 context.ExitCode = 1;
                 return;
             }
+
+            if (!SetupHelpers.TryGetBlueprintAudienceOption(context, blueprintAudienceOption, logger, out var blueprintAudienceFlag))
+                return;
 
             // --authmode validation
             if (authMode is not null && authMode is not ("obo" or "s2s" or "both"))
@@ -269,6 +275,7 @@ internal static class AllSubcommand
                             AgentDescription = agentName,
                             AiTeammate = false,
                             UseBlueprint = true,
+                            AgentBlueprintSignInAudience = blueprintAudienceFlag,
                         };
                     }
                     else
@@ -287,6 +294,8 @@ internal static class AllSubcommand
                             context.ExitCode = 1;
                             return;
                         }
+                        if (blueprintAudienceFlag is not null)
+                            nonDwConfig = nonDwConfig.WithBlueprintSignInAudience(blueprintAudienceFlag);
 
                         // Log resolved config so the user can verify the inferred values
                         logger.LogInformation("Bootstrap config resolved:");
@@ -364,6 +373,8 @@ internal static class AllSubcommand
                         return;
                     }
                     catch when (dryRun) { /* config is optional for dry-run; falls through to DW dry-run plan */ }
+                    if (nonDwConfig != null && blueprintAudienceFlag is not null)
+                        nonDwConfig = nonDwConfig.WithBlueprintSignInAudience(blueprintAudienceFlag);
                     // If aiteammate was not explicitly set, respect what the config says
                     // (allows existing AI Teammate configs to keep working without --aiteammate true)
                     if (nonDwConfig != null && !aiTeammateFlag.HasValue && !nonDwConfig.IsBlueprintAgent && !dryRun)
@@ -466,7 +477,7 @@ internal static class AllSubcommand
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* config is optional for dry-run display */ }
-                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag);
+                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag, blueprintAudienceFlag);
                 return;
             }
 
@@ -496,6 +507,7 @@ internal static class AllSubcommand
                         AgentBlueprintDisplayName = $"{agentName} Blueprint",
                         AgentDescription = agentName!,
                         AiTeammate = true,
+                        AgentBlueprintSignInAudience = blueprintAudienceFlag,
                     };
                     if (resolver != null)
                     {
@@ -519,6 +531,8 @@ internal static class AllSubcommand
                     try
                     {
                         setupConfig = await configService.LoadAsync(config.FullName);
+                        if (blueprintAudienceFlag is not null)
+                            setupConfig = setupConfig.WithBlueprintSignInAudience(blueprintAudienceFlag);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (ConfigFileNotFoundException ex)
@@ -1115,6 +1129,8 @@ internal static class AllSubcommand
             ["aiTeammate"] = config.AiTeammate,
             ["useBlueprint"] = config.UseBlueprint,
         };
+        if (config.AgentBlueprintSignInAudience is not null)
+            staticFields["agentBlueprintSignInAudience"] = config.AgentBlueprintSignInAudience;
 
         var json = JsonSerializer.Serialize(staticFields, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(path, json);

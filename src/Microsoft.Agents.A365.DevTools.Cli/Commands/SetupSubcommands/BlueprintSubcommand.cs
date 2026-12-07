@@ -182,6 +182,8 @@ internal static class BlueprintSubcommand
                          "No setup steps are performed.\n" +
                          "On Windows, requires the same machine and user account that ran setup.");
 
+        var blueprintAudienceOption = SetupHelpers.CreateBlueprintAudienceOption();
+
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
         command.AddOption(verboseOption);
@@ -193,6 +195,7 @@ internal static class BlueprintSubcommand
         command.AddOption(skipRequirementsOption);
         command.AddOption(m365Option);
         command.AddOption(showSecretOption);
+        command.AddOption(blueprintAudienceOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -321,6 +324,9 @@ internal static class BlueprintSubcommand
                 return;
             }
 
+            if (!SetupHelpers.TryGetBlueprintAudienceOption(context, blueprintAudienceOption, logger, out var blueprintAudienceFlag))
+                return;
+
             // Dry-run: attempt config resolution gracefully so the flag works without a config file.
             if (dryRun)
             {
@@ -336,6 +342,10 @@ internal static class BlueprintSubcommand
                     logger.LogInformation("  - Display Name: (pass --agent-name to preview)");
                 if (!string.IsNullOrWhiteSpace(dryRunConfig?.TenantId))
                     logger.LogInformation("  - Tenant: {TenantId}", dryRunConfig!.TenantId);
+                var dryRunAudience = ConfigConstants.ResolveBlueprintSignInAudience(
+                    blueprintAudienceFlag, dryRunConfig?.AgentBlueprintSignInAudience);
+                logger.LogInformation("  - Sign-in audience: {Audience} ({Label})",
+                    dryRunAudience, ConfigConstants.GetBlueprintAudienceLabel(dryRunAudience));
                 logger.LogInformation("  - Would request admin consent for Graph and Connectivity APIs");
                 if (!skipEndpointRegistration)
                     logger.LogInformation("  - Would register messaging endpoint");
@@ -443,7 +453,8 @@ internal static class BlueprintSubcommand
                 skipEndpointRegistration,
                 correlationId: correlationId,
                 confirmationProvider: confirmationProvider,
-                isM365: isM365
+                isM365: isM365,
+                options: new BlueprintCreationOptions(SignInAudience: blueprintAudienceFlag)
                 );
 
         });
@@ -898,6 +909,23 @@ internal static class BlueprintSubcommand
     }
 
     /// <summary>
+    /// Points users at the single-tenant option when an Entra app policy blocks the blueprint audience.
+    /// </summary>
+    internal static void LogSignInAudiencePolicyHint(ILogger logger, string? errorContent, string signInAudience)
+    {
+        if (string.IsNullOrEmpty(errorContent) ||
+            !errorContent.Contains("SignInAudienceNotAllowedAsPerAppPolicy", StringComparison.OrdinalIgnoreCase) ||
+            signInAudience == ConfigConstants.BlueprintSignInAudienceSingleTenant)
+        {
+            return;
+        }
+
+        logger.LogError(
+            "Your tenant's app management policy does not allow '{SignInAudience}' applications. To create a single-tenant blueprint, set \"agentBlueprintSignInAudience\": \"{SingleTenant}\" in a365.config.json or pass --blueprint-audience {SingleTenant}.",
+            signInAudience, ConfigConstants.BlueprintSignInAudienceSingleTenant, ConfigConstants.BlueprintSignInAudienceSingleTenant);
+    }
+
+    /// <summary>
     /// Creates Agent Blueprint application using Graph API
     /// Implements displayName-first discovery for idempotency: always searches by displayName from a365.config.json (the source of truth).
     /// Cached objectIds are only used for dependent resources (FIC, etc.) after blueprint existence is confirmed.
@@ -957,6 +985,18 @@ internal static class BlueprintSubcommand
                     logger.LogDebug("Object ID: {ObjectId}", lookupResult.ObjectId);
                 }
 
+                // Warn only on an explicit request; a default rerun should silently reuse any existing blueprint.
+                var explicitAudience = ConfigConstants.NormalizeBlueprintSignInAudience(
+                    options?.SignInAudience ?? setupConfig.AgentBlueprintSignInAudience);
+                if (explicitAudience is not null &&
+                    !string.IsNullOrWhiteSpace(lookupResult.SignInAudience) &&
+                    !string.Equals(lookupResult.SignInAudience, explicitAudience, StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogWarning(
+                        "Existing blueprint uses sign-in audience '{ExistingAudience}', not the requested '{RequestedAudience}'. Reusing it; the audience only applies when a new blueprint is created.",
+                        lookupResult.SignInAudience, explicitAudience);
+                }
+
                 existingObjectId = lookupResult.ObjectId;
                 existingAppId = lookupResult.AppId;
                 blueprintAlreadyExists = true;
@@ -969,7 +1009,7 @@ internal static class BlueprintSubcommand
                     errorDetails: [lookupResult.ErrorMessage],
                     mitigationSteps:
                     [
-                        "Confirm the CLI application has Microsoft Graph Application.Read.All consent.",
+                        "Confirm the CLI application has Microsoft Graph AgentIdentityBlueprint.ReadWrite.All consent.",
                         "Sign in again, then retry setup."
                     ]);
             }
@@ -1151,11 +1191,15 @@ internal static class BlueprintSubcommand
             }
 
             // Define the application manifest with @odata.type for Agent Identity Blueprint
+            var signInAudience = ConfigConstants.ResolveBlueprintSignInAudience(
+                options?.SignInAudience, setupConfig.AgentBlueprintSignInAudience);
+            logger.LogInformation("Sign-in audience: {SignInAudience} ({AudienceLabel})",
+                signInAudience, ConfigConstants.GetBlueprintAudienceLabel(signInAudience));
             var appManifest = new JsonObject
             {
                 ["@odata.type"] = "Microsoft.Graph.AgentIdentityBlueprint", // CRITICAL: Required for Agent Blueprint type
                 ["displayName"] = displayName,
-                ["signInAudience"] = "AzureADMultipleOrgs", // Multi-tenant
+                ["signInAudience"] = signInAudience,
                 ["managerApplications"] = new JsonArray(AuthenticationConstants.A365ManagerAppId) // required to enable manageability for A365
             };
 
@@ -1251,6 +1295,7 @@ internal static class BlueprintSubcommand
                             {
                                 errorContent = await appResponse.Content.ReadAsStringAsync(ct);
                                 logger.LogError("Failed to create application (all fallbacks exhausted): {Status} - {Error}", appResponse.StatusCode, errorContent);
+                                LogSignInAudiencePolicyHint(logger, errorContent, signInAudience);
                                 appResponse.Dispose();
                                 return (false, null, null, null, alreadyExisted: false, graphPermissionsConfigured: false, graphInheritablePermissionsFailed: false, graphInheritablePermissionsError: null, ficConfigured: false, ficError: null, adminConsentUrl: null);
                             }
@@ -1260,6 +1305,7 @@ internal static class BlueprintSubcommand
                         else
                         {
                             logger.LogError("Failed to create application (fallback): {Status} - {Error}", appResponse.StatusCode, errorContent);
+                            LogSignInAudiencePolicyHint(logger, errorContent, signInAudience);
                             appResponse.Dispose();
                             return (false, null, null, null, alreadyExisted: false, graphPermissionsConfigured: false, graphInheritablePermissionsFailed: false, graphInheritablePermissionsError: null, ficConfigured: false, ficError: null, adminConsentUrl: null);
                         }
@@ -1268,6 +1314,7 @@ internal static class BlueprintSubcommand
                 else
                 {
                     logger.LogError("Failed to create application: {Status} - {Error}", appResponse.StatusCode, errorContent);
+                    LogSignInAudiencePolicyHint(logger, errorContent, signInAudience);
                     appResponse.Dispose();
                     return (false, null, null, null, alreadyExisted: false, graphPermissionsConfigured: false, graphInheritablePermissionsFailed: false, graphInheritablePermissionsError: null, ficConfigured: false, ficError: null, adminConsentUrl: null);
                 }
