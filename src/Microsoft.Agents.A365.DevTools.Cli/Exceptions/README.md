@@ -125,7 +125,7 @@ if (string.IsNullOrEmpty(config.TenantId))
     throw new ConfigurationValidationException(
         "TenantId is required",
         ErrorCodes.ConfigurationError,
-        "Run 'a365 config init' to configure your environment"
+        "Run 'a365 setup all --agent-name <name>' to configure your environment"
     );
 }
 

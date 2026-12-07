@@ -10,15 +10,15 @@ This folder contains CLI command implementations. Each command inherits from `As
 
 | Command | File | Description |
 |---------|------|-------------|
-| **config** | `ConfigCommand.cs` | Configuration management (`init`, `display`) |
-| **setup** | `SetupCommand.cs` | Agent blueprint creation and messaging endpoint registration |
-| **create-instance** | `CreateInstanceCommand.cs` | Agent identity, licenses, and notifications setup |
-| **deploy** | `DeployCommand.cs` | Multiplatform deployment to Azure App Service |
+| **setup** | `SetupCommand.cs` | Agent blueprint creation, permissions, and messaging endpoint registration |
 | **cleanup** | `CleanupCommand.cs` | Delete agent resources (blueprint, instance, Azure) |
 | **publish** | `PublishCommand.cs` | Package agent manifest for upload to Microsoft 365 Admin Center |
-| **query-entra** | `QueryEntraCommand.cs` | Query Entra ID scopes for blueprints and instances |
-| **develop** | `DevelopCommand.cs` | Development utilities (tokens, permissions, mock server) |
-| **develop-mcp** | `DevelopMcpCommand.cs` | MCP server management in Dataverse environments |
+| **query-entra** | `QueryEntraCommand.cs` | Query Entra ID scopes, consent, and inheritance for blueprints and instances |
+| **develop** | `DevelopCommand.cs` | Development utilities (MCP servers in ToolingManifest.json, tokens, permissions, mock server) |
+| **develop-mcp** | `DevelopMcpCommand.cs` | MCP server management in Dataverse environments, external server registration (`RegisterCommandExecutor.cs`), agent access grants (`McpServerPermissionsSubcommands.cs`), and schema evaluation |
+| **logs** | `LogsCommand.cs` | Export redacted copies of CLI diagnostic logs |
+
+`CreateInstanceCommand.cs` remains in the source tree, but `create-instance` isn't registered as a command. The `config`, `deploy`, and `setup infrastructure` commands were removed in version 2.0.0.
 
 ---
 
@@ -26,7 +26,7 @@ This folder contains CLI command implementations. Each command inherits from `As
 
 | Folder | Description |
 |--------|-------------|
-| **[SetupSubcommands/](SetupSubcommands/README.md)** | Setup workflow components (blueprint, infrastructure, permissions) |
+| **[SetupSubcommands/](SetupSubcommands/README.md)** | Setup workflow components (requirements, blueprint, permissions) |
 | **DevelopSubcommands/** | Development command components (tokens, permissions, mock server) |
 
 ---

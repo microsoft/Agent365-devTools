@@ -13,7 +13,6 @@ This folder contains the workflow components for the `a365 setup` command. The s
 | **AllSubcommand** | `AllSubcommand.cs` | Orchestrates the complete setup workflow (`a365 setup all`) |
 | **BlueprintSubcommand** | `BlueprintSubcommand.cs` | Creates agent blueprint application registration |
 | **BlueprintCreationOptions** | `BlueprintCreationOptions.cs` | Options record for blueprint creation (e.g. `DeferConsent`) |
-| **InfrastructureSubcommand** | `InfrastructureSubcommand.cs` | Provisions Azure infrastructure (App Service, etc.) |
 | **PermissionsSubcommand** | `PermissionsSubcommand.cs` | Configures Graph API permissions and admin consent |
 | **BatchPermissionsOrchestrator** | `BatchPermissionsOrchestrator.cs` | Three-phase batch permissions flow used by `setup all` and standalone permission commands |
 | **ResourcePermissionSpec** | `ResourcePermissionSpec.cs` | Spec record describing a single resource's required permissions |
@@ -31,26 +30,25 @@ This folder contains the workflow components for the `a365 setup` command. The s
 flowchart TD
     Start[a365 setup all] --> Requirements
     Requirements[Requirements Check] --> Blueprint
-    Blueprint[Create Blueprint] --> Infrastructure
-    Infrastructure[Provision Azure] --> Permissions
+    Blueprint[Create Blueprint] --> Permissions
     Permissions[Configure Permissions] --> Endpoint
     Endpoint[Register Messaging Endpoint] --> Complete
 
     subgraph Individual["Individual Commands"]
         Req2[a365 setup requirements]
         BP2[a365 setup blueprint]
-        Infra2[a365 setup infrastructure]
         Perm2[a365 setup permissions]
     end
 ```
 
 ### Workflow Steps
 
-1. **Requirements** - Validate Azure CLI authentication, subscription access, required permissions
+1. **Requirements** - Validate Azure CLI authentication, the client app, and required permissions
 2. **Blueprint** - Create Entra ID application registration for the agent blueprint
-3. **Infrastructure** - Provision Azure App Service, configure app settings
-4. **Permissions** - Configure Microsoft Graph API permissions, grant admin consent
-5. **Messaging Endpoint (M365 only, opt-in)** - For M365 agents, register the blueprint's backend messaging endpoint via the Teams Graph API (routed through MCP Platform). Requires `--m365`; other hosts configure the endpoint directly in the Teams Developer Portal.
+3. **Permissions** - Configure Microsoft Graph API permissions, grant admin consent
+4. **Messaging Endpoint (M365 only, opt-in)** - For M365 agents, register the blueprint's backend messaging endpoint via the Teams Graph API (routed through MCP Platform). Requires `--m365`; other hosts configure the endpoint directly in the Teams Developer Portal.
+
+`setup all` doesn't provision Azure hosting. The `setup infrastructure` subcommand was removed in version 2.0.0, and the hidden `--skip-infrastructure` option is accepted for backward compatibility but has no effect.
 
 ---
 
@@ -63,7 +61,6 @@ a365 setup all
 # Run individual steps
 a365 setup requirements    # Check prerequisites only
 a365 setup blueprint       # Create blueprint only
-a365 setup infrastructure  # Provision Azure only
 a365 setup permissions     # Configure permissions only
 ```
 
