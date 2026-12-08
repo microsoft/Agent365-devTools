@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [3.0.0] - Unreleased
+## [Unreleased]
+
+## [3.0.0] - 2026-12-08
 
 ### Breaking Changes
 - **CLI v3 requires .NET 10 or later**; install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) before upgrading from 2.x (#532).
@@ -286,7 +288,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Microsoft Graph operations using PowerShell `Microsoft.Graph` module
 - Admin consent polling with automatic detection
 
-[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/microsoft/Agent365-devTools/compare/dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2...HEAD
+[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.1...dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2
 [2.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/microsoft/Agent365-devTools/releases/tag/v1.0.0
