@@ -1011,6 +1011,40 @@ public class Agent365ConfigTests
 
     #endregion
 
+    #region Source Agent Validation Tests
+
+    private static Agent365Config ConfigWithSourceAgent(string? sourceAgentId, string? sourcePlatform) => new()
+    {
+        TenantId = "00000000-0000-0000-0000-000000000000",
+        ClientAppId = "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+        AgentIdentityDisplayName = "Test Agent",
+        SourceAgentId = sourceAgentId,
+        SourcePlatform = sourcePlatform,
+    };
+
+    [Theory]
+    [InlineData("arn:aws:bedrock:us-east-1:123456789012:agent/ABC", null, "sourceAgentId and sourcePlatform must be set together.")]
+    [InlineData(null, "AmazonBedrock", "sourceAgentId and sourcePlatform must be set together.")]
+    [InlineData("agent-id", "Bedrock", "Invalid sourcePlatform value 'Bedrock'. Allowed values: AmazonBedrock,")]
+    public void Validate_InvalidSourceAgent_ReturnsError(string? sourceAgentId, string? sourcePlatform, string expectedError)
+    {
+        var errors = ConfigWithSourceAgent(sourceAgentId, sourcePlatform).Validate();
+
+        errors.Should().ContainSingle(e => e.StartsWith(expectedError),
+            because: "the registration needs both values, and the platform must be one Connected Platform sync uses");
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("arn:aws:bedrock:us-east-1:123456789012:agent/ABC", "amazonbedrock")]
+    public void Validate_SourceAgentUnsetOrValid_ReturnsNoErrors(string? sourceAgentId, string? sourcePlatform)
+    {
+        ConfigWithSourceAgent(sourceAgentId, sourcePlatform).Validate().Should().BeEmpty(
+            because: "the fields are optional, and the platform is matched case-insensitively");
+    }
+
+    #endregion
+
     #region ValidateNonDwMinimal Tests
 
     [Fact]

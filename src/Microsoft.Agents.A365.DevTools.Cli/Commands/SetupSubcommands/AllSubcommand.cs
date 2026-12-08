@@ -165,6 +165,18 @@ internal static class AllSubcommand
                         "is a post-deploy artifact, so it can be set later with\n" +
                         "'a365 setup blueprint --endpoint-only --messaging-endpoint <url>'.");
 
+        var sourceAgentIdOption = new Option<string?>(
+            "--source-agent-id",
+            description: "ID of the agent on the external platform it runs on (blueprint agents only), for example an\n" +
+                        "Amazon Bedrock agent ARN. Sent as the registration's sourceAgentId so Connected Platform sync\n" +
+                        "recognizes the agent instead of registering it again. Requires --source-platform.\n" +
+                        "Overrides the sourceAgentId field in a365.config.json.");
+
+        var sourcePlatformOption = new Option<string?>(
+            "--source-platform",
+            description: "External platform of --source-agent-id (case-insensitive): " + string.Join(", ", SourcePlatforms.All) + ".\n" +
+                        "Requires --source-agent-id. Overrides the sourcePlatform field in a365.config.json.");
+
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(skipInfrastructureOption);
@@ -177,6 +189,8 @@ internal static class AllSubcommand
         command.AddOption(authModeOption);
         command.AddOption(skipSpProvisioningOption);
         command.AddOption(messagingEndpointOption);
+        command.AddOption(sourceAgentIdOption);
+        command.AddOption(sourcePlatformOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -203,7 +217,37 @@ internal static class AllSubcommand
             // hard error, not silently treated as omitted (which would prompt/defer instead).
             var messagingEndpointSpecified = context.ParseResult.CommandResult.FindResultFor(messagingEndpointOption) != null;
             var messagingEndpointFlag = context.ParseResult.GetValueForOption(messagingEndpointOption)?.Trim();
+            var sourceAgentIdSpecified = context.ParseResult.CommandResult.FindResultFor(sourceAgentIdOption) != null;
+            var sourceAgentIdFlag = context.ParseResult.GetValueForOption(sourceAgentIdOption)?.Trim();
+            var sourcePlatformSpecified = context.ParseResult.CommandResult.FindResultFor(sourcePlatformOption) != null;
+            var sourcePlatformValue = context.ParseResult.GetValueForOption(sourcePlatformOption)?.Trim();
             var ct = context.GetCancellationToken();
+
+            if (sourceAgentIdSpecified && string.IsNullOrWhiteSpace(sourceAgentIdFlag))
+            {
+                logger.LogError("--source-agent-id requires a value: the agent's ID on its external platform (e.g. an Amazon Bedrock agent ARN).");
+                context.ExitCode = 1;
+                return;
+            }
+            if (sourcePlatformSpecified && string.IsNullOrWhiteSpace(sourcePlatformValue))
+            {
+                logger.LogError("--source-platform requires a value. Allowed values: {Platforms}.", string.Join(", ", SourcePlatforms.All));
+                context.ExitCode = 1;
+                return;
+            }
+            if (sourceAgentIdSpecified != sourcePlatformSpecified)
+            {
+                logger.LogError("--source-agent-id and --source-platform must be used together.");
+                context.ExitCode = 1;
+                return;
+            }
+            var sourcePlatformFlag = SourcePlatforms.Normalize(sourcePlatformValue);
+            if (sourcePlatformSpecified && sourcePlatformFlag is null)
+            {
+                logger.LogError("{Message}", SourcePlatforms.InvalidPlatformMessage("--source-platform", sourcePlatformValue!));
+                context.ExitCode = 1;
+                return;
+            }
 
             if (messagingEndpointSpecified && string.IsNullOrWhiteSpace(messagingEndpointFlag))
             {
@@ -330,7 +374,11 @@ internal static class AllSubcommand
                             {
                                 var genConfig = await configService.LoadAsync(config.FullName, bootstrapGenPath);
                                 if (!string.IsNullOrWhiteSpace(genConfig.AgentRegistrationId) && string.IsNullOrWhiteSpace(nonDwConfig.AgentRegistrationId))
+                                {
                                     nonDwConfig.AgentRegistrationId = genConfig.AgentRegistrationId;
+                                    nonDwConfig.RegisteredSourceAgentId = genConfig.RegisteredSourceAgentId;
+                                    nonDwConfig.RegisteredSourcePlatform = genConfig.RegisteredSourcePlatform;
+                                }
                                 if (!string.IsNullOrWhiteSpace(genConfig.AgentBlueprintId) && string.IsNullOrWhiteSpace(nonDwConfig.AgentBlueprintId))
                                     nonDwConfig.AgentBlueprintId = genConfig.AgentBlueprintId;
                                 if (!string.IsNullOrWhiteSpace(genConfig.AgenticAppId) && string.IsNullOrWhiteSpace(nonDwConfig.AgenticAppId))
@@ -397,6 +445,28 @@ internal static class AllSubcommand
                 return;
             }
 
+            // Source agent inputs apply only to the blueprint-agent registration. Flags override the config pair.
+            if (sourceAgentIdSpecified && nonDwConfig is null)
+            {
+                logger.LogError("--source-agent-id and --source-platform apply only to blueprint agents. Remove --aiteammate (or set aiTeammate to false in a365.config.json).");
+                context.ExitCode = 1;
+                return;
+            }
+            string? sourceAgentId = sourceAgentIdFlag;
+            string? sourcePlatform = sourcePlatformFlag;
+            if (!sourceAgentIdSpecified && nonDwConfig is not null &&
+                (!string.IsNullOrWhiteSpace(nonDwConfig.SourceAgentId) || !string.IsNullOrWhiteSpace(nonDwConfig.SourcePlatform)))
+            {
+                sourceAgentId = nonDwConfig.SourceAgentId?.Trim();
+                sourcePlatform = SourcePlatforms.Normalize(nonDwConfig.SourcePlatform);
+                if (string.IsNullOrEmpty(sourceAgentId) || sourcePlatform is null)
+                {
+                    logger.LogError("Invalid sourceAgentId/sourcePlatform in a365.config.json: set both, with sourcePlatform one of: {Platforms}.", string.Join(", ", SourcePlatforms.All));
+                    context.ExitCode = 1;
+                    return;
+                }
+            }
+
             // Agents export telemetry app-only over S2S, authorized by their registration (AI Teammates: their
             // blueprint's), so setup never requests OtelWrite for either agent type.
             const bool skipObservabilityPermissions = true;
@@ -407,7 +477,7 @@ internal static class AllSubcommand
                 {
                     var rawArgs = context.ParseResult.Tokens.Select(t => t.Value).ToArray();
                     var effectiveAuthMode = authMode ?? nonDwConfig.AuthMode;
-                    NonDwBlueprintSetupOrchestrator.PrintDryRunPlan(nonDwConfig, logger, isBootstrap, rawArgs, skipRequirements, isM365, agentRegistrationOnly, effectiveAuthMode, messagingEndpointFlag, skipObservabilityPermissions);
+                    NonDwBlueprintSetupOrchestrator.PrintDryRunPlan(nonDwConfig, logger, isBootstrap, rawArgs, skipRequirements, isM365, agentRegistrationOnly, effectiveAuthMode, messagingEndpointFlag, skipObservabilityPermissions, sourceAgentId, sourcePlatform);
                     return;
                 }
 
@@ -446,7 +516,9 @@ internal static class AllSubcommand
                     skipSpProvisioning: skipSpProvisioning,
                     messagingEndpointOverride: messagingEndpointFlag,
                     nonInteractive: Console.IsInputRedirected,
-                    skipObservabilityPermissions: skipObservabilityPermissions);
+                    skipObservabilityPermissions: skipObservabilityPermissions,
+                    sourceAgentId: sourceAgentId,
+                    sourcePlatform: sourcePlatform);
 
                 context.ExitCode = await NonDwBlueprintSetupOrchestrator.ExecuteAsync(nonDwCtx);
                 return;

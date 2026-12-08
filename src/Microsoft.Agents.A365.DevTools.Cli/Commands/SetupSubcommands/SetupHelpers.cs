@@ -682,6 +682,8 @@ internal static class SetupHelpers
                     results.AgentRegistrationDisplayName ?? "unknown");
                 var sub = new string(' ', DryRunValCol);
                 logger.LogInformation(sub + "Registration ID:  {Id}", results.AgentInstanceId ?? "unknown");
+                if (!string.IsNullOrWhiteSpace(results.SourceAgentId))
+                    logger.LogInformation(sub + "Source agent ID:  {SourceAgentId} (platform: {Platform})", results.SourceAgentId, results.SourcePlatform);
                 logger.LogInformation(sub + "Agent identity:   {Id}", results.AgentIdentityId ?? "unknown");
                 if (!string.IsNullOrWhiteSpace(results.BlueprintId))
                     logger.LogInformation(sub + "Blueprint:        {Id}", results.BlueprintId);
@@ -842,6 +844,9 @@ internal static class SetupHelpers
                     var registrationVerb = (results.AgentRegistrationAlreadyExisted ? "reused" : "registered").PadRight(12);
                     logger.LogInformation(DryRunRow(6, "Agent Registration") + registrationVerb + " '{Name}' (ID: {Id})",
                         results.AgentRegistrationDisplayName ?? "unknown", results.AgentInstanceId ?? "unknown");
+                    if (!string.IsNullOrWhiteSpace(results.SourceAgentId))
+                        logger.LogInformation(new string(' ', DryRunValCol) + "Source agent ID: {SourceAgentId} (platform: {Platform})",
+                            results.SourceAgentId, results.SourcePlatform);
                 }
                 else if (results.AgentRegistrationFailed && results.AgentRegistrationFailureIsError)
                     logger.LogError(DryRunRow(6, "Agent Registration") + "failed — see errors");

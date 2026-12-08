@@ -399,6 +399,8 @@ public class CleanupCommand
                         {
                             logger.LogInformation("Agent registration deleted");
                             config.AgentRegistrationId = string.Empty;
+                            config.RegisteredSourceAgentId = null;
+                            config.RegisteredSourcePlatform = null;
                             await configService.SaveStateAsync(config);
                         }
                         else
@@ -956,6 +958,8 @@ public class CleanupCommand
                     {
                         logger.LogInformation("Agent registration deleted");
                         config.AgentRegistrationId = string.Empty;
+                        config.RegisteredSourceAgentId = null;
+                        config.RegisteredSourcePlatform = null;
                     }
                     else
                     {
