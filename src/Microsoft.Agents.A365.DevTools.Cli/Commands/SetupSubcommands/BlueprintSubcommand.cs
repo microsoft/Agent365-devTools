@@ -332,6 +332,13 @@ internal static class BlueprintSubcommand
             {
                 var dryRunConfig = await DryRunHelper.TryLoadConfigForDryRunAsync(
                     agentName, tenantIdFlag, config, resolver, configService, isCleanupMode: false, ct);
+                var dryRunSavedAudience = dryRunConfig?.AgentBlueprintSignInAudience;
+                if (!string.IsNullOrWhiteSpace(agentName)
+                    && !SetupHelpers.TryResolveBootstrapBlueprintAudience(blueprintAudienceFlag, config.FullName, dryRunConfig?.TenantId, logger, out dryRunSavedAudience))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
 
                 logger.LogInformation("Dry run: a365 setup blueprint --dry-run");
                 logger.LogInformation("");
@@ -343,7 +350,7 @@ internal static class BlueprintSubcommand
                 if (!string.IsNullOrWhiteSpace(dryRunConfig?.TenantId))
                     logger.LogInformation("  - Tenant: {TenantId}", dryRunConfig!.TenantId);
                 var dryRunAudience = ConfigConstants.ResolveBlueprintSignInAudience(
-                    blueprintAudienceFlag, dryRunConfig?.AgentBlueprintSignInAudience);
+                    blueprintAudienceFlag, dryRunSavedAudience);
                 logger.LogInformation("  - Sign-in audience: {Audience} ({Label})",
                     dryRunAudience, ConfigConstants.GetBlueprintAudienceLabel(dryRunAudience));
                 logger.LogInformation("  - Would request admin consent for Graph and Connectivity APIs");
@@ -360,6 +367,19 @@ internal static class BlueprintSubcommand
             else
                 setupConfig = await configService.LoadAsync(config.FullName);
             if (setupConfig is null) { context.ExitCode = 1; return; }
+
+            // --agent-name builds config without reading a365.config.json; keep its saved audience.
+            if (!string.IsNullOrWhiteSpace(agentName))
+            {
+                if (!SetupHelpers.TryResolveBootstrapBlueprintAudience(blueprintAudienceFlag, config.FullName, setupConfig.TenantId, logger, out var bootstrapAudience))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
+                if (bootstrapAudience is not null)
+                    setupConfig = setupConfig.WithBlueprintSignInAudience(bootstrapAudience);
+                await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, setupConfig.TenantId, logger);
+            }
 
             // Configure GraphApiService with custom client app ID if available
             // This ensures inheritable permissions operations use the validated custom app
@@ -926,6 +946,37 @@ internal static class BlueprintSubcommand
     }
 
     /// <summary>
+    /// Builds the POST /beta/applications body for a new Agent Identity Blueprint; the audience is option, then config, then multi-tenant.
+    /// </summary>
+    internal static JsonObject BuildBlueprintManifest(
+        string displayName,
+        BlueprintCreationOptions? options,
+        Models.Agent365Config setupConfig,
+        string? sponsorUserId,
+        string graphBaseUrl)
+    {
+        var signInAudience = ConfigConstants.ResolveBlueprintSignInAudience(
+            options?.SignInAudience, setupConfig.AgentBlueprintSignInAudience);
+        var appManifest = new JsonObject
+        {
+            ["@odata.type"] = "Microsoft.Graph.AgentIdentityBlueprint", // CRITICAL: Required for Agent Blueprint type
+            ["displayName"] = displayName,
+            ["signInAudience"] = signInAudience,
+            ["managerApplications"] = new JsonArray(AuthenticationConstants.A365ManagerAppId) // required to enable manageability for A365
+        };
+
+        // Owners must be set at creation; a follow-up owners call fails after an Entra fix.
+        // See: https://learn.microsoft.com/en-us/entra/agent-id/identity-platform/create-blueprint?tabs=microsoft-graph-api#create-an-agent-identity-blueprint-1
+        if (!string.IsNullOrEmpty(sponsorUserId))
+        {
+            appManifest["sponsors@odata.bind"] = new JsonArray { $"{graphBaseUrl}/v1.0/users/{sponsorUserId}" };
+            appManifest["owners@odata.bind"] = new JsonArray { $"{graphBaseUrl}/v1.0/users/{sponsorUserId}" };
+        }
+
+        return appManifest;
+    }
+
+    /// <summary>
     /// Creates Agent Blueprint application using Graph API
     /// Implements displayName-first discovery for idempotency: always searches by displayName from a365.config.json (the source of truth).
     /// Cached objectIds are only used for dependent resources (FIC, etc.) after blueprint existence is confirmed.
@@ -1190,33 +1241,10 @@ internal static class BlueprintSubcommand
                 logger.LogWarning("Could not retrieve current user for sponsors field: {Message}", ex.Message);
             }
 
-            // Define the application manifest with @odata.type for Agent Identity Blueprint
-            var signInAudience = ConfigConstants.ResolveBlueprintSignInAudience(
-                options?.SignInAudience, setupConfig.AgentBlueprintSignInAudience);
+            var appManifest = BuildBlueprintManifest(displayName, options, setupConfig, sponsorUserId, graphApiService.GraphBaseUrl);
+            var signInAudience = appManifest["signInAudience"]!.GetValue<string>();
             logger.LogInformation("Sign-in audience: {SignInAudience} ({AudienceLabel})",
                 signInAudience, ConfigConstants.GetBlueprintAudienceLabel(signInAudience));
-            var appManifest = new JsonObject
-            {
-                ["@odata.type"] = "Microsoft.Graph.AgentIdentityBlueprint", // CRITICAL: Required for Agent Blueprint type
-                ["displayName"] = displayName,
-                ["signInAudience"] = signInAudience,
-                ["managerApplications"] = new JsonArray(AuthenticationConstants.A365ManagerAppId) // required to enable manageability for A365
-            };
-
-            // Add sponsors and owners fields if we have the current user
-            // IMPORTANT: Setting owners during creation is required to avoid 2-call pattern that will fail due to Entra bug fix
-            // See: https://learn.microsoft.com/en-us/entra/agent-id/identity-platform/create-blueprint?tabs=microsoft-graph-api#create-an-agent-identity-blueprint-1
-            if (!string.IsNullOrEmpty(sponsorUserId))
-            {
-                appManifest["sponsors@odata.bind"] = new JsonArray
-                {
-                    $"{graphApiService.GraphBaseUrl}/v1.0/users/{sponsorUserId}"
-                };
-                appManifest["owners@odata.bind"] = new JsonArray
-                {
-                    $"{graphApiService.GraphBaseUrl}/v1.0/users/{sponsorUserId}"
-                };
-            }
 
             var blueprintLoginHint = loginHintResolver != null
                 ? await loginHintResolver()

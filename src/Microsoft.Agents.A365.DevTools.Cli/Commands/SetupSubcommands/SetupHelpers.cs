@@ -53,6 +53,114 @@ internal static class SetupHelpers
         return false;
     }
 
+    private const string BlueprintAudienceConfigKey = "agentBlueprintSignInAudience";
+
+    private static readonly JsonDocumentOptions ConfigFileJsonOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    /// <summary>
+    /// Resolves the blueprint audience for an --agent-name (bootstrap) run, which never loads a365.config.json:
+    /// the flag wins, otherwise the saved agentBlueprintSignInAudience is used unless the file belongs to another tenant.
+    /// Returns false (after logging) when the saved value is unsupported.
+    /// </summary>
+    internal static bool TryResolveBootstrapBlueprintAudience(
+        string? audienceFlag,
+        string configPath,
+        string? tenantId,
+        ILogger logger,
+        out string? audience)
+    {
+        audience = audienceFlag;
+        if (audienceFlag is not null)
+            return true;
+
+        var root = TryReadConfigForTenant(configPath, tenantId, logger);
+        string? saved;
+        try
+        {
+            saved = root?[BlueprintAudienceConfigKey]?.GetValue<string>();
+        }
+        catch (InvalidOperationException)
+        {
+            saved = root?[BlueprintAudienceConfigKey]?.ToJsonString();
+        }
+
+        if (string.IsNullOrWhiteSpace(saved))
+            return true;
+
+        audience = ConfigConstants.NormalizeBlueprintSignInAudience(saved);
+        if (audience is not null)
+            return true;
+
+        logger.LogError(
+            "Invalid {Key} value '{Value}' in {Path}. Allowed values: {MultiTenant}, {SingleTenant}.",
+            BlueprintAudienceConfigKey, saved, configPath,
+            ConfigConstants.BlueprintSignInAudienceMultiTenant,
+            ConfigConstants.BlueprintSignInAudienceSingleTenant);
+        return false;
+    }
+
+    /// <summary>
+    /// Saves an explicit --blueprint-audience to an existing same-tenant a365.config.json so later --agent-name runs keep it.
+    /// </summary>
+    internal static async Task PersistBlueprintAudienceOverrideAsync(string? audienceFlag, string configPath, string? tenantId, ILogger logger)
+    {
+        if (audienceFlag is null)
+            return;
+
+        var root = TryReadConfigForTenant(configPath, tenantId, logger);
+        if (root is null)
+            return;
+        if (root[BlueprintAudienceConfigKey] is System.Text.Json.Nodes.JsonValue existing
+            && existing.TryGetValue<string>(out var current)
+            && string.Equals(current, audienceFlag, StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            root[BlueprintAudienceConfigKey] = audienceFlag;
+            await File.WriteAllTextAsync(configPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            logger.LogDebug("Saved {Key} = {Value} to {Path}", BlueprintAudienceConfigKey, audienceFlag, configPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning("Could not save {Key} to {Path}: {Message}. Pass --blueprint-audience again on the next run.",
+                BlueprintAudienceConfigKey, configPath, ex.Message);
+        }
+    }
+
+    /// <summary>Reads a365.config.json as raw JSON; null when absent, unreadable, or saved for a different tenant.</summary>
+    private static System.Text.Json.Nodes.JsonObject? TryReadConfigForTenant(string configPath, string? tenantId, ILogger logger)
+    {
+        if (!File.Exists(configPath))
+            return null;
+
+        System.Text.Json.Nodes.JsonObject? root;
+        try
+        {
+            root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(configPath), documentOptions: ConfigFileJsonOptions)
+                as System.Text.Json.Nodes.JsonObject;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            logger.LogDebug(ex, "Could not read {Path} for the blueprint audience.", configPath);
+            return null;
+        }
+
+        if (root is null || string.IsNullOrWhiteSpace(tenantId))
+            return root;
+
+        string? fileTenant = null;
+        if (root["tenantId"] is System.Text.Json.Nodes.JsonValue tenantValue)
+            tenantValue.TryGetValue(out fileTenant);
+        return string.IsNullOrWhiteSpace(fileTenant) || string.Equals(fileTenant, tenantId, StringComparison.OrdinalIgnoreCase)
+            ? root
+            : null;
+    }
+
     // ── Dry-run layout helpers ─────────────────────────────────────────────────
     // Shared by PrintDwSetupAllDryRunPlan (DW path) and NonDwBlueprintSetupOrchestrator.PrintDryRunPlan
     // (non-DW path) so the column width and blueprint-reuse wording stay in sync.
