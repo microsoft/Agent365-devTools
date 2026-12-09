@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default.
+
 ## [3.0.0] - 2026-12-08
 
 ### Breaking Changes
@@ -15,10 +19,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 develop-mcp register-external-mcp-server` accepts an optional HTTPS refresh URL for External OAuth servers through `--idp-refresh-url` or the `externalOAuth.refreshUrl` field in the `--input-file` JSON (#531).
 - A support policy ([SUPPORT.md](https://github.com/microsoft/Agent365-devTools/blob/main/SUPPORT.md)) explains where to get help, file issues, and report security vulnerabilities (#533).
-
-### Added
-
-- `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default.
 
 ### Fixed
 
