@@ -4,7 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [3.0.0] - Unreleased
+## [Unreleased]
+
+## [3.0.0] - 2026-12-08
+
+### Breaking Changes
+- **CLI v3 requires .NET 10 or later**; install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) before upgrading from 2.x (#532).
+
+### Added
+
+- `a365 develop-mcp register-external-mcp-server` accepts an optional HTTPS refresh URL for External OAuth servers through `--idp-refresh-url` or the `externalOAuth.refreshUrl` field in the `--input-file` JSON (#531).
+- A support policy ([SUPPORT.md](https://github.com/microsoft/Agent365-devTools/blob/main/SUPPORT.md)) explains where to get help, file issues, and report security vulnerabilities (#533).
 
 ### Added
 
@@ -12,11 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- External OAuth BYO server registration now accepts an optional refresh URL through `--idp-refresh-url` or the JSON input file.
-- Agent and service principal IDs read from configuration or Microsoft Graph are now validated before they are passed to Azure CLI commands (#524).
-
-### Breaking Changes
-- **The CLI now requires the .NET 10 runtime or later** because .NET 8 and .NET 9 have reached end of support; install [.NET 10](https://dotnet.microsoft.com/download) before updating the tool (#532).
+- Agent and service principal IDs read from configuration or Microsoft Graph are now validated as GUIDs before they're passed to Azure CLI commands, so a malformed ID fails with a clear error instead of reaching `az` (#524).
 
 ## [2.0.0] - 2026-10-20
 
@@ -286,7 +292,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Microsoft Graph operations using PowerShell `Microsoft.Graph` module
 - Admin consent polling with automatic detection
 
-[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/microsoft/Agent365-devTools/compare/dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2...HEAD
+[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.1...dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2
 [2.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/microsoft/Agent365-devTools/releases/tag/v1.0.0

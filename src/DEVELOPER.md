@@ -1,6 +1,6 @@
 # Microsoft.Agents.A365.DevTools.Cli - Developer Guide
 
-This guide is for contributors and maintainers of the Microsoft Agent 365 CLI codebase. For end-user installation and usage, see [README.md](./README.md).
+This guide is for contributors and maintainers of the Microsoft Agent 365 CLI codebase. For end-user installation and usage, see [README.md](../README.md). For help and support options, see [SUPPORT.md](../SUPPORT.md).
 
 > **Architecture Documentation:** For architecture, design patterns, and architectural decisions, see [docs/design.md](../docs/design.md). This guide focuses on **how-to** information for development workflows.
 
@@ -54,32 +54,19 @@ Microsoft.Agents.A365.DevTools.Cli/
 └─ Templates/                    # Embedded resources
 ```
 
-### Configuration Command
+### Configuration Without a Config Command
 
-The CLI provides a `config` command for managing configuration:
+The `a365 config` command family (`config init`, `config display`, `config permissions`) was removed in version 2.0.0. Use these replacements:
 
-- `a365 config init` — Interactive wizard with Azure CLI integration and smart defaults. Prompts for agent name, deployment path, and manager email. Auto-generates resource names and validates configuration.
-- `a365 config init -c <file>` — Imports and validates a config file from the specified path.
-- `a365 config init --global` — Creates configuration in global directory (AppData) instead of current directory.
-- `a365 config display` — Prints the current configuration.
+- `a365 setup all --agent-name <name>` bootstraps setup without a pre-existing `a365.config.json`.
+- `a365 query-entra blueprint-scopes` shows the live blueprint permissions and consent state.
+- `a365 setup permissions custom --resource-app-id <guid> --scopes <scopes>` applies inline custom permissions.
 
-**Configuration Wizard Features:**
-- **Azure CLI Integration**: Automatically detects subscription, tenant, resource groups, and app service plans
-- **Smart Defaults**: Uses existing configuration values or generates intelligent defaults
-- **Minimal Input**: Only requires 2-3 core fields (agent name, deployment path, manager email)
-- **Auto-Generation**: Creates webapp names, identity names, and UPNs from the agent name
-- **Platform Detection**: Validates project type (.NET, Node.js, Python) in deployment path
-- **Dual Save**: Saves to both local project directory and global cache for reuse
+The CLI always resolves `a365.config.json` and `a365.generated.config.json` from the current directory. Agent and service principal IDs in configuration must be GUIDs; the CLI rejects malformed values before it passes them to Azure CLI commands (#524).
 
 ### MCP Server Management Command
 
-The CLI provides a `develop-mcp` command for managing Model Context Protocol (MCP) servers in Dataverse environments. The command follows a **minimal configuration approach** - it defaults to the production environment and only requires additional configuration when needed.
-
-**Configuration Approach:**
-- **Default Environment**: Uses "prod" environment automatically
-- **Optional Config File**: Use `--config/-c` to specify custom environment from a365.config.json
-- **Production First**: Optimized for production workflows with minimal setup
-- **KISS Principle**: Avoids over-engineering common use cases
+The CLI provides a `develop-mcp` command for managing Model Context Protocol (MCP) servers in Dataverse environments. The command defaults to the production environment; set the `A365_ENVIRONMENT` environment variable (or `environment` in `a365.config.json`) to target another environment.
 
 **Environment Management:**
 - `a365 develop-mcp list-environments` — List all available Dataverse environments for MCP server management
@@ -88,20 +75,16 @@ The CLI provides a `develop-mcp` command for managing Model Context Protocol (MC
 - `a365 develop-mcp list-servers -e <environment-id>` — List MCP servers in a specific Dataverse environment
 - `a365 develop-mcp publish -e <environment-id> -s <server-name>` — Publish an MCP server to a Dataverse environment
 - `a365 develop-mcp unpublish -e <environment-id> -s <server-name>` — Unpublish an MCP server from a Dataverse environment
+- `a365 develop-mcp register-external-mcp-server` — Register an external MCP server with Entra OAuth, external OAuth, API key, or no authentication
+- `a365 develop-mcp grant-agents-access --agent-blueprint-id <guid> -s <server-name>` — Grant agent identities access to a BYO MCP server
+- `a365 develop-mcp evaluate -u <server-url>` — Evaluate MCP server tool schema quality and write an HTML report
 
 **Key Features:**
 - **Azure CLI Style Parameters:** Uses named options (`--environment-id/-e`, `--server-name/-s`) for better UX
-- **Dry Run Support:** All commands support `--dry-run` for safe testing
-- **Optional Configuration:** Use `--config/-c` only when non-production environment is needed
-- **Production Default:** Works out-of-the-box with prod environment, no config file required
+- **Dry Run Support:** Most subcommands support `--dry-run` for safe testing
+- **Production Default:** Works out-of-the-box with the prod environment, no config file required
 - **Verbose Logging:** Use `--verbose` for detailed output and debugging
 - **Interactive Prompts:** Missing required parameters prompt for user input
-- **Comprehensive Logging:** Detailed logging for debugging and audit trails
-
-**Configuration Options:**
-- **No Config (Default)**: Uses production environment automatically
-- **With Config File**: `--config path/to/a365.config.json` to specify custom environment
-- **Verbose Output**: `--verbose` for detailed logging and debugging information
 
 **Examples:**
 
@@ -125,9 +108,6 @@ a365 develop-mcp unpublish -e "Default-12345678-1234-1234-1234-123456789abc" -s 
 # Test commands safely with dry-run
 a365 develop-mcp publish -e "myenv" -s "myserver" --dry-run
 
-# Use custom environment from config file (internal developers)
-a365 develop-mcp list-environments --config ./dev-config.json
-
 # Verbose output for debugging
 a365 develop-mcp list-servers -e "myenv" --verbose
 ```
@@ -135,8 +115,7 @@ a365 develop-mcp list-servers -e "myenv" --verbose
 **Architecture Notes:**
 - Uses constructor injection pattern for environment configuration
 - Agent365ToolingService receives environment parameter via dependency injection
-- Program.cs detects --config option and extracts environment from config file
-- Defaults to "prod" when no config file is specified
+- Program.cs reads the environment from `A365_ENVIRONMENT` or the `environment` field in `a365.config.json`, and defaults to "prod"
 - Follows KISS principles to avoid over-engineering common scenarios
 
 #### External OAuth BYO registration
@@ -181,11 +160,11 @@ The publish command works with two manifest files:
 **Workflow:**
 
 ```bash
-# 1. Ensure you have a valid configuration
-a365 config display
-
-# 2. Run setup to create agent blueprint (if not already done)
+# 1. Run setup to create the agent blueprint (if not already done)
 a365 setup all
+
+# 2. Confirm the blueprint and its permissions
+a365 query-entra blueprint-scopes
 
 # 3. Package the manifest
 a365 publish
@@ -257,19 +236,22 @@ To add a new configuration property:
 ### Setup Development Environment
 
 ```bash
+# Prerequisite: .NET 10 SDK (src/global.json pins 10.0.100 with latestMajor roll-forward)
+dotnet --list-sdks
+
 # Clone repository
 git clone https://github.com/microsoft/Agent365-devTools.git
-cd Agent365-devTools/utils/scripts/developer
+cd Agent365-devTools/src
 
 # Restore dependencies
-cd Microsoft.Agents.A365.DevTools.Cli
-dotnet restore
+dotnet restore dirs.proj
+dotnet restore tests.proj
 
 # Build
-dotnet build
+dotnet build dirs.proj
 
 # Run tests
-dotnet test
+dotnet test tests.proj
 ```
 
 ### Build and Install Locally
@@ -763,17 +745,9 @@ Follow Semantic Versioning: `MAJOR.MINOR.PATCH[-PRERELEASE]`
 
 ### Create Release
 
-Version is managed automatically by [Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning) via `src/version.json`. The NuGet publish process is fully automated through GitHub Actions.
+[Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning) derives the NuGet package version from `src/version.json` and Git history. For a stable release, remove the preview suffix and date the changelog. Use the computed package version for the tag; the patch number can differ from the changelog heading.
 
-**Steps to release:**
-
-1. **Update CHANGELOG.md** — move items from `[Unreleased]` to a new version section (e.g., `[1.2.0] - YYYY-MM`). Update the comparison links at the bottom.
-
-2. **Merge to main** — CI runs automatically: builds, tests, and uploads the NuGet package as a build artifact.
-
-3. **Publish the GitHub release draft** — release-drafter auto-creates a draft release from merged PR titles and labels. Go to [GitHub Releases](https://github.com/microsoft/Agent365-devTools/releases), review the draft, set the correct version tag (e.g., `v1.2.0`), and click **Publish release**.
-
-4. **NuGet publish runs automatically** — the `release.yml` workflow triggers on `release: published` and pushes the package to NuGet.org using the `NUGET_API_KEY` repository secret.
+GitHub CI builds, tests, and uploads a package artifact. It does not publish to NuGet.org. Maintainers run the official CLI build against the release tag and approve publication of that build's signed package through the official release pipeline. Publishing a GitHub release does not publish the package.
 
 **Test locally before releasing:**
 ```bash
@@ -927,10 +901,10 @@ The CLI automatically logs all command execution to per-command log files for de
 **Log Files:**
 ```
 logs/
-??? a365.setup.log           # Latest 'a365 setup' execution
-??? a365.deploy.log          # Latest 'a365 deploy' execution  
-??? a365.create-instance.log # Latest 'a365 create-instance' execution
-??? a365.cleanup.log         # Latest 'a365 cleanup' execution
+├── a365.setup.log           # Latest 'a365 setup' execution
+├── a365.publish.log         # Latest 'a365 publish' execution
+├── a365.develop-mcp.log     # Latest 'a365 develop-mcp' execution
+└── a365.cleanup.log         # Latest 'a365 cleanup' execution
 ```
 
 **Behavior:**
@@ -983,7 +957,7 @@ When a command fails:
 1. Locate the log file for that command (see paths above)
 2. Search for `[ERR]` entries
 3. Check the full stack trace at the end of the log
-4. Share the log file when reporting issues
+4. Run `a365 logs export <command>` to create a redacted copy that's safe to share, and attach it when you report an issue (see [SUPPORT.md](../SUPPORT.md))
 
 **Implementation Details:**
 
