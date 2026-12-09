@@ -152,14 +152,13 @@ public class BlueprintAudienceBootstrapTests : IDisposable
     }
 
     [Fact]
-    public async Task PersistBlueprintAudienceOverrideAsync_PreservesCommentsFormattingAndEscaping()
+    public async Task PersistBlueprintAudienceOverrideAsync_PreservesFormattingAndEscaping()
     {
         var original =
             "{\r\n" +
-            "  // user comment\r\n" +
             $"  \"tenantId\": \"{Tenant}\",\r\n" +
             "  \"agentBlueprintDisplayName\": \"R&D Bot für Café\",\r\n" +
-            "  \"agentBlueprintSignInAudience\": \"AzureADMultipleOrgs\",\r\n" +
+            "  \"agentBlueprintSignInAudience\":   \"AzureADMultipleOrgs\"\r\n" +
             "}\r\n";
         await File.WriteAllTextAsync(_configPath, original);
 
@@ -168,6 +167,22 @@ public class BlueprintAudienceBootstrapTests : IDisposable
         (await File.ReadAllTextAsync(_configPath)).Should().Be(
             original.Replace("\"AzureADMultipleOrgs\"", "\"AzureADMyOrg\""),
             because: "saving the audience must change only that value and leave the user's file otherwise untouched");
+    }
+
+    [Theory]
+    [InlineData("{\n  // comment\n  \"tenantId\": \"" + Tenant + "\",\n  \"agentBlueprintSignInAudience\": \"AzureADMyOrg\"\n}")]
+    [InlineData("{\n  \"tenantId\": \"" + Tenant + "\",\n  \"agentBlueprintSignInAudience\": \"AzureADMyOrg\",\n}")]
+    public async Task NonStrictJsonConfig_IsIgnoredAndLeftUnchanged(string json)
+    {
+        await File.WriteAllTextAsync(_configPath, json);
+
+        var ok = SetupHelpers.TryResolveBootstrapBlueprintAudience(null, _configPath, Tenant, NullLogger.Instance, out var audience);
+        await SetupHelpers.PersistBlueprintAudienceOverrideAsync("AzureADMultipleOrgs", _configPath, Tenant, NullLogger.Instance);
+
+        ok.Should().BeTrue();
+        audience.Should().BeNull(
+            because: "the main config loader and the stale-config backup reject comments and trailing commas, so the audience reader must too or dry and real runs diverge");
+        (await File.ReadAllTextAsync(_configPath)).Should().Be(json, because: "a file the CLI cannot load is not patched");
     }
 
     [Fact]
@@ -184,11 +199,12 @@ public class BlueprintAudienceBootstrapTests : IDisposable
     [Fact]
     public void SetTopLevelJsonStringProperty_MissingKey_InsertsWithExistingIndent()
     {
-        var json = "{\r\n    \"tenantId\": \"t\" // trailing comment\r\n}";
+        var json = "{\r\n    \"tenantId\": \"t\"\r\n}";
 
         var result = SetupHelpers.SetTopLevelJsonStringProperty(json, "agentBlueprintSignInAudience", "AzureADMyOrg");
 
-        result.Should().Be("{\r\n    \"agentBlueprintSignInAudience\": \"AzureADMyOrg\",\r\n    \"tenantId\": \"t\" // trailing comment\r\n}");
+        result.Should().Be("{\r\n    \"agentBlueprintSignInAudience\": \"AzureADMyOrg\",\r\n    \"tenantId\": \"t\"\r\n}");
+        JsonNode.Parse(result).Should().NotBeNull(because: "the patched file must stay strict JSON that the main config loader accepts");
     }
 
     [Fact]

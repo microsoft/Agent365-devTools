@@ -58,11 +58,6 @@ internal static class SetupHelpers
 
     private static readonly System.Text.Json.Nodes.JsonNodeOptions ConfigFileNodeOptions = new() { PropertyNameCaseInsensitive = true };
 
-    private static readonly JsonDocumentOptions ConfigFileJsonOptions = new()
-    {
-        CommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
 
     /// <summary>
     /// Resolves the blueprint audience for an --agent-name (bootstrap) run, which never loads a365.config.json:
@@ -132,7 +127,7 @@ internal static class SetupHelpers
 
     /// <summary>
     /// Saves an explicit --blueprint-audience to an existing same-tenant a365.config.json so later --agent-name runs keep it.
-    /// Only the audience value is changed; comments and formatting are preserved.
+    /// Only the audience value is changed; the rest of the file is preserved.
     /// </summary>
     internal static async Task PersistBlueprintAudienceOverrideAsync(string? audienceFlag, string configPath, string? tenantId, ILogger logger)
     {
@@ -165,17 +160,15 @@ internal static class SetupHelpers
 
     /// <summary>
     /// Sets a top-level string property in JSON text, editing only that value (or inserting it first) so the
-    /// rest of the user's file, including comments and formatting, is unchanged. Property match is case-insensitive.
+    /// rest of the user's file, including formatting, is unchanged. Property match is case-insensitive.
     /// </summary>
     internal static string SetTopLevelJsonStringProperty(string json, string key, string value)
     {
         var bytes = Encoding.UTF8.GetBytes(json);
         var encodedValue = JsonSerializer.Serialize(value);
-        var reader = new Utf8JsonReader(bytes, new JsonReaderOptions
-        {
-            CommentHandling = JsonCommentHandling.Skip,
-            AllowTrailingCommas = true,
-        });
+
+        var reader = new Utf8JsonReader(bytes);
+
 
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             throw new JsonException("The configuration root is not a JSON object.");
@@ -212,7 +205,7 @@ internal static class SetupHelpers
     }
 
     /// <summary>
-    /// Reads a365.config.json as raw JSON (case-insensitive keys, like ConfigService); null when absent, unreadable,
+    /// Reads a365.config.json as strict JSON with case-insensitive keys, like ConfigService; null when absent, unreadable,
     /// the tenant is unknown, or the file was saved for a different tenant.
     /// </summary>
     private static System.Text.Json.Nodes.JsonObject? TryReadConfigForTenant(string configPath, string? tenantId, ILogger logger)
@@ -223,7 +216,7 @@ internal static class SetupHelpers
         System.Text.Json.Nodes.JsonObject? root;
         try
         {
-            root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(configPath), ConfigFileNodeOptions, ConfigFileJsonOptions)
+            root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(configPath), ConfigFileNodeOptions)
                 as System.Text.Json.Nodes.JsonObject;
             _ = root?.Count; // Materializes properties so duplicate case-insensitive keys fail here.
         }
