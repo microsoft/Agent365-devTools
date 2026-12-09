@@ -91,7 +91,7 @@ a365 setup all --authmode both
 
 ### Blueprint sign-in audience (`--blueprint-audience`)
 
-`setup all` and `setup blueprint` create the agent blueprint as multi-tenant (`AzureADMultipleOrgs`) by default. Use `--blueprint-audience AzureADMyOrg`, or set `agentBlueprintSignInAudience` in `a365.config.json`, to create a single-tenant blueprint, for example when an Entra app management policy blocks multi-tenant apps (`SignInAudienceNotAllowedAsPerAppPolicy`). The flag overrides the config value. With `--agent-name`, a value saved in the same tenant's `a365.config.json` is reused, and an explicit flag is saved to that file.
+`setup all` and `setup blueprint` create the agent blueprint as multi-tenant (`AzureADMultipleOrgs`) by default. Use `--blueprint-audience AzureADMyOrg`, or set `agentBlueprintSignInAudience` in `a365.config.json`, to create a single-tenant blueprint, for example when an Entra app management policy blocks multi-tenant apps (`SignInAudienceNotAllowedAsPerAppPolicy`). The flag overrides the config value; a blank config value means unset. With `--agent-name`, a value saved in the same tenant's `a365.config.json` is reused, and an explicit flag is saved to that file (creating it if needed) by changing only that value.
 
 The audience only applies when a blueprint is created. An existing blueprint is found by display name regardless of its audience and is reused; setup logs a warning if its audience differs from the one requested.
 

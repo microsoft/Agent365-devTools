@@ -264,9 +264,11 @@ internal static class AllSubcommand
                 {
                     if (dryRun)
                     {
-                        // Dry-run: build config from flags only — no az CLI subprocess needed.
-                        // TenantId is not shown in the plan so detection is skipped intentionally.
-                        if (!SetupHelpers.TryResolveBootstrapBlueprintAudience(blueprintAudienceFlag, config.FullName, tenantIdFlag, logger, out var dryRunAudience))
+                        // Dry-run: build config from flags only. The tenant is detected only when a saved
+                        // audience must be read, so the preview honors the same tenant rules as the real run.
+                        var (dryRunAudienceOk, dryRunAudience) = await SetupHelpers.TryResolveDryRunBootstrapBlueprintAudienceAsync(
+                            blueprintAudienceFlag, config.FullName, tenantIdFlag, executor, logger);
+                        if (!dryRunAudienceOk)
                         {
                             context.ExitCode = 1;
                             return;
@@ -483,6 +485,19 @@ internal static class AllSubcommand
             if (dryRun)
             {
                 var rawArgs = context.ParseResult.Tokens.Select(t => t.Value).ToArray();
+                var dwDryRunAudience = blueprintAudienceFlag;
+                if (isBootstrap)
+                {
+                    // --agent-name runs never load the config; preview the audience they would resolve.
+                    var (dwAudienceOk, dwSavedAudience) = await SetupHelpers.TryResolveDryRunBootstrapBlueprintAudienceAsync(
+                        blueprintAudienceFlag, config.FullName, tenantIdFlag, executor, logger);
+                    if (!dwAudienceOk)
+                    {
+                        context.ExitCode = 1;
+                        return;
+                    }
+                    dwDryRunAudience = dwSavedAudience ?? ConfigConstants.BlueprintSignInAudienceMultiTenant;
+                }
                 Agent365Config? dwDryRunConfig = null;
                 try
                 {
@@ -493,7 +508,7 @@ internal static class AllSubcommand
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* config is optional for dry-run display */ }
-                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag, blueprintAudienceFlag);
+                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag, dwDryRunAudience);
                 return;
             }
 

@@ -378,7 +378,11 @@ internal static class BlueprintSubcommand
                 }
                 if (bootstrapAudience is not null)
                     setupConfig = setupConfig.WithBlueprintSignInAudience(bootstrapAudience);
-                await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, setupConfig.TenantId, logger);
+                // Save an explicit audience so a retry without the flag keeps it, as 'setup all --agent-name' does.
+                if (blueprintAudienceFlag is not null && resolver != null && !File.Exists(config.FullName))
+                    await resolver.WriteBootstrapConfigAsync(setupConfig, config.FullName);
+                else
+                    await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, setupConfig.TenantId, logger);
             }
 
             // Configure GraphApiService with custom client app ID if available

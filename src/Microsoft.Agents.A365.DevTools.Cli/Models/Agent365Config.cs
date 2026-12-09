@@ -115,7 +115,7 @@ public class Agent365Config
 
     private static void ValidateBlueprintSignInAudience(string? value, List<string> errors)
     {
-        if (value is null) return;
+        if (string.IsNullOrWhiteSpace(value)) return;
         if (ConfigConstants.NormalizeBlueprintSignInAudience(value) is null)
         {
             errors.Add($"agentBlueprintSignInAudience '{value}' is invalid. Allowed values: {ConfigConstants.BlueprintSignInAudienceMultiTenant}, {ConfigConstants.BlueprintSignInAudienceSingleTenant}.");

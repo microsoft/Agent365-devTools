@@ -117,8 +117,89 @@ public class BlueprintAudienceBootstrapTests : IDisposable
         (await File.ReadAllTextAsync(_configPath)).Should().Be(before, because: "another tenant's config must not be modified");
     }
 
+    [Fact]
+    public void TryResolveBootstrapBlueprintAudience_CaseInsensitiveKey_UsesSavedAudience()
+    {
+        File.WriteAllText(_configPath, $"{{\"TenantId\":\"{Tenant}\",\"AgentBlueprintSignInAudience\":\"AzureADMyOrg\"}}");
+
+        SetupHelpers.TryResolveBootstrapBlueprintAudience(null, _configPath, Tenant, NullLogger.Instance, out var audience);
+
+        audience.Should().Be(ConfigConstants.BlueprintSignInAudienceSingleTenant,
+            because: "config keys are read case-insensitively everywhere else, so --agent-name runs must honor them the same way");
+    }
+
     [Theory]
-    [InlineData(null, null, "AzureADMultipleOrgs")]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void TryResolveBootstrapBlueprintAudience_BlankSavedAudience_TreatedAsUnset(string saved)
+    {
+        WriteConfig(saved);
+
+        var ok = SetupHelpers.TryResolveBootstrapBlueprintAudience(null, _configPath, Tenant, NullLogger.Instance, out var audience);
+
+        ok.Should().BeTrue(because: "config validation also treats a blank audience as unset");
+        audience.Should().BeNull(because: "a blank audience falls back to the multi-tenant default");
+    }
+
+    [Fact]
+    public void TryResolveBootstrapBlueprintAudience_UnknownTenant_IgnoresFile()
+    {
+        WriteConfig("AzureADMyOrg");
+
+        SetupHelpers.TryResolveBootstrapBlueprintAudience(null, _configPath, null, NullLogger.Instance, out var audience);
+
+        audience.Should().BeNull(because: "without a known tenant the file cannot be proven to belong to the current tenant");
+    }
+
+    [Fact]
+    public async Task PersistBlueprintAudienceOverrideAsync_PreservesCommentsFormattingAndEscaping()
+    {
+        var original =
+            "{\r\n" +
+            "  // user comment\r\n" +
+            $"  \"tenantId\": \"{Tenant}\",\r\n" +
+            "  \"agentBlueprintDisplayName\": \"R&D Bot für Café\",\r\n" +
+            "  \"agentBlueprintSignInAudience\": \"AzureADMultipleOrgs\",\r\n" +
+            "}\r\n";
+        await File.WriteAllTextAsync(_configPath, original);
+
+        await SetupHelpers.PersistBlueprintAudienceOverrideAsync("AzureADMyOrg", _configPath, Tenant, NullLogger.Instance);
+
+        (await File.ReadAllTextAsync(_configPath)).Should().Be(
+            original.Replace("\"AzureADMultipleOrgs\"", "\"AzureADMyOrg\""),
+            because: "saving the audience must change only that value and leave the user's file otherwise untouched");
+    }
+
+    [Fact]
+    public void SetTopLevelJsonStringProperty_ExistingKeyDifferentCase_ReplacesValue()
+    {
+        var json = "{\n    \"AgentBlueprintSignInAudience\": \"AzureADMultipleOrgs\",\n    \"nested\": { \"agentBlueprintSignInAudience\": \"x\" }\n}";
+
+        var result = SetupHelpers.SetTopLevelJsonStringProperty(json, "agentBlueprintSignInAudience", "AzureADMyOrg");
+
+        result.Should().Be(json.Replace("\"AzureADMultipleOrgs\"", "\"AzureADMyOrg\""),
+            because: "the existing top-level key is updated in place instead of adding a case-variant duplicate, and nested keys are untouched");
+    }
+
+    [Fact]
+    public void SetTopLevelJsonStringProperty_MissingKey_InsertsWithExistingIndent()
+    {
+        var json = "{\r\n    \"tenantId\": \"t\" // trailing comment\r\n}";
+
+        var result = SetupHelpers.SetTopLevelJsonStringProperty(json, "agentBlueprintSignInAudience", "AzureADMyOrg");
+
+        result.Should().Be("{\r\n    \"agentBlueprintSignInAudience\": \"AzureADMyOrg\",\r\n    \"tenantId\": \"t\" // trailing comment\r\n}");
+    }
+
+    [Fact]
+    public void SetTopLevelJsonStringProperty_EmptyObject_ProducesValidJson()
+    {
+        var result = SetupHelpers.SetTopLevelJsonStringProperty("{}", "agentBlueprintSignInAudience", "AzureADMyOrg");
+
+        JsonNode.Parse(result)!["agentBlueprintSignInAudience"]!.GetValue<string>().Should().Be("AzureADMyOrg");
+    }
+
+    [Theory]
     [InlineData(null, "AzureADMyOrg", "AzureADMyOrg")]
     [InlineData("AzureADMultipleOrgs", "AzureADMyOrg", "AzureADMultipleOrgs")]
     [InlineData("AzureADMyOrg", "AzureADMultipleOrgs", "AzureADMyOrg")]

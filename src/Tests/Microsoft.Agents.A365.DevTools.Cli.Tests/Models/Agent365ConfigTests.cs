@@ -325,6 +325,8 @@ public class Agent365ConfigTests
 
     [Theory]
     [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
     [InlineData("AzureADMultipleOrgs")]
     [InlineData("azureadmyorg")]
     public void Validate_WithSupportedBlueprintAudience_ReturnsNoAudienceError(string? audience)
@@ -332,7 +334,7 @@ public class Agent365ConfigTests
         var config = new Agent365Config { AgentBlueprintSignInAudience = audience };
 
         config.Validate().Should().NotContain(e => e.Contains("agentBlueprintSignInAudience"),
-            because: "unset and supported audiences (case-insensitive) are valid");
+            because: "unset or blank (treated as unset, like authMode) and supported audiences (case-insensitive) are valid");
     }
 
     [Fact]
