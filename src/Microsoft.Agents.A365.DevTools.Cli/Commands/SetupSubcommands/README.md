@@ -89,6 +89,17 @@ a365 setup all --authmode s2s
 a365 setup all --authmode both
 ```
 
+### Blueprint sign-in audience (`--blueprint-audience`)
+
+`setup all` and `setup blueprint` create the agent blueprint as multi-tenant (`AzureADMultipleOrgs`) by default. Use `--blueprint-audience AzureADMyOrg`, or set `agentBlueprintSignInAudience` in `a365.config.json`, to create a single-tenant blueprint, for example when an Entra app management policy blocks multi-tenant apps (`SignInAudienceNotAllowedAsPerAppPolicy`). The flag overrides the config value; a blank config value means unset. With `--agent-name`, a value saved in the same tenant's `a365.config.json` is reused, and an explicit flag is saved to that file (creating it if needed) by changing only that value.
+
+The audience only applies when a blueprint is created. An existing blueprint is found by display name regardless of its audience and is reused; setup logs a warning if its audience differs from the one requested.
+
+```bash
+# Create a single-tenant blueprint
+a365 setup all --blueprint-audience AzureADMyOrg
+```
+
 ### Observability permissions
 
 `setup all` does not request `Agent365.Observability.OtelWrite` for blueprint agents (in any auth mode) or AI Teammates, and `setup permissions bot` and `create-instance` do not request it for any agent. Agents export telemetry with an app-only token through the S2S endpoint, which authorizes a blueprint agent by its agent registration and an AI Teammate by its blueprint's registration, so no Observability admin consent is needed. For blueprint agents, registration is then the agent's only authorization, so a registration failure is reported as an error (exit code 1). OtelWrite was the only app role setup requested. Unless another permission adds an app role, `--authmode s2s` and `both` have nothing to assign for blueprint agents, and the setup summary reports the S2S grant as not required.

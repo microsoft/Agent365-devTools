@@ -8,6 +8,7 @@ using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
+using System.Text;
 using System.Text.Json;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
@@ -17,6 +18,225 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 /// </summary>
 internal static class SetupHelpers
 {
+    /// <summary>Creates the shared --blueprint-audience option used by 'setup all' and 'setup blueprint'.</summary>
+    internal static System.CommandLine.Option<string?> CreateBlueprintAudienceOption() => new(
+        "--blueprint-audience",
+        description: "Sign-in audience for a newly created agent blueprint.\n" +
+                     $"  {ConfigConstants.BlueprintSignInAudienceMultiTenant} - multi-tenant (default).\n" +
+                     $"  {ConfigConstants.BlueprintSignInAudienceSingleTenant}        - single-tenant; use when tenant policy blocks multi-tenant apps.\n" +
+                     "Overrides agentBlueprintSignInAudience in a365.config.json. Has no effect on an existing blueprint.");
+
+    /// <summary>
+    /// Reads and validates --blueprint-audience. Returns false (and sets exit code 1) when the value is
+    /// specified but invalid; <paramref name="audience"/> is the canonical value or null when omitted.
+    /// </summary>
+    internal static bool TryGetBlueprintAudienceOption(
+        System.CommandLine.Invocation.InvocationContext context,
+        System.CommandLine.Option<string?> option,
+        ILogger logger,
+        out string? audience)
+    {
+        audience = null;
+        if (context.ParseResult.CommandResult.FindResultFor(option) is null)
+            return true;
+
+        var raw = context.ParseResult.GetValueForOption(option);
+        audience = ConfigConstants.NormalizeBlueprintSignInAudience(raw);
+        if (audience is not null)
+            return true;
+
+        logger.LogError(
+            "Invalid --blueprint-audience value '{Value}'. Allowed values: {MultiTenant}, {SingleTenant}.",
+            raw,
+            ConfigConstants.BlueprintSignInAudienceMultiTenant,
+            ConfigConstants.BlueprintSignInAudienceSingleTenant);
+        context.ExitCode = 1;
+        return false;
+    }
+
+    private const string BlueprintAudienceConfigKey = "agentBlueprintSignInAudience";
+
+    private static readonly System.Text.Json.Nodes.JsonNodeOptions ConfigFileNodeOptions = new() { PropertyNameCaseInsensitive = true };
+
+
+    /// <summary>
+    /// Resolves the blueprint audience for an --agent-name (bootstrap) run, which never loads a365.config.json:
+    /// the flag wins, otherwise the saved agentBlueprintSignInAudience of the same tenant's file is used.
+    /// Returns false (after logging) when the saved value is unsupported.
+    /// </summary>
+    internal static bool TryResolveBootstrapBlueprintAudience(
+        string? audienceFlag,
+        string configPath,
+        string? tenantId,
+        ILogger logger,
+        out string? audience)
+    {
+        audience = audienceFlag;
+        if (audienceFlag is not null)
+            return true;
+
+        var root = TryReadConfigForTenant(configPath, tenantId, logger);
+        var node = root?[BlueprintAudienceConfigKey];
+        if (node is null)
+            return true;
+
+        string saved;
+        try
+        {
+            saved = node.GetValue<string>();
+        }
+        catch (InvalidOperationException)
+        {
+            saved = node.ToJsonString();
+        }
+
+        // Blank means unset, matching Agent365Config validation.
+        if (string.IsNullOrWhiteSpace(saved))
+            return true;
+
+        audience = ConfigConstants.NormalizeBlueprintSignInAudience(saved);
+        if (audience is not null)
+            return true;
+
+        logger.LogError(
+            "Invalid {Key} value '{Value}' in {Path}. Allowed values: {MultiTenant}, {SingleTenant}.",
+            BlueprintAudienceConfigKey, saved, configPath,
+            ConfigConstants.BlueprintSignInAudienceMultiTenant,
+            ConfigConstants.BlueprintSignInAudienceSingleTenant);
+        return false;
+    }
+
+    /// <summary>
+    /// Dry-run counterpart of <see cref="TryResolveBootstrapBlueprintAudience"/>: resolves the tenant the real run would use
+    /// (flag, then Azure CLI) so the preview reads the same config file the real run does.
+    /// </summary>
+    internal static async Task<(bool Success, string? Audience)> TryResolveDryRunBootstrapBlueprintAudienceAsync(
+        string? audienceFlag,
+        string configPath,
+        string? tenantIdFlag,
+        CommandExecutor executor,
+        ILogger logger)
+    {
+        if (audienceFlag is not null || !File.Exists(configPath))
+            return (true, audienceFlag);
+
+        var tenantId = await ResolveBootstrapTenantIdAsync(tenantIdFlag, executor, logger);
+        var success = TryResolveBootstrapBlueprintAudience(null, configPath, tenantId, logger, out var audience);
+        return (success, audience);
+    }
+
+    /// <summary>
+    /// Saves an explicit --blueprint-audience to an existing same-tenant a365.config.json so later --agent-name runs keep it.
+    /// Only the audience value is changed; the rest of the file is preserved.
+    /// </summary>
+    internal static async Task PersistBlueprintAudienceOverrideAsync(string? audienceFlag, string configPath, string? tenantId, ILogger logger)
+    {
+        if (audienceFlag is null)
+            return;
+
+        var root = TryReadConfigForTenant(configPath, tenantId, logger);
+        if (root is null)
+            return;
+        if (root[BlueprintAudienceConfigKey] is System.Text.Json.Nodes.JsonValue existing
+            && existing.TryGetValue<string>(out var current)
+            && string.Equals(current, audienceFlag, StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            var bytes = await File.ReadAllBytesAsync(configPath);
+            var hasBom = bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble);
+            var json = new UTF8Encoding(false).GetString(bytes, hasBom ? 3 : 0, bytes.Length - (hasBom ? 3 : 0));
+            var patched = SetTopLevelJsonStringProperty(json, BlueprintAudienceConfigKey, audienceFlag);
+            await File.WriteAllTextAsync(configPath, patched, new UTF8Encoding(hasBom));
+            logger.LogDebug("Saved {Key} = {Value} to {Path}", BlueprintAudienceConfigKey, audienceFlag, configPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            logger.LogWarning("Could not save {Key} to {Path}: {Message}. Pass --blueprint-audience again on the next run.",
+                BlueprintAudienceConfigKey, configPath, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Sets a top-level string property in JSON text, editing only that value (or inserting it first) so the
+    /// rest of the user's file, including formatting, is unchanged. Property match is case-insensitive.
+    /// </summary>
+    internal static string SetTopLevelJsonStringProperty(string json, string key, string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        var encodedValue = JsonSerializer.Serialize(value);
+
+        var reader = new Utf8JsonReader(bytes);
+
+
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            throw new JsonException("The configuration root is not a JSON object.");
+        var bodyStart = (int)reader.BytesConsumed;
+
+        int? firstPropertyStart = null;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            firstPropertyStart ??= (int)reader.TokenStartIndex;
+            var isMatch = string.Equals(reader.GetString(), key, StringComparison.OrdinalIgnoreCase);
+            reader.Read();
+            var valueStart = (int)reader.TokenStartIndex;
+            reader.Skip();
+            var valueEnd = (int)reader.BytesConsumed;
+            if (isMatch)
+                return Splice(bytes, valueStart, valueEnd, encodedValue);
+        }
+
+        var newline = json.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var indent = "  ";
+        if (firstPropertyStart is int propertyStart)
+        {
+            var lineStart = Array.LastIndexOf(bytes, (byte)'\n', propertyStart - 1) + 1;
+            var leading = Encoding.UTF8.GetString(bytes, lineStart, propertyStart - lineStart);
+            if (leading.Length > 0 && string.IsNullOrWhiteSpace(leading))
+                indent = leading;
+        }
+
+        var property = $"{newline}{indent}{JsonSerializer.Serialize(key)}: {encodedValue}";
+        return Splice(bytes, bodyStart, bodyStart, firstPropertyStart is null ? property + newline : property + ",");
+
+        static string Splice(byte[] source, int start, int end, string replacement) =>
+            Encoding.UTF8.GetString(source, 0, start) + replacement + Encoding.UTF8.GetString(source, end, source.Length - end);
+    }
+
+    /// <summary>
+    /// Reads a365.config.json as strict JSON with case-insensitive keys, like ConfigService; null when absent, unreadable,
+    /// the tenant is unknown, or the file was saved for a different tenant.
+    /// </summary>
+    private static System.Text.Json.Nodes.JsonObject? TryReadConfigForTenant(string configPath, string? tenantId, ILogger logger)
+    {
+        if (string.IsNullOrWhiteSpace(tenantId) || !File.Exists(configPath))
+            return null;
+
+        System.Text.Json.Nodes.JsonObject? root;
+        try
+        {
+            root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(configPath), ConfigFileNodeOptions)
+                as System.Text.Json.Nodes.JsonObject;
+            _ = root?.Count; // Materializes properties so duplicate case-insensitive keys fail here.
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            logger.LogDebug(ex, "Could not read {Path} for the blueprint audience.", configPath);
+            return null;
+        }
+
+        if (root is null)
+            return null;
+
+        string? fileTenant = null;
+        if (root["tenantId"] is System.Text.Json.Nodes.JsonValue tenantValue)
+            tenantValue.TryGetValue(out fileTenant);
+        return string.IsNullOrWhiteSpace(fileTenant) || string.Equals(fileTenant, tenantId, StringComparison.OrdinalIgnoreCase)
+            ? root
+            : null;
+    }
+
     // ── Dry-run layout helpers ─────────────────────────────────────────────────
     // Shared by PrintDwSetupAllDryRunPlan (DW path) and NonDwBlueprintSetupOrchestrator.PrintDryRunPlan
     // (non-DW path) so the column width and blueprint-reuse wording stay in sync.
@@ -1674,9 +1894,12 @@ internal static class SetupHelpers
         string[] rawArgs,
         Agent365Config? config = null,
         bool isM365 = false,
-        string? messagingEndpointOverride = null)
+        string? messagingEndpointOverride = null,
+        string? blueprintSignInAudience = null)
     {
         var sub = new string(' ', DryRunValCol);
+        var audienceLabel = ConfigConstants.GetBlueprintAudienceLabel(
+            ConfigConstants.ResolveBlueprintSignInAudience(blueprintSignInAudience, config?.AgentBlueprintSignInAudience));
 
         var cmdArgs = string.Join(' ', rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)));
         logger.LogInformation("Dry run: a365 {Args} --dry-run", cmdArgs);
@@ -1702,9 +1925,9 @@ internal static class SetupHelpers
         {
             var blueprintDisplayName = config?.AgentBlueprintDisplayName;
             if (!string.IsNullOrWhiteSpace(blueprintDisplayName))
-                logger.LogInformation(DryRunRow(3, "Blueprint") + "create (multi-tenant): {DisplayName}", blueprintDisplayName);
+                logger.LogInformation(DryRunRow(3, "Blueprint") + "create ({Audience}): {DisplayName}", audienceLabel, blueprintDisplayName);
             else
-                logger.LogInformation(DryRunRow(3, "Blueprint") + "create (multi-tenant)");
+                logger.LogInformation(DryRunRow(3, "Blueprint") + "create ({Audience})", audienceLabel);
             logger.LogInformation(sub + "create service principal");
             logger.LogInformation(sub + "create client secret");
             logger.LogInformation(sub + "create federated identity credential (FIC)");

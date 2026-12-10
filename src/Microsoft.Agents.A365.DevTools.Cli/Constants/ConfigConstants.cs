@@ -132,6 +132,46 @@ public static class ConfigConstants
     public const string BlueprintOboScope = "access_agent_as_user";
 
     /// <summary>
+    /// Multi-tenant blueprint sign-in audience (default).
+    /// </summary>
+    public const string BlueprintSignInAudienceMultiTenant = "AzureADMultipleOrgs";
+
+    /// <summary>
+    /// Single-tenant blueprint sign-in audience, for tenants whose app policy blocks multi-tenant apps.
+    /// </summary>
+    public const string BlueprintSignInAudienceSingleTenant = "AzureADMyOrg";
+
+    /// <summary>
+    /// Returns the canonical blueprint sign-in audience for a case-insensitive value, or null if unsupported.
+    /// </summary>
+    public static string? NormalizeBlueprintSignInAudience(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.Equals(trimmed, BlueprintSignInAudienceMultiTenant, StringComparison.OrdinalIgnoreCase))
+            return BlueprintSignInAudienceMultiTenant;
+        if (string.Equals(trimmed, BlueprintSignInAudienceSingleTenant, StringComparison.OrdinalIgnoreCase))
+            return BlueprintSignInAudienceSingleTenant;
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves the blueprint sign-in audience: override, then config value, then the multi-tenant default.
+    /// Unsupported values fall back to the default; callers validate user input before this point.
+    /// </summary>
+    public static string ResolveBlueprintSignInAudience(string? overrideValue, string? configValue)
+    {
+        return NormalizeBlueprintSignInAudience(overrideValue)
+            ?? NormalizeBlueprintSignInAudience(configValue)
+            ?? BlueprintSignInAudienceMultiTenant;
+    }
+
+    /// <summary>
+    /// Human-readable label for dry-run and log output.
+    /// </summary>
+    public static string GetBlueprintAudienceLabel(string audience) =>
+        audience == BlueprintSignInAudienceSingleTenant ? "single-tenant" : "multi-tenant";
+
+    /// <summary>
     /// Production deployment environment
     /// </summary>
     public const string ProductionDeploymentEnvironment = "prd";

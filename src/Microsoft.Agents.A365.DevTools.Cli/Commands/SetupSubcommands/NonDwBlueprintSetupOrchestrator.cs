@@ -119,7 +119,9 @@ internal static class NonDwBlueprintSetupOrchestrator
         }
         else
         {
-            logger.LogInformation(SetupHelpers.DryRunRow(2, "Blueprint") + "create (multi-tenant): {DisplayName}", blueprintDisplayName);
+            var audienceLabel = ConfigConstants.GetBlueprintAudienceLabel(
+                ConfigConstants.ResolveBlueprintSignInAudience(null, config.AgentBlueprintSignInAudience));
+            logger.LogInformation(SetupHelpers.DryRunRow(2, "Blueprint") + "create ({Audience}): {DisplayName}", audienceLabel, blueprintDisplayName);
             logger.LogInformation(sub + "create service principal");
             logger.LogInformation(sub + "create client secret");
             logger.LogInformation(sub + "create federated identity credential (FIC)");
