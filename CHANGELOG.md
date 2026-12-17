@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
 - `a365 setup all` accepts `--source-agent-id` and `--source-platform` (or `sourceAgentId` and `sourcePlatform` in `a365.config.json`) to register a blueprint agent hosted on an external platform, such as Amazon Bedrock, under that platform's agent ID so Connected Platform sync doesn't register it again (#540).
+- `a365 dedup --mapping <file>` links existing Agent 365 SDK agent registrations to their external platform agent IDs from a CSV file, showing a plan by default and backing up and updating the registrations with `--apply`, so Connected Platform sync removes the duplicates (#540).
 
 ## [3.0.0] - 2026-12-08
 

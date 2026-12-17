@@ -1,0 +1,3 @@
+sdkRegistrationId,sourceAgentId
+00000000-0000-0000-0000-000000000001,ocid1.genaiagent.oc1.iad.amaaaaaaexampleagentid
+00000000-0000-0000-0000-000000000002,arn:aws:bedrock:us-east-1:123456789012:agent/EXAMPLEID
