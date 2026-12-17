@@ -152,8 +152,9 @@ a365 setup all --agent-registration-only --source-agent-id <id> --source-platfor
 - `--source-platform` is case-insensitive and is normalized to the names in the table below.
 - `sourceAgentId` and `sourcePlatform` can also be set in `a365.config.json`; the options override them.
 - Without them, the registration is unchanged: `sourceAgentId` is the agent identity and no `originatingStore` is sent.
-- The values are applied only when the registration is created. If the agent is already registered, setup keeps the existing registration and warns; delete it (for example with `a365 cleanup`) and re-run setup to apply them.
-- The dry-run plan and setup summary show `Source agent ID: <id> (platform: <name>)`, `-v` logs the registration request body, and `a365.generated.config.json` records the `sourceAgentId` and `sourcePlatform` the stored registration (`agentRegistrationId`) was created with.
+- If the agent is already registered and `--source-agent-id` differs from the recorded one, setup updates the existing registration's `sourceAgentId` through Microsoft Graph (no re-registration) and records it in `a365.generated.config.json`. If the update fails, setup warns; delete the registration (for example with `a365 cleanup`) and re-run setup to apply it. To fix many existing registrations at once, use `a365 dedup`.
+- The platform (`originatingStore`) of an existing registration can't be changed, so a different `--source-platform` only produces a warning; Connected Platform sync matches the registration by its source agent ID format instead.
+- The dry-run plan and setup summary show `Source agent ID: <id> (platform: <name>)`, `-v` logs the registration request body, and `a365.generated.config.json` records the `sourceAgentId` and `sourcePlatform` the stored registration (`agentRegistrationId`) carries.
 
 Pass the ID **exactly** as Connected Platform sync builds it (matching ignores letter case and surrounding spaces, nothing else):
 

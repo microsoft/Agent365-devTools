@@ -709,16 +709,49 @@ internal static class NonDwBlueprintSetupOrchestrator
                 ctx.Config.RegisteredSourceAgentId = ctx.SourceAgentId;
                 ctx.Config.RegisteredSourcePlatform = ctx.SourcePlatform;
             }
-            else if (ctx.SourceAgentId is not null &&
-                     (!string.Equals(ctx.SourceAgentId, ctx.Config.RegisteredSourceAgentId, StringComparison.OrdinalIgnoreCase) ||
-                      !string.Equals(ctx.SourcePlatform, ctx.Config.RegisteredSourcePlatform, StringComparison.OrdinalIgnoreCase)))
+            else if (ctx.SourceAgentId is not null)
             {
-                var message =
-                    $"Agent registration {registrationId} already exists and was not updated with source agent ID '{ctx.SourceAgentId}' (platform: {ctx.SourcePlatform}). " +
-                    "Setup doesn't change an existing registration; delete it (for example with 'a365 cleanup') and re-run setup to apply the source agent ID.";
-                ctx.Results.Warnings.Add(message);
-                using (ctx.Logger.Indent())
-                    ctx.Logger.LogWarning(message);
+                if (!string.Equals(ctx.SourceAgentId, ctx.Config.RegisteredSourceAgentId, StringComparison.OrdinalIgnoreCase))
+                {
+                    bool updated;
+                    try
+                    {
+                        updated = await ctx.GraphApiService.UpdateAgentRegistrationSourceAgentIdAsync(
+                            ctx.Config.TenantId!, registrationId, ctx.SourceAgentId, ctx.CancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        ctx.Logger.LogDebug(ex, "Updating the source agent ID of agent registration {RegistrationId} failed.", registrationId);
+                        updated = false;
+                    }
+
+                    if (updated)
+                    {
+                        ctx.Config.RegisteredSourceAgentId = ctx.SourceAgentId;
+                        using (ctx.Logger.Indent())
+                            ctx.Logger.LogInformation("Updated source agent ID of agent registration {RegistrationId} to {SourceAgentId}", registrationId, ctx.SourceAgentId);
+                    }
+                    else
+                    {
+                        var message =
+                            $"Agent registration {registrationId} already exists and was not updated with source agent ID '{ctx.SourceAgentId}' (platform: {ctx.SourcePlatform}). " +
+                            "Setup doesn't change an existing registration; delete it (for example with 'a365 cleanup') and re-run setup to apply the source agent ID.";
+                        ctx.Results.Warnings.Add(message);
+                        using (ctx.Logger.Indent())
+                            ctx.Logger.LogWarning(message);
+                    }
+                }
+
+                // Graph can't change originatingStore on an existing registration (PATCH returns 404).
+                if (!string.Equals(ctx.SourcePlatform, ctx.Config.RegisteredSourcePlatform, StringComparison.OrdinalIgnoreCase))
+                {
+                    var message =
+                        $"The platform of existing agent registration {registrationId} can't be changed (requested: {ctx.SourcePlatform}, registered: {ctx.Config.RegisteredSourcePlatform ?? "none"}). " +
+                        "The backend matches it by its source agent ID format instead.";
+                    ctx.Results.Warnings.Add(message);
+                    using (ctx.Logger.Indent())
+                        ctx.Logger.LogWarning(message);
+                }
             }
             await ctx.ConfigService.SaveStateAsync(ctx.Config);
             ctx.Results.AgentInstanceRegistered = true;
