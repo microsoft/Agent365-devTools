@@ -5,8 +5,10 @@ using System.CommandLine;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Dedup;
 using Microsoft.Extensions.Logging;
@@ -101,9 +103,22 @@ public class DedupCommand
         if (rows is null)
             return 1;
 
-        var tenantId = await ResolveTenantIdAsync(options.TenantId, logger, configService);
+        var tenantId = await ResolveTenantIdAsync(options.TenantId, logger, configService, graph);
         if (tenantId is null)
             return 1;
+
+        if (string.IsNullOrWhiteSpace(graph.CustomClientAppId))
+        {
+            // Same resolution as the config-free setup/cleanup flows: a matching local config's app, else the
+            // first-party Agent 365 CLI app (which holds AgentRegistration.ReadWrite.All), else a tenant-owned one.
+            var clientAppId = await SetupHelpers.ResolveBootstrapClientAppIdAsync(tenantId, graph, logger, ct, preferLocalConfig: true);
+            if (string.IsNullOrWhiteSpace(clientAppId))
+            {
+                logger.LogError("Couldn't determine the client app to sign in with for tenant {TenantId}.", tenantId);
+                return 1;
+            }
+            graph.CustomClientAppId = clientAppId;
+        }
 
         IReadOnlyList<DedupPlanItem> plan;
         try
@@ -120,21 +135,24 @@ public class DedupCommand
 
         var skipped = plan.Count(p => p.Action is not (DedupAction.Set or DedupAction.AlreadySet));
         var toSet = plan.Where(p => p.Action == DedupAction.Set).ToList();
-        var failed = 0;
 
         if (!options.Apply)
         {
             logger.LogInformation("");
-            logger.LogInformation("Dry run: no changes made. {Count} registration(s) would be updated. Run again with --apply to update them.", toSet.Count);
+            logger.LogInformation("Dry run: no changes made. {Count} registration(s) would be updated.", toSet.Count);
+            logger.LogInformation("Run again with --apply to update the registrations.");
+            return skipped > 0 ? 1 : 0;
         }
-        else if (toSet.Count == 0)
+
+        var failed = 0;
+        if (toSet.Count == 0)
         {
             logger.LogInformation("");
             logger.LogInformation("No registrations need updating.");
         }
         else
         {
-            var applied = await ApplyAsync(toSet, tenantId, Path.GetFullPath(mappingPath), logger, graph, backupWriter, ct);
+            var applied = await ApplyAsync(toSet, tenantId, Path.GetFullPath(mappingPath), options.Force, logger, graph, backupWriter, ct);
             if (applied is null)
                 return 1;
             failed = applied.Value;
@@ -190,16 +208,15 @@ public class DedupCommand
         return parsed.Rows;
     }
 
-    private static async Task<string?> ResolveTenantIdAsync(string? tenantIdFlag, ILogger logger, IConfigService configService)
+    private static async Task<string?> ResolveTenantIdAsync(string? tenantIdFlag, ILogger logger, IConfigService configService, GraphApiService graph)
     {
         if (!string.IsNullOrWhiteSpace(tenantIdFlag))
             return tenantIdFlag.Trim();
 
-        string? tenantId = null;
+        Agent365Config? config = null;
         try
         {
-            var config = await configService.LoadAsync(new FileInfo(ConfigFileName).FullName);
-            tenantId = config.TenantId;
+            config = await configService.LoadAsync(new FileInfo(ConfigFileName).FullName);
         }
         catch (ConfigFileNotFoundException)
         {
@@ -211,13 +228,15 @@ public class DedupCommand
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(tenantId))
+        if (config is null || string.IsNullOrWhiteSpace(config.TenantId))
         {
             logger.LogError("Tenant ID required. Pass --tenant-id <tenant-id>, or run from a folder whose {ConfigFile} has 'tenantId'.", ConfigFileName);
             return null;
         }
 
-        return tenantId.Trim();
+        // Use the project's cloud endpoints and client app, as the other commands do when they load the config.
+        graph.ConfigureCloudEndpoints(config);
+        return config.TenantId.Trim();
     }
 
     private static void LogPlan(IReadOnlyList<DedupPlanItem> plan, string tenantId, ILogger logger)
@@ -282,6 +301,7 @@ public class DedupCommand
         IReadOnlyList<DedupPlanItem> toSet,
         string tenantId,
         string mappingFullPath,
+        bool force,
         ILogger logger,
         GraphApiService graph,
         IDedupBackupWriter backupWriter,
@@ -296,6 +316,15 @@ public class DedupCommand
             if (registration is null)
             {
                 logger.LogError("Line {Line}: couldn't read {RegistrationId} to back it up; it was not changed.", item.Row.Line, item.Row.SdkRegistrationId);
+                failed++;
+                continue;
+            }
+
+            if (!force && ChangedSincePlan(item, registration.Value, out var current))
+            {
+                logger.LogError(
+                    "Line {Line}: {RegistrationId} changed since the plan; re-run. Its sourceAgentId is now '{Current}'; it was not changed.",
+                    item.Row.Line, item.Row.SdkRegistrationId, current);
                 failed++;
                 continue;
             }
@@ -346,9 +375,27 @@ public class DedupCommand
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "GET {RegistrationId} failed", item.Row.SdkRegistrationId);
+            logger.LogWarning("Line {Line}: reading {RegistrationId} failed: {Message}", item.Row.Line, item.Row.SdkRegistrationId, ex.Message);
             return null;
         }
+    }
+
+    /// <summary>
+    /// True when the registration now has a sourceAgentId the plan didn't see and that isn't safe to overwrite:
+    /// not empty, not the agent identity ID (the SDK default), and not the mapped value.
+    /// </summary>
+    private static bool ChangedSincePlan(DedupPlanItem item, JsonElement registration, out string? current)
+    {
+        current = DedupPlanner.GetString(registration, "sourceAgentId")?.Trim();
+        if (string.IsNullOrEmpty(current)
+            || string.Equals(current, item.CurrentSourceAgentId?.Trim(), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(current, item.Row.SourceAgentId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var identityId = DedupPlanner.GetString(registration, "agentIdentityId")?.Trim();
+        return !string.Equals(current, identityId, StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<bool> TryUpdateAsync(GraphApiService graph, string tenantId, DedupPlanItem item, ILogger logger, CancellationToken ct)

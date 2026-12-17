@@ -5,6 +5,7 @@ using System.CommandLine;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands;
+using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -59,7 +60,19 @@ public sealed class DedupCommandTests : IDisposable
                 _registrations[ci.ArgAt<string>(1)] = ci.ArgAt<string>(2);
                 return true;
             });
+        _graph.LookupServicePrincipalByAppIdWithResponseAsync(
+                Arg.Any<string>(), AuthenticationConstants.WellKnownClientAppId, Arg.Any<CancellationToken>(), Arg.Any<GraphAuthenticationMode>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, ServicePrincipalId = "first-party-sp-id", StatusCode = 200 });
     }
+
+    private static JsonDocument Registration(string id, string? sourceAgentId) =>
+        JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            id,
+            displayName = "Agent " + id,
+            agentIdentityId = IdentityId,
+            sourceAgentId,
+        }));
 
     public void Dispose()
     {
@@ -307,20 +320,126 @@ public sealed class DedupCommandTests : IDisposable
         await _graph.DidNotReceiveWithAnyArgs().GetAgentRegistrationAsync(default!, default!, default);
     }
 
+    [Fact]
+    public async Task DryRun_PromptsForApply_WithoutNextStepOrSkippedWarning()
+    {
+        _registrations["reg-a"] = null;
+        _registrations["reg-b"] = "arn:aws:bedrock:us-east-1:123456789012:agent/OTHER";
+        var mapping = WriteMapping(("reg-a", OciId), ("reg-b", BedrockId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping, "--tenant-id", Tenant);
+
+        exitCode.Should().Be(1, "a conflict row still fails the dry run");
+        _logger.Entries.Should().Contain(e => e.Message == "Run again with --apply to update the registrations.");
+        _logger.Entries.Should().NotContain(e => e.Message == NextStepText);
+        _logger.AllOutput.Should().NotContain("were skipped");
+    }
+
+    [Fact]
+    public async Task Apply_PrintsNextStepAndSkippedWarning()
+    {
+        _registrations["reg-a"] = null;
+        _registrations["reg-b"] = "arn:aws:bedrock:us-east-1:123456789012:agent/OTHER";
+        var mapping = WriteMapping(("reg-a", OciId), ("reg-b", BedrockId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping, "--tenant-id", Tenant, "--apply");
+
+        exitCode.Should().Be(1);
+        _logger.Entries.Should().Contain(e => e.Message == NextStepText);
+        _logger.Entries.Should().Contain(e => e.Level == LogLevel.Warning && e.Message.Contains("1 row(s) were skipped"));
+        _logger.AllOutput.Should().NotContain("Run again with --apply");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task NextStepTextPrinted(bool apply)
+    public async Task Apply_SourceAgentIdChangedSincePlan_SkippedUnlessForced(bool force)
     {
         _registrations["reg-a"] = null;
-        var mapping = WriteMapping(("reg-a", OciId));
-        var args = new List<string> { "--mapping", mapping, "--tenant-id", Tenant };
-        if (apply) args.Add("--apply");
+        // The plan reads reg-b without a sourceAgentId; by the backup read someone has set another value.
+        _graph.GetAgentRegistrationAsync(Tenant, "reg-b", Arg.Any<CancellationToken>())
+            .Returns(_ => Registration("reg-b", null), _ => Registration("reg-b", " arn:aws:bedrock:us-east-1:123456789012:agent/OTHER "), _ => Registration("reg-b", BedrockId));
+        var mapping = WriteMapping(("reg-a", OciId), ("reg-b", BedrockId));
+        var args = new List<string> { "--mapping", mapping, "--tenant-id", Tenant, "--apply" };
+        if (force) args.Add("--force");
 
         var exitCode = await InvokeAsync(args.ToArray());
 
+        await _graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync(Tenant, "reg-a", OciId, Arg.Any<CancellationToken>());
+        if (force)
+        {
+            exitCode.Should().Be(0);
+            await _graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync(Tenant, "reg-b", BedrockId, Arg.Any<CancellationToken>());
+        }
+        else
+        {
+            exitCode.Should().Be(1);
+            await _graph.DidNotReceive().UpdateAgentRegistrationSourceAgentIdAsync(Tenant, "reg-b", Arg.Any<string>(), Arg.Any<CancellationToken>());
+            _logger.Entries.Should().Contain(e => e.Level == LogLevel.Error && e.Message.Contains("reg-b") && e.Message.Contains("changed since the plan; re-run"));
+        }
+    }
+
+    [Fact]
+    public async Task Apply_SourceAgentIdChangedSincePlanToIdentityId_StillUpdated()
+    {
+        _graph.GetAgentRegistrationAsync(Tenant, "reg-a", Arg.Any<CancellationToken>())
+            .Returns(_ => Registration("reg-a", null), _ => Registration("reg-a", IdentityId), _ => Registration("reg-a", OciId));
+        var mapping = WriteMapping(("reg-a", OciId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping, "--tenant-id", Tenant, "--apply");
+
         exitCode.Should().Be(0);
-        _logger.Entries.Should().Contain(e => e.Message == NextStepText);
+        await _graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync(Tenant, "reg-a", OciId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Apply_BackupReadFails_WarnsWithReason()
+    {
+        _graph.GetAgentRegistrationAsync(Tenant, "reg-a", Arg.Any<CancellationToken>())
+            .Returns(_ => Registration("reg-a", null), _ => throw new TaskCanceledException("The backup read timed out."));
+        var mapping = WriteMapping(("reg-a", OciId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping, "--tenant-id", Tenant, "--apply");
+
+        exitCode.Should().Be(1);
+        await _graph.DidNotReceiveWithAnyArgs().UpdateAgentRegistrationSourceAgentIdAsync(default!, default!, default!, default);
+        _logger.Entries.Should().Contain(e => e.Level == LogLevel.Warning && e.Message.Contains("The backup read timed out."));
+    }
+
+    [Fact]
+    public async Task NoConfig_TenantIdFlag_SignsInWithFirstPartyCliApp()
+    {
+        _registrations["reg-a"] = null;
+        string? clientAppIdAtRead = null;
+        _graph.When(g => g.GetAgentRegistrationAsync(Tenant, "reg-a", Arg.Any<CancellationToken>()))
+            .Do(_ => clientAppIdAtRead = _graph.CustomClientAppId);
+        var mapping = WriteMapping(("reg-a", OciId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping, "--tenant-id", Tenant);
+
+        exitCode.Should().Be(0);
+        clientAppIdAtRead.Should().Be(AuthenticationConstants.WellKnownClientAppId,
+            "without a project config the Graph calls must use the Agent 365 CLI app, which holds AgentRegistration.ReadWrite.All");
+        await _config.DidNotReceiveWithAnyArgs().LoadAsync(default!, default!);
+    }
+
+    [Fact]
+    public async Task TenantIdOmitted_UsesConfiguredClientApp()
+    {
+        const string customAppId = "33333333-3333-3333-3333-333333333333";
+        _registrations["reg-a"] = null;
+        _config.LoadAsync(Arg.Any<string>(), Arg.Any<string>())
+            .Returns(new Agent365Config { TenantId = Tenant, ClientAppId = customAppId });
+        string? clientAppIdAtRead = null;
+        _graph.When(g => g.GetAgentRegistrationAsync(Tenant, "reg-a", Arg.Any<CancellationToken>()))
+            .Do(_ => clientAppIdAtRead = _graph.CustomClientAppId);
+        var mapping = WriteMapping(("reg-a", OciId));
+
+        var exitCode = await InvokeAsync("--mapping", mapping);
+
+        exitCode.Should().Be(0);
+        clientAppIdAtRead.Should().Be(customAppId);
+        await _graph.DidNotReceiveWithAnyArgs().LookupServicePrincipalByAppIdWithResponseAsync(default!, default!, default, default);
     }
 
     private sealed class CapturingLogger : ILogger

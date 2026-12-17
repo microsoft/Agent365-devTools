@@ -106,13 +106,15 @@ sdkRegistrationId,sourceAgentId
 
 **Plan.** Each row is read from Microsoft Graph and shown with its action: `set`, `already set` (no change), `conflict` (has a different `sourceAgentId`; use `--force`), `not an Agent 365 SDK registration` (no `agentIdentityId`), `not found`, or `lookup failed` (check your sign-in/permissions and retry). A `sourceAgentId` that doesn't look like a known platform ID format is shown as a warning but not blocked.
 
-**Apply and backup.** With `--apply`, the command first writes `<mapping-name>.backup-<yyyyMMddHHmmss>.json` (UTC timestamp) next to the mapping file with the full current registration of every row it's about to change. If the backup can't be written, nothing is changed. It then updates each registration, reads it back to confirm the new value, and prints the result for each row. A failed row doesn't stop the others.
+**Apply and backup.** With `--apply`, the command first re-reads every row it's about to change and writes `<mapping-name>.backup-<yyyyMMddHHmmss>.json` (UTC timestamp) next to the mapping file with the full current registration of each. If a registration can't be read, the reason is shown as a warning and that row isn't changed. If a registration's `sourceAgentId` changed since the plan to a value other than empty, its agent identity ID or the mapped value, the row is skipped as failed ("changed since the plan; re-run") unless `--force` is passed. If the backup can't be written, nothing is changed. It then updates each registration, reads it back to confirm the new value, and prints the result for each row. A failed row doesn't stop the others.
+
+**Sign-in.** The command signs in to Microsoft Graph with the same client app as the other commands: the `clientAppId` of `a365.config.json` in the current directory when its tenant matches, otherwise the first-party Agent 365 CLI application (which holds `AgentRegistration.ReadWrite.All`), so it works outside a project folder with just `--tenant-id`.
 
 **Exit code.** `0` when every row is set or already set; `1` when any row is not found, failed lookup, isn't an SDK registration, is a conflict, or failed to update, or when the mapping file is missing or invalid.
 
 **Why only `sourceAgentId`.** A registration's `originatingStore` (its platform) can't be changed, so the backend matches the duplicate by the format of the `sourceAgentId` value instead. Use the exact ID the platform's sync uses.
 
-**Next step.** After a dry run or an apply, the command prints:
+**Next step.** A dry run ends with `Run again with --apply to update the registrations.` After `--apply`, the command prints any skipped rows and:
 
 > Sync each connection in the Microsoft 365 admin center (or wait for its next scheduled sync). With duplicate cleanup turned on for your tenant, the sync removes each connected-platform duplicate and keeps the SDK agent.
 
