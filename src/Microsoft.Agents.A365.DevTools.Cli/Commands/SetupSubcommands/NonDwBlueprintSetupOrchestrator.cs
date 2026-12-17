@@ -719,8 +719,9 @@ internal static class NonDwBlueprintSetupOrchestrator
                         updated = await ctx.GraphApiService.UpdateAgentRegistrationSourceAgentIdAsync(
                             ctx.Config.TenantId!, registrationId, ctx.SourceAgentId, ctx.CancellationToken);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ctx.CancellationToken.IsCancellationRequested)
                     {
+                        // An HttpClient timeout surfaces as TaskCanceledException; treat it like any other failure.
                         ctx.Logger.LogDebug(ex, "Updating the source agent ID of agent registration {RegistrationId} failed.", registrationId);
                         updated = false;
                     }
@@ -734,8 +735,8 @@ internal static class NonDwBlueprintSetupOrchestrator
                     else
                     {
                         var message =
-                            $"Agent registration {registrationId} already exists and was not updated with source agent ID '{ctx.SourceAgentId}' (platform: {ctx.SourcePlatform}). " +
-                            "Setup doesn't change an existing registration; delete it (for example with 'a365 cleanup') and re-run setup to apply the source agent ID.";
+                            $"Couldn't update the source agent ID of existing agent registration {registrationId} to '{ctx.SourceAgentId}'. " +
+                            "Re-run setup to retry, or use 'a365 dedup'; or delete the registration (for example with 'a365 cleanup') and re-run setup.";
                         ctx.Results.Warnings.Add(message);
                         using (ctx.Logger.Indent())
                             ctx.Logger.LogWarning(message);
@@ -747,7 +748,7 @@ internal static class NonDwBlueprintSetupOrchestrator
                 {
                     var message =
                         $"The platform of existing agent registration {registrationId} can't be changed (requested: {ctx.SourcePlatform}, registered: {ctx.Config.RegisteredSourcePlatform ?? "none"}). " +
-                        "The backend matches it by its source agent ID format instead.";
+                        "A registration without a platform is matched by its source agent ID format; one with a different platform won't match.";
                     ctx.Results.Warnings.Add(message);
                     using (ctx.Logger.Indent())
                         ctx.Logger.LogWarning(message);
