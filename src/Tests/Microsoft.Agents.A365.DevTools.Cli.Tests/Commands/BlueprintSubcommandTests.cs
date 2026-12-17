@@ -666,6 +666,56 @@ public class BlueprintSubcommandTests
 
     #endregion
 
+    #region --blueprint-audience option
+
+    [Fact]
+    public async Task SetupBlueprint_InvalidBlueprintAudience_ExitsOne()
+    {
+        var command = BlueprintSubcommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockExecutor, _mockAuthValidator, _mockPlatformDetector,
+            _mockBackendConfigurator, _mockGraphApiService, _mockBlueprintService, _mockClientAppValidator, _mockBlueprintLookupService, _mockFederatedCredentialService);
+        var parser = new CommandLineBuilder(command).Build();
+
+        var result = await parser.InvokeAsync(new[] { "--blueprint-audience", "AzureADandPersonalMicrosoftAccount", "--dry-run" }, new TestConsole());
+
+        result.Should().Be(1, because: "only AzureADMultipleOrgs and AzureADMyOrg are supported blueprint audiences");
+        await _mockConfigService.DidNotReceive().LoadAsync(Arg.Any<string>(), Arg.Any<string>());
+    }
+
+    [Theory]
+    [InlineData(null, null, "AzureADMultipleOrgs")]
+    [InlineData(null, "AzureADMyOrg", "AzureADMyOrg")]
+    [InlineData("azureadmyorg", null, "AzureADMyOrg")]
+    [InlineData("AzureADMultipleOrgs", "AzureADMyOrg", "AzureADMultipleOrgs")]
+    public async Task SetupBlueprint_DryRun_ShowsResolvedBlueprintAudience(string? flag, string? configured, string expected)
+    {
+        var config = new Agent365Config
+        {
+            TenantId = "test-tenant-id",
+            AgentBlueprintDisplayName = "My Test Blueprint",
+            AgentBlueprintSignInAudience = configured
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(Task.FromResult(config));
+
+        var command = BlueprintSubcommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockExecutor, _mockAuthValidator, _mockPlatformDetector,
+            _mockBackendConfigurator, _mockGraphApiService, _mockBlueprintService, _mockClientAppValidator, _mockBlueprintLookupService, _mockFederatedCredentialService);
+        var parser = new CommandLineBuilder(command).Build();
+        var args = flag is null ? new[] { "--dry-run" } : new[] { "--dry-run", "--blueprint-audience", flag };
+
+        var result = await parser.InvokeAsync(args, new TestConsole());
+
+        result.Should().Be(0);
+        _mockLogger.Received().Log(
+            LogLevel.Information,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains($"Sign-in audience: {expected}")),
+            Arg.Any<Exception>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    #endregion
+
     #region RegisterEndpointAndSyncAsync Tests
 
     [Fact]

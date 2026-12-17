@@ -94,9 +94,9 @@ public class BlueprintLookupServiceTests
 
         _graphApiService.GraphGetWithResponseAsync(
             TestTenantId,
-            Arg.Is<string>(s => s.Contains("/beta/applications?$filter=")),
+            Arg.Is<string>(s => s.Contains("/beta/applications/microsoft.graph.agentIdentityBlueprint?$filter=")),
             false,
-            Arg.Is<IEnumerable<string>?>(scopes => scopes != null && scopes.Contains("Application.Read.All")),
+            Arg.Is<IEnumerable<string>?>(scopes => scopes != null && scopes.Contains("AgentIdentityBlueprint.ReadWrite.All")),
             Arg.Any<CancellationToken>())
             .Returns(new GraphApiService.GraphResponse { IsSuccess = true, StatusCode = 200, Json = jsonDoc });
 
@@ -122,7 +122,7 @@ public class BlueprintLookupServiceTests
 
         _graphApiService.GraphGetWithResponseAsync(
             TestTenantId,
-            Arg.Is<string>(s => s.Contains("/beta/applications?$filter=")),
+            Arg.Is<string>(s => s.Contains("/beta/applications/microsoft.graph.agentIdentityBlueprint?$filter=")),
             false,
             Arg.Any<IEnumerable<string>?>(),
             Arg.Any<CancellationToken>())
@@ -164,6 +164,30 @@ public class BlueprintLookupServiceTests
             false,
             Arg.Any<IEnumerable<string>?>(),
             Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task GetApplicationByDisplayNameAsync_QueriesBlueprintTypeCastWithoutAudienceFilter()
+    {
+        var jsonDoc = JsonDocument.Parse(@"{""value"": [{""id"": """ + TestObjectId + @""", ""appId"": """ + TestAppId + @""", ""displayName"": """ + TestDisplayName + @""", ""signInAudience"": ""AzureADMyOrg""}]}");
+        string? capturedPath = null;
+        _graphApiService.GraphGetWithResponseAsync(
+            TestTenantId,
+            Arg.Do<string>(s => capturedPath = s),
+            false,
+            Arg.Any<IEnumerable<string>?>(),
+            Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.GraphResponse { IsSuccess = true, StatusCode = 200, Json = jsonDoc });
+
+        var result = await _service.GetApplicationByDisplayNameAsync(TestTenantId, TestDisplayName);
+
+        capturedPath.Should().StartWith("/beta/applications/microsoft.graph.agentIdentityBlueprint?$filter=",
+            because: "the lookup must only match agent identity blueprints, not other apps sharing the display name");
+        Uri.UnescapeDataString(capturedPath!).Should().NotContain("signInAudience",
+            because: "an existing single- or multi-tenant blueprint must be reused regardless of the requested audience");
+        result.Found.Should().BeTrue();
+        result.SignInAudience.Should().Be("AzureADMyOrg",
+            because: "the existing audience is surfaced so setup can warn about a mismatch");
     }
 
     [Fact]
@@ -264,7 +288,7 @@ public class BlueprintLookupServiceTests
 
         _graphApiService.GraphGetWithResponseAsync(
             TestTenantId,
-            Arg.Is<string>(s => s.Contains("/beta/applications?$filter=")),
+            Arg.Is<string>(s => s.Contains("/beta/applications/microsoft.graph.agentIdentityBlueprint?$filter=")),
             false,
             Arg.Any<IEnumerable<string>?>(),
             Arg.Any<CancellationToken>())
@@ -510,7 +534,7 @@ public class BlueprintLookupServiceTests
 
         _graphApiService.GraphGetWithResponseAsync(
             TestTenantId,
-            Arg.Is<string>(s => s.Contains("/beta/applications?$filter=") && s.Contains("NewAgent")),
+            Arg.Is<string>(s => s.Contains("/beta/applications/microsoft.graph.agentIdentityBlueprint?$filter=") && s.Contains("NewAgent")),
             false,
             Arg.Any<IEnumerable<string>?>(),
             Arg.Any<CancellationToken>())

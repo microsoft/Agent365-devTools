@@ -321,6 +321,59 @@ public class Agent365ConfigTests
 
     #endregion
 
+    #region Blueprint sign-in audience
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("AzureADMultipleOrgs")]
+    [InlineData("azureadmyorg")]
+    public void Validate_WithSupportedBlueprintAudience_ReturnsNoAudienceError(string? audience)
+    {
+        var config = new Agent365Config { AgentBlueprintSignInAudience = audience };
+
+        config.Validate().Should().NotContain(e => e.Contains("agentBlueprintSignInAudience"),
+            because: "unset or blank (treated as unset, like authMode) and supported audiences (case-insensitive) are valid");
+    }
+
+    [Fact]
+    public void Validate_WithUnsupportedBlueprintAudience_ReturnsError()
+    {
+        var config = new Agent365Config { AgentBlueprintSignInAudience = "AzureADandPersonalMicrosoftAccount" };
+
+        config.Validate().Should().Contain(e => e.Contains("agentBlueprintSignInAudience"),
+            because: "only AzureADMultipleOrgs and AzureADMyOrg are supported for agent blueprints");
+        config.ValidateNonDwMinimal().Should().Contain(e => e.Contains("agentBlueprintSignInAudience"),
+            because: "non-DW setup must reject an unsupported audience before creating a blueprint");
+    }
+
+    [Fact]
+    public void WithBlueprintSignInAudience_ReturnsCopyWithOverride()
+    {
+        var original = new Agent365Config { TenantId = "tenant", AgentBlueprintSignInAudience = "AzureADMultipleOrgs" };
+
+        var updated = original.WithBlueprintSignInAudience("AzureADMyOrg");
+
+        updated.AgentBlueprintSignInAudience.Should().Be("AzureADMyOrg");
+        updated.TenantId.Should().Be("tenant");
+        original.AgentBlueprintSignInAudience.Should().Be("AzureADMultipleOrgs",
+            because: "the CLI override must not mutate the loaded config instance");
+    }
+
+    [Fact]
+    public void GetStaticConfig_IncludesBlueprintSignInAudience()
+    {
+        var config = new Agent365Config { AgentBlueprintSignInAudience = "AzureADMyOrg" };
+
+        var staticConfig = (Dictionary<string, object?>)config.GetStaticConfig();
+
+        staticConfig.Should().ContainKey("agentBlueprintSignInAudience",
+            because: "the audience is user-managed and must persist in a365.config.json, not the generated config");
+    }
+
+    #endregion
+
     #region MessagingEndpoint Tests
 
     [Fact]

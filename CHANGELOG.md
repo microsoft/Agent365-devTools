@@ -4,7 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [3.0.0] - Unreleased
+## [Unreleased]
+
+### Added
+
+- `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
+- `a365 setup all` accepts `--source-agent-id` and `--source-platform` (or `sourceAgentId` and `sourcePlatform` in `a365.config.json`) to register a blueprint agent hosted on an external platform, such as Amazon Bedrock, under that platform's agent ID so Connected Platform sync doesn't register it again (#540).
+
+## [3.0.0] - 2026-12-08
 
 ### Breaking Changes
 - **CLI v3 requires .NET 10 or later**; install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) before upgrading from 2.x (#532).
@@ -13,7 +20,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 develop-mcp register-external-mcp-server` accepts an optional HTTPS refresh URL for External OAuth servers through `--idp-refresh-url` or the `externalOAuth.refreshUrl` field in the `--input-file` JSON (#531).
 - A support policy ([SUPPORT.md](https://github.com/microsoft/Agent365-devTools/blob/main/SUPPORT.md)) explains where to get help, file issues, and report security vulnerabilities (#533).
-- `a365 setup all` accepts `--source-agent-id` and `--source-platform` (or `sourceAgentId` and `sourcePlatform` in `a365.config.json`) to register a blueprint agent hosted on an external platform, such as Amazon Bedrock, under that platform's agent ID so Connected Platform sync doesn't register it again (#540).
 
 ### Fixed
 
@@ -287,7 +293,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Microsoft Graph operations using PowerShell `Microsoft.Graph` module
 - Admin consent polling with automatic detection
 
-[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/microsoft/Agent365-devTools/compare/dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2...HEAD
+[3.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v2.0.1...dbd0bc692f7356eff6964a7d81b40ee4b04c3ec2
 [2.0.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/microsoft/Agent365-devTools/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/microsoft/Agent365-devTools/releases/tag/v1.0.0

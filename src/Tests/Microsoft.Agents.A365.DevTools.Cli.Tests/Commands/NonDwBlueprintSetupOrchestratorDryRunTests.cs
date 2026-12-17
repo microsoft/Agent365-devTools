@@ -69,6 +69,17 @@ public class NonDwBlueprintSetupOrchestratorDryRunTests
     }
 
     [Fact]
+    public void PrintDryRunPlan_WithSingleTenantAudience_ShowsSingleTenantCreate()
+    {
+        var config = BuildConfig(blueprintId: null).WithBlueprintSignInAudience(ConfigConstants.BlueprintSignInAudienceSingleTenant);
+
+        NonDwBlueprintSetupOrchestrator.PrintDryRunPlan(config, _logger);
+
+        AnyLogContains("single-tenant").Should().BeTrue(because: "the plan must reflect the requested single-tenant blueprint audience");
+        AnyLogContains("multi-tenant").Should().BeFalse(because: "a single-tenant request must not be reported as multi-tenant");
+    }
+
+    [Fact]
     public void PrintDryRunPlan_WithExistingBlueprint_ShowsReuse()
     {
         NonDwBlueprintSetupOrchestrator.PrintDryRunPlan(BuildConfig(blueprintId: "existing-bp-id"), _logger);

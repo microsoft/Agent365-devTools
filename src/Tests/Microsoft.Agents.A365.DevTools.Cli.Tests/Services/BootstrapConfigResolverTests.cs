@@ -309,4 +309,23 @@ public class BootstrapConfigResolverTests : IDisposable
         result!.AgentBlueprintId.Should().Be(blueprintId,
             because: "the blueprint ID must be populated from the Entra lookup in cleanup mode");
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("AzureADMyOrg")]
+    public async Task WriteBootstrapConfigAsync_PersistsBlueprintAudienceOnlyWhenSet(string? audience)
+    {
+        var path = Path.Combine(_tempDir, "a365.config.json");
+        var config = new Agent365Config { TenantId = "tenant", AgentBlueprintSignInAudience = audience };
+
+        await CreateResolver().WriteBootstrapConfigAsync(config, path);
+
+        var json = await File.ReadAllTextAsync(path);
+        if (audience is null)
+            json.Should().NotContain("agentBlueprintSignInAudience",
+                because: "an unset audience keeps the multi-tenant default without pinning it in config");
+        else
+            json.Should().Contain($"\"agentBlueprintSignInAudience\": \"{audience}\"",
+                because: "a --blueprint-audience override must persist so re-runs keep the same audience");
+    }
 }

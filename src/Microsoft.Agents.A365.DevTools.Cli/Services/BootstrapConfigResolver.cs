@@ -156,6 +156,8 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
             ["aiTeammate"] = config.AiTeammate,
             ["useBlueprint"] = config.UseBlueprint,
         };
+        if (config.AgentBlueprintSignInAudience is not null)
+            staticFields["agentBlueprintSignInAudience"] = config.AgentBlueprintSignInAudience;
 
         var json = JsonSerializer.Serialize(staticFields, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(path, json);

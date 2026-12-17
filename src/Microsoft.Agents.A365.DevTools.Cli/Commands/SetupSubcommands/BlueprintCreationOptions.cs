@@ -13,4 +13,7 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 /// This is an orchestration flag — it is NOT tied to whether the current user is an admin.
 /// Standalone 'setup blueprint' uses the default value of false so consent runs normally.
 /// </param>
-internal record BlueprintCreationOptions(bool DeferConsent = false);
+/// <param name="SignInAudience">
+/// Overrides the config sign-in audience for a newly created blueprint (e.g. from --blueprint-audience).
+/// </param>
+internal record BlueprintCreationOptions(bool DeferConsent = false, string? SignInAudience = null);

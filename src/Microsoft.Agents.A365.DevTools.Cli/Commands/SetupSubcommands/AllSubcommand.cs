@@ -177,6 +177,8 @@ internal static class AllSubcommand
             description: "External platform of --source-agent-id (case-insensitive): " + string.Join(", ", SourcePlatforms.All) + ".\n" +
                         "Requires --source-agent-id. Overrides the sourcePlatform field in a365.config.json.");
 
+        var blueprintAudienceOption = SetupHelpers.CreateBlueprintAudienceOption();
+
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(skipInfrastructureOption);
@@ -191,6 +193,7 @@ internal static class AllSubcommand
         command.AddOption(messagingEndpointOption);
         command.AddOption(sourceAgentIdOption);
         command.AddOption(sourcePlatformOption);
+        command.AddOption(blueprintAudienceOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -266,6 +269,9 @@ internal static class AllSubcommand
                 return;
             }
 
+            if (!SetupHelpers.TryGetBlueprintAudienceOption(context, blueprintAudienceOption, logger, out var blueprintAudienceFlag))
+                return;
+
             // --authmode validation
             if (authMode is not null && authMode is not ("obo" or "s2s" or "both"))
             {
@@ -302,8 +308,15 @@ internal static class AllSubcommand
                 {
                     if (dryRun)
                     {
-                        // Dry-run: build config from flags only — no az CLI subprocess needed.
-                        // TenantId is not shown in the plan so detection is skipped intentionally.
+                        // Dry-run: build config from flags only. The tenant is detected only when a saved
+                        // audience must be read, so the preview honors the same tenant rules as the real run.
+                        var (dryRunAudienceOk, dryRunAudience) = await SetupHelpers.TryResolveDryRunBootstrapBlueprintAudienceAsync(
+                            blueprintAudienceFlag, config.FullName, tenantIdFlag, executor, logger);
+                        if (!dryRunAudienceOk)
+                        {
+                            context.ExitCode = 1;
+                            return;
+                        }
                         nonDwConfig = new Agent365Config
                         {
                             TenantId = tenantIdFlag ?? string.Empty,
@@ -313,6 +326,7 @@ internal static class AllSubcommand
                             AgentDescription = agentName,
                             AiTeammate = false,
                             UseBlueprint = true,
+                            AgentBlueprintSignInAudience = dryRunAudience,
                         };
                     }
                     else
@@ -351,6 +365,15 @@ internal static class AllSubcommand
                         else
                             await BackupAndClearStaleConfigAsync(config.FullName, nonDwConfig.TenantId!, logger);
 
+                        // Resolved after the stale-tenant backup so another tenant's saved audience is not inherited.
+                        if (!SetupHelpers.TryResolveBootstrapBlueprintAudience(blueprintAudienceFlag, config.FullName, nonDwConfig.TenantId, logger, out var bootstrapAudience))
+                        {
+                            context.ExitCode = 1;
+                            return;
+                        }
+                        if (bootstrapAudience is not null)
+                            nonDwConfig = nonDwConfig.WithBlueprintSignInAudience(bootstrapAudience);
+
                         // Write a365.config.json so the resolved bootstrap settings are persisted in the
                         // current working directory and reused consistently by later setup and cleanup steps.
                         if (!File.Exists(config.FullName))
@@ -359,6 +382,10 @@ internal static class AllSubcommand
                                 await resolver.WriteBootstrapConfigAsync(nonDwConfig, config.FullName);
                             else
                                 await WriteBootstrapConfigFileAsync(nonDwConfig, config.FullName, logger);
+                        }
+                        else
+                        {
+                            await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, nonDwConfig.TenantId, logger);
                         }
 
                         // Merge stored IDs from the existing generated config (if present) so re-running
@@ -412,6 +439,8 @@ internal static class AllSubcommand
                         return;
                     }
                     catch when (dryRun) { /* config is optional for dry-run; falls through to DW dry-run plan */ }
+                    if (nonDwConfig != null && blueprintAudienceFlag is not null)
+                        nonDwConfig = nonDwConfig.WithBlueprintSignInAudience(blueprintAudienceFlag);
                     // If aiteammate was not explicitly set, respect what the config says
                     // (allows existing AI Teammate configs to keep working without --aiteammate true)
                     if (nonDwConfig != null && !aiTeammateFlag.HasValue && !nonDwConfig.IsBlueprintAgent && !dryRun)
@@ -528,6 +557,19 @@ internal static class AllSubcommand
             if (dryRun)
             {
                 var rawArgs = context.ParseResult.Tokens.Select(t => t.Value).ToArray();
+                var dwDryRunAudience = blueprintAudienceFlag;
+                if (isBootstrap)
+                {
+                    // --agent-name runs never load the config; preview the audience they would resolve.
+                    var (dwAudienceOk, dwSavedAudience) = await SetupHelpers.TryResolveDryRunBootstrapBlueprintAudienceAsync(
+                        blueprintAudienceFlag, config.FullName, tenantIdFlag, executor, logger);
+                    if (!dwAudienceOk)
+                    {
+                        context.ExitCode = 1;
+                        return;
+                    }
+                    dwDryRunAudience = dwSavedAudience ?? ConfigConstants.BlueprintSignInAudienceMultiTenant;
+                }
                 Agent365Config? dwDryRunConfig = null;
                 try
                 {
@@ -538,7 +580,7 @@ internal static class AllSubcommand
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* config is optional for dry-run display */ }
-                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag);
+                SetupHelpers.PrintDwSetupAllDryRunPlan(logger, skipInfrastructure, skipRequirements, rawArgs, dwDryRunConfig, isM365, messagingEndpointFlag, dwDryRunAudience);
                 return;
             }
 
@@ -570,10 +612,22 @@ internal static class AllSubcommand
                         AiTeammate = true,
                     };
                     if (resolver != null)
-                    {
                         await resolver.BackupAndClearStaleConfigAsync(config.FullName, dwBootstrap.TenantId!);
-                        if (!File.Exists(config.FullName))
+                    if (!SetupHelpers.TryResolveBootstrapBlueprintAudience(blueprintAudienceFlag, config.FullName, dwBootstrap.TenantId, logger, out var dwAudience))
+                    {
+                        context.ExitCode = 1;
+                        return;
+                    }
+                    if (dwAudience is not null)
+                        dwBootstrap = dwBootstrap.WithBlueprintSignInAudience(dwAudience);
+                    if (!File.Exists(config.FullName))
+                    {
+                        if (resolver != null)
                             await resolver.WriteBootstrapConfigAsync(dwBootstrap, config.FullName);
+                    }
+                    else
+                    {
+                        await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, dwBootstrap.TenantId, logger);
                     }
                     setupConfig = dwBootstrap;
                 }
@@ -591,6 +645,8 @@ internal static class AllSubcommand
                     try
                     {
                         setupConfig = await configService.LoadAsync(config.FullName);
+                        if (blueprintAudienceFlag is not null)
+                            setupConfig = setupConfig.WithBlueprintSignInAudience(blueprintAudienceFlag);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (ConfigFileNotFoundException ex)
@@ -1187,6 +1243,8 @@ internal static class AllSubcommand
             ["aiTeammate"] = config.AiTeammate,
             ["useBlueprint"] = config.UseBlueprint,
         };
+        if (config.AgentBlueprintSignInAudience is not null)
+            staticFields["agentBlueprintSignInAudience"] = config.AgentBlueprintSignInAudience;
 
         var json = JsonSerializer.Serialize(staticFields, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(path, json);
