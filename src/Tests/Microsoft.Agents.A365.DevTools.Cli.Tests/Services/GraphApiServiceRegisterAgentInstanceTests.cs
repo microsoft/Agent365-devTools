@@ -326,6 +326,65 @@ public class GraphApiServiceRegisterAgentInstanceTests
             because: "without an ID in the 409 response body the registration cannot be confirmed as pre-existing");
     }
 
+    private static async Task<JsonElement> CaptureRegistrationPayloadAsync(string? sourceAgentId, string? sourcePlatform)
+    {
+        string? capturedBody = null;
+        using var handler = new CapturingHttpMessageHandler(req =>
+        {
+            if (req.Method == System.Net.Http.HttpMethod.Post)
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+        });
+        handler.QueueResponse(new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(JsonSerializer.Serialize(new { id = "user-id" }))
+        });
+        handler.QueueResponse(new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(JsonSerializer.Serialize(new { id = "reg-id" }))
+        });
+
+        var service = BuildService(handler);
+        await service.RegisterAgentInstanceAsyncV2(
+            tenantId: "tenant-id",
+            displayName: "My Agent",
+            description: null,
+            blueprintId: "blueprint-id",
+            agentIdentityId: "agent-identity-id",
+            clientAppId: null,
+            sourceAgentId: sourceAgentId,
+            sourcePlatform: sourcePlatform);
+
+        capturedBody.Should().NotBeNull();
+        using var doc = JsonDocument.Parse(capturedBody!);
+        return doc.RootElement.Clone();
+    }
+
+    [Fact]
+    public async Task RegisterAgentInstanceAsyncV2_WithoutSourceAgent_SendsAgentIdentityAndNoOriginatingStore()
+    {
+        var payload = await CaptureRegistrationPayloadAsync(sourceAgentId: null, sourcePlatform: null);
+
+        payload.GetProperty("sourceAgentId").GetString().Should().Be("agent-identity-id",
+            because: "without --source-agent-id the registration must keep using the agent identity as sourceAgentId");
+        payload.TryGetProperty("originatingStore", out _).Should().BeFalse(
+            because: "without --source-platform the payload must be unchanged and not carry an originatingStore");
+    }
+
+    [Fact]
+    public async Task RegisterAgentInstanceAsyncV2_WithSourceAgent_SendsPlatformIdAndOriginatingStore()
+    {
+        const string arn = "arn:aws:bedrock:us-east-1:123456789012:agent/ABCDEFGHIJ";
+
+        var payload = await CaptureRegistrationPayloadAsync(sourceAgentId: $" {arn} ", sourcePlatform: "AmazonBedrock");
+
+        payload.GetProperty("sourceAgentId").GetString().Should().Be(arn,
+            because: "Connected Platform sync matches on the platform's agent ID, so it must replace the agent identity, trimmed");
+        payload.GetProperty("originatingStore").GetString().Should().Be("AmazonBedrock",
+            because: "the registration must record which platform the source agent ID belongs to");
+        payload.GetProperty("agentIdentityId").GetString().Should().Be("agent-identity-id",
+            because: "the Entra agent identity is still sent in its own field");
+    }
+
     [Fact]
     public async Task AgentRegistrationExistsAsync_ReturnsTrue_WhenGetSucceeds()
     {

@@ -33,7 +33,7 @@ internal static class NonDwBlueprintSetupOrchestrator
     /// Prints a dry-run plan showing all resources that would be created or configured,
     /// using actual names and values from the loaded config. Makes no API calls.
     /// </summary>
-    public static void PrintDryRunPlan(Agent365Config config, ILogger logger, bool isBootstrap = false, string[]? rawArgs = null, bool skipRequirements = false, bool isM365 = false, bool agentRegistrationOnly = false, string? authMode = null, string? messagingEndpointOverride = null, bool skipObservabilityPermissions = false)
+    public static void PrintDryRunPlan(Agent365Config config, ILogger logger, bool isBootstrap = false, string[]? rawArgs = null, bool skipRequirements = false, bool isM365 = false, bool agentRegistrationOnly = false, string? authMode = null, string? messagingEndpointOverride = null, bool skipObservabilityPermissions = false, string? sourceAgentId = null, string? sourcePlatform = null)
     {
         var sub = new string(' ', SetupHelpers.DryRunValCol);
         var observabilityPermissionsEffectivelySkipped =
@@ -79,6 +79,7 @@ internal static class NonDwBlueprintSetupOrchestrator
                 logger.LogInformation(SetupHelpers.DryRunRow(6, "Agent Registration") + "reuse: {DisplayName} (ID: {RegistrationId})", registrationDisplayName, config.AgentRegistrationId);
             else
                 logger.LogInformation(SetupHelpers.DryRunRow(6, "Agent Registration") + "register: {DisplayName}", registrationDisplayName);
+            PrintDryRunSourceAgent(logger, sub, sourceAgentId, sourcePlatform);
 
             if (isM365)
             {
@@ -170,6 +171,7 @@ internal static class NonDwBlueprintSetupOrchestrator
             logger.LogInformation(SetupHelpers.DryRunRow(6, "Agent Registration") + "reuse: {DisplayName} (ID: {RegistrationId})", agentRegistrationDisplayName, config.AgentRegistrationId);
         else
             logger.LogInformation(SetupHelpers.DryRunRow(6, "Agent Registration") + "register: {DisplayName}", agentRegistrationDisplayName);
+        PrintDryRunSourceAgent(logger, sub, sourceAgentId, sourcePlatform);
 
         // 7. Messaging endpoint (M365 opt-in)
         if (isM365)
@@ -189,6 +191,12 @@ internal static class NonDwBlueprintSetupOrchestrator
 
         logger.LogInformation("");
         logger.LogInformation("No changes will be made. Run without --dry-run to apply.");
+    }
+
+    private static void PrintDryRunSourceAgent(ILogger logger, string indent, string? sourceAgentId, string? sourcePlatform)
+    {
+        if (!string.IsNullOrWhiteSpace(sourceAgentId))
+            logger.LogInformation(indent + "source agent ID: {SourceAgentId} (platform: {Platform})", sourceAgentId, sourcePlatform);
     }
 
     /// <summary>
@@ -631,6 +639,8 @@ internal static class NonDwBlueprintSetupOrchestrator
                 using (ctx.Logger.Indent())
                     ctx.Logger.LogInformation("Stored registration ID {RegistrationId} no longer exists; creating a new registration.", ctx.Config.AgentRegistrationId);
                 ctx.Config.AgentRegistrationId = null;
+                ctx.Config.RegisteredSourceAgentId = null;
+                ctx.Config.RegisteredSourcePlatform = null;
                 // Persist the cleared ID immediately so a subsequent failure does not leave a
                 // stale value on disk that would cause the same stale-ID check to repeat.
                 await ctx.ConfigService.SaveStateAsync(ctx.Config);
@@ -656,8 +666,15 @@ internal static class NonDwBlueprintSetupOrchestrator
             }
         }
 
+        var registrationRequested = false;
         if (!verificationFailed && string.IsNullOrWhiteSpace(registrationId))
         {
+            if (ctx.SourceAgentId is not null)
+            {
+                using (ctx.Logger.Indent())
+                    ctx.Logger.LogInformation("Source agent ID: {SourceAgentId} (platform: {Platform})", ctx.SourceAgentId, ctx.SourcePlatform);
+            }
+
             var (newId, fromConflict) = await ctx.GraphApiService.RegisterAgentInstanceAsyncV2(
                 ctx.Config.TenantId!,
                 agentDisplayName,
@@ -665,19 +682,85 @@ internal static class NonDwBlueprintSetupOrchestrator
                 ctx.Config.AgentBlueprintId,
                 ctx.Config.AgenticAppId,
                 ctx.Config.ClientAppId,
-                ctx.CancellationToken);
+                ctx.CancellationToken,
+                ctx.SourceAgentId,
+                ctx.SourcePlatform);
             registrationId = newId;
-            if (fromConflict) registrationAlreadyExisted = true;
+            registrationRequested = true;
+            if (fromConflict)
+            {
+                registrationAlreadyExisted = true;
+                // With an external platform ID the conflicting registration may belong to another tool, such as Connected Platform sync.
+                if (ctx.SourceAgentId is not null && newId is not null)
+                {
+                    using (ctx.Logger.Indent())
+                        ctx.Logger.LogWarning(
+                            "A registration with source agent ID '{SourceAgentId}' already exists (ID: {RegistrationId}). Verify it belongs to this agent before running 'a365 cleanup', which deletes it.",
+                            ctx.SourceAgentId, newId);
+                }
+            }
         }
 
         if (registrationId is not null)
         {
             ctx.Config.AgentRegistrationId = registrationId;
+            if (registrationRequested)
+            {
+                ctx.Config.RegisteredSourceAgentId = ctx.SourceAgentId;
+                ctx.Config.RegisteredSourcePlatform = ctx.SourcePlatform;
+            }
+            else if (ctx.SourceAgentId is not null)
+            {
+                if (!string.Equals(ctx.SourceAgentId, ctx.Config.RegisteredSourceAgentId, StringComparison.OrdinalIgnoreCase))
+                {
+                    bool updated;
+                    try
+                    {
+                        updated = await ctx.GraphApiService.UpdateAgentRegistrationSourceAgentIdAsync(
+                            ctx.Config.TenantId!, registrationId, ctx.SourceAgentId, ctx.CancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !ctx.CancellationToken.IsCancellationRequested)
+                    {
+                        // An HttpClient timeout surfaces as TaskCanceledException; treat it like any other failure.
+                        ctx.Logger.LogDebug(ex, "Updating the source agent ID of agent registration {RegistrationId} failed.", registrationId);
+                        updated = false;
+                    }
+
+                    if (updated)
+                    {
+                        ctx.Config.RegisteredSourceAgentId = ctx.SourceAgentId;
+                        using (ctx.Logger.Indent())
+                            ctx.Logger.LogInformation("Updated source agent ID of agent registration {RegistrationId} to {SourceAgentId}", registrationId, ctx.SourceAgentId);
+                    }
+                    else
+                    {
+                        var message =
+                            $"Couldn't update the source agent ID of existing agent registration {registrationId} to '{ctx.SourceAgentId}'. " +
+                            "Re-run setup to retry, or use 'a365 dedup'; or delete the registration (for example with 'a365 cleanup') and re-run setup.";
+                        ctx.Results.Warnings.Add(message);
+                        using (ctx.Logger.Indent())
+                            ctx.Logger.LogWarning(message);
+                    }
+                }
+
+                // Graph can't change originatingStore on an existing registration (PATCH returns 404).
+                if (!string.Equals(ctx.SourcePlatform, ctx.Config.RegisteredSourcePlatform, StringComparison.OrdinalIgnoreCase))
+                {
+                    var message =
+                        $"The platform of existing agent registration {registrationId} can't be changed (requested: {ctx.SourcePlatform}, registered: {ctx.Config.RegisteredSourcePlatform ?? "none"}). " +
+                        "A registration without a platform is matched by its source agent ID format; one with a different platform won't match.";
+                    ctx.Results.Warnings.Add(message);
+                    using (ctx.Logger.Indent())
+                        ctx.Logger.LogWarning(message);
+                }
+            }
             await ctx.ConfigService.SaveStateAsync(ctx.Config);
             ctx.Results.AgentInstanceRegistered = true;
             ctx.Results.AgentRegistrationAlreadyExisted = registrationAlreadyExisted;
             ctx.Results.AgentInstanceId = registrationId;
             ctx.Results.AgentRegistrationDisplayName = agentDisplayName;
+            ctx.Results.SourceAgentId = ctx.Config.RegisteredSourceAgentId;
+            ctx.Results.SourcePlatform = ctx.Config.RegisteredSourcePlatform;
             if (!registrationAlreadyExisted)
             {
                 using (ctx.Logger.Indent())

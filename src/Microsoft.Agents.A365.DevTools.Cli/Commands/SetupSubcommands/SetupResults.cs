@@ -258,6 +258,12 @@ public class SetupResults
     /// </summary>
     public string? AgentRegistrationDisplayName { get; set; }
 
+    /// <summary>External platform agent ID the registration carries as sourceAgentId; null when the CLI default was used.</summary>
+    public string? SourceAgentId { get; set; }
+
+    /// <summary>Platform paired with <see cref="SourceAgentId"/>.</summary>
+    public string? SourcePlatform { get; set; }
+
 
     /// <summary>Tenant ID used during setup. Populated so DisplaySetupSummary can include it in handoff output.</summary>
     public string? TenantId { get; set; }

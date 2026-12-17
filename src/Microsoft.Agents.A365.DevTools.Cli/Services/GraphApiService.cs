@@ -2022,6 +2022,8 @@ public class GraphApiService
     /// Acquires a delegated Graph token via the custom app token provider (.default scope) so the
     /// token includes AgentRegistration.ReadWrite.All, or falls back to the az CLI Graph token.
     /// Returns the new agent registration ID on success (200 OK), or null on failure.
+    /// <paramref name="sourceAgentId"/> and <paramref name="sourcePlatform"/> identify an agent hosted on an external
+    /// platform; when omitted, sourceAgentId is the agent identity and no originatingStore is sent.
     /// </summary>
     public virtual async Task<(string? Id, bool AlreadyExisted)> RegisterAgentInstanceAsyncV2(
         string tenantId,
@@ -2030,7 +2032,9 @@ public class GraphApiService
         string? blueprintId,
         string? agentIdentityId,
         string? clientAppId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? sourceAgentId = null,
+        string? sourcePlatform = null)
     {
         // Resolve current user ID from Graph (needed for ownerIds and createdBy).
         var currentUserId = await GetCurrentUserObjectIdAsync(tenantId, ct);
@@ -2061,9 +2065,13 @@ public class GraphApiService
             payload["description"] = description;
         if (!string.IsNullOrWhiteSpace(blueprintId))
             payload["agentIdentityBlueprintId"] = blueprintId;
-        // sourceAgentId is required by the contract. Use agentIdentityId when available,
-        // fall back to blueprintId as the stable external identifier.
-        payload["sourceAgentId"] = !string.IsNullOrWhiteSpace(agentIdentityId) ? agentIdentityId : blueprintId ?? string.Empty;
+        // sourceAgentId is required by the contract. An external platform's agent ID wins when given;
+        // otherwise use agentIdentityId when available, falling back to blueprintId as the stable external identifier.
+        payload["sourceAgentId"] = !string.IsNullOrWhiteSpace(sourceAgentId)
+            ? sourceAgentId.Trim()
+            : !string.IsNullOrWhiteSpace(agentIdentityId) ? agentIdentityId : blueprintId ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(sourcePlatform))
+            payload["originatingStore"] = sourcePlatform.Trim();
         if (!string.IsNullOrWhiteSpace(agentIdentityId))
             payload["agentIdentityId"] = agentIdentityId;
         // managedByAppId must be the AgentX service app ID, not the CLI client app ID.
@@ -2206,6 +2214,82 @@ public class GraphApiService
             _logger.LogDebug(ex, "Could not verify agent registration {RegistrationId} (non-fatal): {Message}",
                 registrationId, ex.Message);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads one agent registration via GET <see cref="AgentRegistrationsPath"/>/{registrationId}.
+    /// Returns the registration JSON, or null when it does not exist (404) or the request fails.
+    /// The caller owns (and must dispose) the returned document.
+    /// </summary>
+    public virtual async Task<JsonDocument?> GetAgentRegistrationAsync(
+        string tenantId,
+        string registrationId,
+        CancellationToken ct = default)
+    {
+        IEnumerable<string>? scopes = _tokenProvider != null
+            ? [$"{_graphBaseUrl}/.default"]
+            : null;
+
+        var path = $"{AgentRegistrationsPath}/{Uri.EscapeDataString(registrationId)}";
+        _logger.LogDebug("GET {GraphBaseUrl}{Path}", _graphBaseUrl, path);
+
+        try
+        {
+            var response = await GraphGetWithResponseAsync(tenantId, path, scopes: scopes, ct: ct);
+            if (response.IsSuccess && response.Json != null) return response.Json;
+
+            response.Json?.Dispose();
+            if (response.StatusCode == 404)
+                _logger.LogDebug("Agent registration {RegistrationId} not found.", registrationId);
+            else
+                _logger.LogDebug("Could not read agent registration {RegistrationId} (HTTP {StatusCode}).",
+                    registrationId, response.StatusCode);
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not read agent registration {RegistrationId}: {Message}",
+                registrationId, ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Updates only the sourceAgentId of an agent registration via
+    /// PATCH <see cref="AgentRegistrationsPath"/>/{registrationId}.
+    /// The body intentionally carries nothing but sourceAgentId: Graph rejects changes to other
+    /// fields such as originatingStore on SDK registrations.
+    /// Returns true on a 2xx response, false otherwise.
+    /// </summary>
+    public virtual async Task<bool> UpdateAgentRegistrationSourceAgentIdAsync(
+        string tenantId,
+        string registrationId,
+        string sourceAgentId,
+        CancellationToken ct = default)
+    {
+        IEnumerable<string>? scopes = _tokenProvider != null
+            ? [$"{_graphBaseUrl}/.default"]
+            : null;
+
+        var path = $"{AgentRegistrationsPath}/{Uri.EscapeDataString(registrationId)}";
+        _logger.LogDebug("PATCH {GraphBaseUrl}{Path} (sourceAgentId)", _graphBaseUrl, path);
+
+        try
+        {
+            return await GraphPatchAsync(
+                tenantId,
+                path,
+                new { sourceAgentId },
+                ct,
+                scopes,
+                GraphAuthenticationMode.ResolvedClientApp);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not update sourceAgentId of agent registration {RegistrationId}: {Message}",
+                registrationId, ex.Message);
+            return false;
         }
     }
 

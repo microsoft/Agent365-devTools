@@ -70,6 +70,15 @@ internal sealed class SetupContext
     /// </summary>
     public string? MessagingEndpointOverride { get; }
 
+    /// <summary>
+    /// The agent's ID on an external platform, from --source-agent-id or config; sent as the registration's
+    /// sourceAgentId. Null when not set (the registration then uses the agent identity).
+    /// </summary>
+    public string? SourceAgentId { get; }
+
+    /// <summary>Canonical platform name paired with <see cref="SourceAgentId"/>; sent as the registration's originatingStore.</summary>
+    public string? SourcePlatform { get; }
+
     /// <summary>Null or "obo" — principal-scoped delegated grants; no admin consent needed.</summary>
     public bool IsOboMode => AuthMode is null || string.Equals(AuthMode, "obo", StringComparison.OrdinalIgnoreCase);
 
@@ -165,7 +174,9 @@ internal sealed class SetupContext
         bool skipSpProvisioning = false,
         string? messagingEndpointOverride = null,
         bool nonInteractive = false,
-        bool skipObservabilityPermissions = false)
+        bool skipObservabilityPermissions = false,
+        string? sourceAgentId = null,
+        string? sourcePlatform = null)
     {
         Config = config;
         Results = results;
@@ -181,6 +192,8 @@ internal sealed class SetupContext
         IsM365 = isM365;
         AuthMode = string.IsNullOrWhiteSpace(authMode) ? null : authMode.ToLowerInvariant();
         MessagingEndpointOverride = string.IsNullOrWhiteSpace(messagingEndpointOverride) ? null : messagingEndpointOverride.Trim();
+        SourceAgentId = string.IsNullOrWhiteSpace(sourceAgentId) ? null : sourceAgentId.Trim();
+        SourcePlatform = string.IsNullOrWhiteSpace(sourcePlatform) ? null : sourcePlatform.Trim();
         SkipSpProvisioning = skipSpProvisioning;
         NonInteractive = nonInteractive;
         SkipObservabilityPermissions = skipObservabilityPermissions;

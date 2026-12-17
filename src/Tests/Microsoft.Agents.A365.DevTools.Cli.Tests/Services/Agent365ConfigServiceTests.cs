@@ -133,6 +133,39 @@ public class Agent365ConfigServiceTests : IDisposable
         Assert.Equal("1.0.0", config.CliVersion);
     }
 
+    [Fact]
+    public async Task LoadAndSave_SourceAgent_KeepsConfiguredAndRegisteredValuesInTheirOwnFiles()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
+        {
+            tenantId = "12345678-1234-1234-1234-123456789012",
+            clientAppId = "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+            agentIdentityDisplayName = "Test Agent",
+            sourceAgentId = "configured-id",
+            sourcePlatform = "ServiceNow",
+        }));
+        await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(new
+        {
+            agentRegistrationId = "reg-id",
+            sourceAgentId = "registered-id",
+            sourcePlatform = "AmazonBedrock",
+        }));
+
+        var config = await _service.LoadAsync(configPath, statePath);
+        await _service.SaveStateAsync(config, statePath);
+
+        config.SourceAgentId.Should().Be("configured-id", because: "a365.config.json holds the developer's input");
+        config.RegisteredSourceAgentId.Should().Be("registered-id",
+            because: "a365.generated.config.json records what the stored registration was created with");
+        config.RegisteredSourcePlatform.Should().Be("AmazonBedrock");
+        var saved = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(await File.ReadAllTextAsync(statePath))!;
+        saved["sourceAgentId"].GetString().Should().Be("registered-id",
+            because: "the generated config must keep the registered source agent ID under 'sourceAgentId' so it can be checked after setup");
+        saved["sourcePlatform"].GetString().Should().Be("AmazonBedrock");
+    }
+
     #endregion
 
     #region SaveStateAsync Tests

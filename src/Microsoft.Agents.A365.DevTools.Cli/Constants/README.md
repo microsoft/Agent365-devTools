@@ -17,6 +17,7 @@ This folder contains centralized constant definitions used throughout the CLI. C
 | **McpConstants.cs** | MCP (Model Context Protocol) constants | Agent 365 Tools App IDs, MCP endpoints |
 | **GraphApiConstants.cs** | Microsoft Graph API constants | GraphApiService, permission configuration |
 | **CommandNames.cs** | CLI command name strings | Command registration, help text |
+| **SourcePlatforms.cs** | External platform names accepted by `--source-platform` / `sourcePlatform` | `setup all` option and config validation |
 
 ---
 

@@ -295,7 +295,9 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
             ILogger? logger = null,
             bool agentInstanceOnly = true,
             bool skipObservabilityPermissions = false,
-            string? authMode = null)
+            string? authMode = null,
+            string? sourceAgentId = null,
+            string? sourcePlatform = null)
     {
         var graph = Substitute.ForPartsOf<GraphApiService>();
 
@@ -349,7 +351,9 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
             agentInstanceOnly: agentInstanceOnly,
             loginHintResolver: () => Task.FromResult<string?>(null),
             skipObservabilityPermissions: skipObservabilityPermissions,
-            authMode: authMode);
+            authMode: authMode,
+            sourceAgentId: sourceAgentId,
+            sourcePlatform: sourcePlatform);
 
         return (ctx, graph, blueprintService);
     }
@@ -676,6 +680,171 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
             because: "the registration was freshly created, not reused");
         await graph.DidNotReceive().AgentRegistrationExistsAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Step 6: The external platform's agent ID and platform reach the registration call, and the generated
+    /// config and summary record them so a later Connected Platform sync can be traced back to them.
+    /// </summary>
+    [Fact]
+    public async Task Step6_SourceAgent_IsPassedToRegistrationAndRecorded()
+    {
+        const string arn = "arn:aws:bedrock:us-east-1:123456789012:agent/ABCDEFGHIJ";
+        var config = new Agent365Config
+        {
+            AiTeammate = false,
+            TenantId = "tenant-id",
+            AgentBlueprintId = "blueprint-id",
+            AgentIdentityDisplayName = "sellakapri211 Identity",
+            ClientAppId = "client-app-id",
+            AgenticAppId = "agentic-app-id",
+        };
+        var logger = new CapturingLogger();
+        var (ctx, graph, _) = BuildIdempotencyTestContext(config, logger, sourceAgentId: arn, sourcePlatform: "AmazonBedrock");
+
+        graph.RegisterAgentInstanceAsyncV2(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string?>(),
+            Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Is(arn), Arg.Is("AmazonBedrock"))
+            .Returns(("new-reg-id", false));
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        ctx.Results.AgentInstanceId.Should().Be("new-reg-id",
+            because: "the registration must be created with the source agent ID and platform from the command");
+        await ctx.ConfigService.Received().SaveStateAsync(
+            Arg.Is<Agent365Config>(c => c.AgentRegistrationId == "new-reg-id"
+                && c.RegisteredSourceAgentId == arn && c.RegisteredSourcePlatform == "AmazonBedrock"),
+            Arg.Any<string>());
+        logger.AllOutput.Should().Contain($"{arn} (platform: AmazonBedrock)",
+            because: "the setup summary must show which platform agent ID the registration carries");
+    }
+
+    private static Agent365Config BuildExistingRegistrationConfig(string? registeredSourceAgentId = null, string? registeredSourcePlatform = null) => new()
+    {
+        AiTeammate = false,
+        TenantId = "tenant-id",
+        AgentBlueprintId = "blueprint-id",
+        AgentIdentityDisplayName = "sellakapri211 Identity",
+        ClientAppId = "client-app-id",
+        AgenticAppId = "agentic-app-id",
+        AgentRegistrationId = "reg-id-from-config",
+        RegisteredSourceAgentId = registeredSourceAgentId,
+        RegisteredSourcePlatform = registeredSourcePlatform,
+    };
+
+    /// <summary>
+    /// Step 6: A registration created without a source agent ID gets it through Graph, while the platform it was
+    /// created without can't be changed and must surface a warning rather than be silently dropped.
+    /// </summary>
+    [Fact]
+    public async Task Step6_SourceAgent_UpdatesReusedRegistrationCreatedWithoutIt()
+    {
+        var (ctx, graph, _) = BuildIdempotencyTestContext(BuildExistingRegistrationConfig(), sourceAgentId: "platform-agent-id", sourcePlatform: "ServiceNow");
+        graph.AgentRegistrationExistsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        graph.UpdateAgentRegistrationSourceAgentIdAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        await graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync("tenant-id", "reg-id-from-config", "platform-agent-id", Arg.Any<CancellationToken>());
+        ctx.Results.Warnings.Should().NotContain(w => w.Contains("Couldn't update the source agent ID"));
+        ctx.Results.Warnings.Should().ContainSingle(w => w.Contains("can't be changed (requested: ServiceNow, registered: none)"),
+            because: "Graph can't change the platform of an existing registration");
+        ctx.Results.SourceAgentId.Should().Be("platform-agent-id",
+            because: "the summary must report the source agent ID the registration now carries");
+        ctx.Results.SourcePlatform.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ExistingRegistration_DifferentSourceAgentId_Patches_AndSavesConfig()
+    {
+        var config = BuildExistingRegistrationConfig("old-agent-id", "ServiceNow");
+        var logger = new CapturingLogger();
+        var (ctx, graph, _) = BuildIdempotencyTestContext(config, logger, sourceAgentId: "new-agent-id", sourcePlatform: "ServiceNow");
+        graph.AgentRegistrationExistsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        graph.UpdateAgentRegistrationSourceAgentIdAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        await graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync("tenant-id", "reg-id-from-config", "new-agent-id", Arg.Any<CancellationToken>());
+        await graph.DidNotReceive().RegisterAgentInstanceAsyncV2(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string?>(),
+            Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>(), Arg.Any<string?>());
+        await ctx.ConfigService.Received().SaveStateAsync(
+            Arg.Is<Agent365Config>(c => c.AgentRegistrationId == "reg-id-from-config"
+                && c.RegisteredSourceAgentId == "new-agent-id" && c.RegisteredSourcePlatform == "ServiceNow"),
+            Arg.Any<string>());
+        ctx.Results.Warnings.Should().BeEmpty();
+        ctx.Results.SourceAgentId.Should().Be("new-agent-id");
+        logger.AllOutput.Should().Contain("Updated source agent ID of agent registration reg-id-from-config to new-agent-id");
+    }
+
+    [Fact]
+    public async Task ExistingRegistration_PatchFails_Warns()
+    {
+        var config = BuildExistingRegistrationConfig("old-agent-id", "ServiceNow");
+        var (ctx, graph, _) = BuildIdempotencyTestContext(config, sourceAgentId: "new-agent-id", sourcePlatform: "ServiceNow");
+        graph.AgentRegistrationExistsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        graph.UpdateAgentRegistrationSourceAgentIdAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(false);
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        await graph.Received(1).UpdateAgentRegistrationSourceAgentIdAsync("tenant-id", "reg-id-from-config", "new-agent-id", Arg.Any<CancellationToken>());
+        ctx.Results.Warnings.Should().ContainSingle().Which.Should().Be(
+            "Couldn't update the source agent ID of existing agent registration reg-id-from-config to 'new-agent-id'. " +
+            "Re-run setup to retry, or use 'a365 dedup'; or delete the registration (for example with 'a365 cleanup') and re-run setup.");
+        await ctx.ConfigService.Received().SaveStateAsync(
+            Arg.Is<Agent365Config>(c => c.RegisteredSourceAgentId == "old-agent-id"),
+            Arg.Any<string>());
+        ctx.Results.SourceAgentId.Should().Be("old-agent-id",
+            because: "the summary must report the source agent ID the registration actually carries");
+    }
+
+    [Fact]
+    public async Task ExistingRegistration_PatchTimesOut_WarnsAndSavesConfig()
+    {
+        var config = BuildExistingRegistrationConfig("old-agent-id", "ServiceNow");
+        var (ctx, graph, _) = BuildIdempotencyTestContext(config, sourceAgentId: "new-agent-id", sourcePlatform: "ServiceNow");
+        graph.AgentRegistrationExistsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        // An HttpClient timeout surfaces as TaskCanceledException while the caller's token is not cancelled.
+        graph.UpdateAgentRegistrationSourceAgentIdAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task<bool>>(_ => throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."));
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        ctx.Results.Warnings.Should().ContainSingle().Which.Should().StartWith(
+            "Couldn't update the source agent ID of existing agent registration reg-id-from-config to 'new-agent-id'.");
+        await ctx.ConfigService.Received().SaveStateAsync(
+            Arg.Is<Agent365Config>(c => c.AgentRegistrationId == "reg-id-from-config" && c.RegisteredSourceAgentId == "old-agent-id"),
+            Arg.Any<string>());
+        ctx.Results.AgentInstanceId.Should().Be("reg-id-from-config");
+    }
+
+    [Fact]
+    public async Task ExistingRegistration_DifferentPlatform_WarnsPlatformUnchanged()
+    {
+        var config = BuildExistingRegistrationConfig("agent-id", "AmazonBedrock");
+        var (ctx, graph, _) = BuildIdempotencyTestContext(config, sourceAgentId: "AGENT-ID", sourcePlatform: "ServiceNow");
+        graph.AgentRegistrationExistsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+
+        await NonDwBlueprintSetupOrchestrator.ExecuteAsync(ctx);
+
+        await graph.DidNotReceive().UpdateAgentRegistrationSourceAgentIdAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        ctx.Results.Warnings.Should().ContainSingle().Which.Should().Be(
+            "The platform of existing agent registration reg-id-from-config can't be changed (requested: ServiceNow, registered: AmazonBedrock). " +
+            "A registration without a platform is matched by its source agent ID format; one with a different platform won't match.");
+        await ctx.ConfigService.Received().SaveStateAsync(
+            Arg.Is<Agent365Config>(c => c.RegisteredSourcePlatform == "AmazonBedrock" && c.RegisteredSourceAgentId == "agent-id"),
+            Arg.Any<string>());
+        ctx.Results.SourcePlatform.Should().Be("AmazonBedrock");
     }
 
     /// <summary>
