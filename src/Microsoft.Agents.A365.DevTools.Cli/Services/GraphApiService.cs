@@ -2218,6 +2218,82 @@ public class GraphApiService
     }
 
     /// <summary>
+    /// Reads one agent registration via GET <see cref="AgentRegistrationsPath"/>/{registrationId}.
+    /// Returns the registration JSON, or null when it does not exist (404) or the request fails.
+    /// The caller owns (and must dispose) the returned document.
+    /// </summary>
+    public virtual async Task<JsonDocument?> GetAgentRegistrationAsync(
+        string tenantId,
+        string registrationId,
+        CancellationToken ct = default)
+    {
+        IEnumerable<string>? scopes = _tokenProvider != null
+            ? [$"{_graphBaseUrl}/.default"]
+            : null;
+
+        var path = $"{AgentRegistrationsPath}/{Uri.EscapeDataString(registrationId)}";
+        _logger.LogDebug("GET {GraphBaseUrl}{Path}", _graphBaseUrl, path);
+
+        try
+        {
+            var response = await GraphGetWithResponseAsync(tenantId, path, scopes: scopes, ct: ct);
+            if (response.IsSuccess && response.Json != null) return response.Json;
+
+            response.Json?.Dispose();
+            if (response.StatusCode == 404)
+                _logger.LogDebug("Agent registration {RegistrationId} not found.", registrationId);
+            else
+                _logger.LogDebug("Could not read agent registration {RegistrationId} (HTTP {StatusCode}).",
+                    registrationId, response.StatusCode);
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not read agent registration {RegistrationId}: {Message}",
+                registrationId, ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Updates only the sourceAgentId of an agent registration via
+    /// PATCH <see cref="AgentRegistrationsPath"/>/{registrationId}.
+    /// The body intentionally carries nothing but sourceAgentId: Graph rejects changes to other
+    /// fields such as originatingStore on SDK registrations.
+    /// Returns true on a 2xx response, false otherwise.
+    /// </summary>
+    public virtual async Task<bool> UpdateAgentRegistrationSourceAgentIdAsync(
+        string tenantId,
+        string registrationId,
+        string sourceAgentId,
+        CancellationToken ct = default)
+    {
+        IEnumerable<string>? scopes = _tokenProvider != null
+            ? [$"{_graphBaseUrl}/.default"]
+            : null;
+
+        var path = $"{AgentRegistrationsPath}/{Uri.EscapeDataString(registrationId)}";
+        _logger.LogDebug("PATCH {GraphBaseUrl}{Path} (sourceAgentId)", _graphBaseUrl, path);
+
+        try
+        {
+            return await GraphPatchAsync(
+                tenantId,
+                path,
+                new { sourceAgentId },
+                ct,
+                scopes,
+                GraphAuthenticationMode.ResolvedClientApp);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not update sourceAgentId of agent registration {RegistrationId}: {Message}",
+                registrationId, ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Deletes an agent instance from the Microsoft Agent Registry via
     /// DELETE /beta/agentRegistry/agentInstances/{instanceId}.
     /// Requires AgentInstance.ReadWrite.All delegated scope.
