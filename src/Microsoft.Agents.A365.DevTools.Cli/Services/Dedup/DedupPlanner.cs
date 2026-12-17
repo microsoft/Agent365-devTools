@@ -101,7 +101,8 @@ public static class DedupPlanner
         return hasOtherValue && !force ? DedupAction.Conflict : DedupAction.Set;
     }
 
-    private static string? GetString(JsonElement root, string propertyName) =>
+    /// <summary>Returns the string value of a top-level property, or null when it is missing or not a string.</summary>
+    internal static string? GetString(JsonElement root, string propertyName) =>
         root.ValueKind == JsonValueKind.Object
         && root.TryGetProperty(propertyName, out var value)
         && value.ValueKind == JsonValueKind.String

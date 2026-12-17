@@ -363,7 +363,7 @@ public class DedupCommand
             }
 
             using var after = await graph.GetAgentRegistrationAsync(tenantId, row.SdkRegistrationId, ct);
-            var actual = after is null ? null : GetString(after.RootElement, "sourceAgentId")?.Trim();
+            var actual = after is null ? null : DedupPlanner.GetString(after.RootElement, "sourceAgentId")?.Trim();
             if (!string.Equals(actual, row.SourceAgentId, StringComparison.OrdinalIgnoreCase))
             {
                 logger.LogError(
@@ -408,11 +408,4 @@ public class DedupCommand
         }
         return Encoding.UTF8.GetString(stream.ToArray());
     }
-
-    private static string? GetString(JsonElement root, string propertyName) =>
-        root.ValueKind == JsonValueKind.Object
-        && root.TryGetProperty(propertyName, out var value)
-        && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
 }
