@@ -14,6 +14,7 @@ using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
+using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -796,6 +797,48 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
         var third = () => service.EnforceBootstrapQueryAsync(ValidTenantId, "symlink-test-3");
         await third.Should().ThrowAsync<RateLimitExceededException>(
             because: "rejecting a symlinked state directory must degrade cleanly to in-memory quota enforcement");
+
+        // Pre-existing descendant below a symlinked grandparent (linked-grandparent/existing/state) must also be rejected.
+        var existingTargetChild = Path.Combine(targetDir, "existing", "state");
+        Directory.CreateDirectory(existingTargetChild);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(existingTargetChild, originalUnixMode!.Value);
+        }
+
+        var existingUnderLinkedGrandparent = Path.Combine(linkDir, "existing", "state");
+        Directory.Exists(existingUnderLinkedGrandparent).Should().BeTrue(
+            because: "this regression case specifically targets an already-existing directory two levels below a symlinked grandparent");
+
+        AuthThrottleAndMonitorService.TryEnsureOwnerOnlyDirectory(existingUnderLinkedGrandparent).Should().BeFalse(
+            because: "walking every ancestor up to root must catch a symlinked grandparent even when all descendant directories already exist");
+
+        using var grandparentService = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = true,
+                StateDirectory = existingUnderLinkedGrandparent,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 5,
+                    MaxAttemptsPerWindow = 2
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        await grandparentService.EnforceBootstrapQueryAsync(ValidTenantId, "grandparent-link-1");
+
+        Directory.GetFileSystemEntries(existingTargetChild).Should().BeEmpty(
+            because: "no lock or state files may be written through an existing descendant below a symlinked grandparent");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.GetUnixFileMode(existingTargetChild).Should().Be(originalUnixMode!.Value,
+                because: "rejecting a symlinked grandparent must prevent SetUnixFileMode from altering the pre-existing target descendant");
+        }
     }
 
     [Fact]
@@ -1799,6 +1842,120 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
             because: "all 5 attempts of the SP propagation retry loop must execute until the blueprint SP appears");
         bootstrapAttempts.Should().Be(0,
             because: "steady-state SP propagation retries and resource SP resolution during setup must not burn the 30/5min bootstrap quota");
+    }
+
+    [Theory]
+    [InlineData("get-client-sp")]
+    [InlineData("create-client-sp")]
+    [InlineData("get-existing-grants")]
+    [InlineData("update-existing-grant")]
+    [InlineData("create-new-grant")]
+    public async Task DelegatedConsentService_HttpStageRateLimitExceeded_PropagatesAcrossAllConsentHelpers(string throttledStage)
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var consentGraph = Substitute.ForPartsOf<GraphApiService>();
+        consentGraph.GetGraphAccessTokenAsync(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>(), Arg.Any<bool>())
+            .Returns(Task.FromResult<string?>("fake-graph-token"));
+
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MaxCooldownWait = TimeSpan.FromSeconds(30) },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        if (throttledStage == "get-client-sp")
+        {
+            // Pre-seed a long host cooldown on the real RateLimitingHttpHandler to verify live HTTP cooldown fail-fast.
+            limiter.RecordServerCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120));
+        }
+
+        using var inner = new StaticResponseHandler(req =>
+        {
+            var pathAndQuery = req.RequestUri!.PathAndQuery;
+
+            if (throttledStage == "create-client-sp"
+                && req.Method == HttpMethod.Get
+                && pathAndQuery.Contains(ValidClientAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[]}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (throttledStage == "create-client-sp"
+                && req.Method == HttpMethod.Post
+                && pathAndQuery.Contains("/v1.0/servicePrincipals", StringComparison.OrdinalIgnoreCase))
+            {
+                throw RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
+            }
+
+            if (req.Method == HttpMethod.Get && pathAndQuery.Contains(ValidClientAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"id":"client-sp-1"}]}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && pathAndQuery.Contains(AuthenticationConstants.MicrosoftGraphResourceAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"id":"graph-sp-1"}]}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && pathAndQuery.Contains("/v1.0/oauth2PermissionGrants", StringComparison.OrdinalIgnoreCase))
+            {
+                if (throttledStage == "get-existing-grants")
+                {
+                    throw RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
+                }
+
+                var grantsJson = throttledStage == "update-existing-grant"
+                    ? """{"value":[{"id":"grant-1","scope":"User.Read"}]}"""
+                    : """{"value":[]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(grantsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (throttledStage == "update-existing-grant"
+                && req.Method == HttpMethod.Patch
+                && pathAndQuery.Contains("/v1.0/oauth2PermissionGrants/grant-1", StringComparison.OrdinalIgnoreCase))
+            {
+                throw RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
+            }
+
+            if (throttledStage == "create-new-grant"
+                && req.Method == HttpMethod.Post
+                && pathAndQuery.Contains("/v1.0/oauth2PermissionGrants", StringComparison.OrdinalIgnoreCase))
+            {
+                throw RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"value":[]}""", Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var rateLimitingHandler = new RateLimitingHttpHandler(
+            inner,
+            limiter,
+            ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions { MaxRetryAfterDelay = TimeSpan.FromSeconds(30) },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        var consentService = new DelegatedConsentService(NullLogger.Instance, consentGraph, rateLimitingHandler);
+
+        var act = () => consentService.EnsureBlueprintPermissionGrantAsync(ValidClientAppId, ValidTenantId);
+
+        var ex = (await act.Should().ThrowAsync<RateLimitExceededException>(
+            because: $"DelegatedConsentService must propagate RateLimitExceededException during HTTP stage '{throttledStage}' instead of returning false")).Which;
+        ex.Host.Should().Be("graph.microsoft.com");
     }
 
     [Fact]

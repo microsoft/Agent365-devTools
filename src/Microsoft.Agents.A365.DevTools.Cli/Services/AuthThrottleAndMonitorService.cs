@@ -746,40 +746,28 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
 
     private static bool HasSymlinkOrReparsePointInDirectoryPath(string directoryPath)
     {
-        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
-        if (IsSymlinkDirectory(normalized))
-            return true;
-
-        // Inspect missing ancestors up to the deepest existing directory so CreateDirectory cannot traverse a link.
-        var current = normalized;
-        while (!Directory.Exists(current))
+        // Walk every segment up to the filesystem root, including existing directories,
+        // so a symlinked grandparent (e.g. linked-grandparent/existing/state) is caught before CreateDirectory or chmod.
+        var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        while (!string.IsNullOrEmpty(current))
         {
+            if (!IsMacOsSystemRootSymlink(current) && IsSymlinkDirectory(current))
+                return true;
+
             var parent = Path.GetDirectoryName(current);
             if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
                 break;
 
             current = Path.TrimEndingDirectorySeparator(parent);
-            if (IsSymlinkDirectory(current))
-                return true;
-        }
-
-        // Also inspect the immediate parent when the directory exists.
-        if (Directory.Exists(normalized))
-        {
-            var parent = Path.GetDirectoryName(normalized);
-            if (!string.IsNullOrEmpty(parent))
-            {
-                var trimmedParent = Path.TrimEndingDirectorySeparator(parent);
-                if (!string.Equals(trimmedParent, normalized, StringComparison.Ordinal)
-                    && IsSymlinkDirectory(trimmedParent))
-                {
-                    return true;
-                }
-            }
         }
 
         return false;
     }
+
+    private static bool IsMacOsSystemRootSymlink(string path) =>
+        OperatingSystem.IsMacOS()
+        && (string.Equals(path, "/var", StringComparison.Ordinal)
+            || string.Equals(path, "/tmp", StringComparison.Ordinal));
 
     private static bool IsSymlinkDirectory(string path) => IsSymlinkOrReparsePoint(path, isDirectory: true);
 
