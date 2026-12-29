@@ -157,6 +157,7 @@ For security and flexibility, the CLI supports environment variable overrides:
 | `A365_DISCOVER_ENDPOINT_{ENV}` | Canonical per-environment Agent 365 endpoint; discover uses the configured URL, while create and delete use its validated HTTPS origin with fixed routes |
 | `A365_CREATE_ENDPOINT_{ENV}` | Higher-precedence per-environment create endpoint override |
 | `A365_DELETE_ENDPOINT_{ENV}` | Higher-precedence per-environment delete endpoint override |
+| `A365_ISOLATED_AZ_SESSION` | Set to `true` or `1` to run Azure CLI fallback commands in an ephemeral per-session `AZURE_CONFIG_DIR` |
 | `POWERPLATFORM_API_URL` | Override Power Platform API URL |
 
 **Design Decision:** Test and preproduction App IDs and URLs are supplied through environment variables. Public production resource IDs that differ by sovereign cloud, including Observability, are selected from the configured environment.

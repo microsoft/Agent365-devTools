@@ -196,6 +196,259 @@ public class AzCliFallbackSessionTests
             because: "matching directory object IDs (oid) prove the token belongs to the active operator regardless of UPN format");
     }
 
+    [Fact]
+    public void ValidateToken_InteractiveUserWithMissingIdentityClaims_FailsClosed()
+    {
+        var jwt = TestJwtHelper.CreateJwt(
+            tid: TenantA,
+            aud: GraphCommercial,
+            exp: FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            upn: null);
+
+        var result = AzCliTokenValidator.ValidateToken(
+            jwt, TenantA, GraphCommercial, utcNow: FixedNow,
+            expectedAccountUpn: "admin@contoso.com");
+
+        result.IsValid.Should().BeFalse(
+            because: "when an interactive user UPN is expected, a token lacking oid and all UPN/email identity claims must fail closed");
+    }
+
+    [Fact]
+    public void ValidateToken_ServicePrincipalAccountWithoutUpnClaim_ReturnsValid()
+    {
+        var jwt = TestJwtHelper.CreateJwt(
+            tid: TenantA,
+            aud: GraphCommercial,
+            exp: FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            upn: null);
+
+        var result = AzCliTokenValidator.ValidateToken(
+            jwt, TenantA, GraphCommercial, utcNow: FixedNow,
+            expectedAccountUpn: "12345678-1234-1234-1234-123456789012");
+
+        result.IsValid.Should().BeTrue(
+            because: "service principal accounts do not have interactive user UPNs and must remain supported when tid, aud, and exp match");
+    }
+
+    [Theory]
+    [InlineData("https://notgraph.example")]
+    [InlineData("https://graph.evil.example")]
+    public void ValidateToken_NonAllowlistedGraphLikeOriginWithGraphGuidAudience_RejectsToken(string nonGraphOrigin)
+    {
+        var jwt = TestJwtHelper.CreateJwt(
+            tid: TenantA,
+            aud: GraphAppId,
+            exp: FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            upn: "admin@contoso.com");
+
+        var result = AzCliTokenValidator.ValidateToken(
+            jwt, TenantA, nonGraphOrigin, utcNow: FixedNow,
+            expectedAccountUpn: "admin@contoso.com");
+
+        result.IsValid.Should().BeFalse(
+            because: "only exact allowlisted Microsoft Graph cloud origins may match the well-known Graph app-ID GUID audience");
+    }
+
+    [Fact]
+    public async Task CreateAndValidateAsync_WhenAzAccountIsServicePrincipalWithoutUpnClaim_Succeeds()
+    {
+        var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        executor.ExecuteAsync(
+                "az", Arg.Is<string>(a => a.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = $"{{\"tenantId\":\"{TenantA}\",\"user\":{{\"name\":\"sp@contoso.com\",\"type\":\"servicePrincipal\"}}}}"
+            }));
+
+        var spJwt = TestJwtHelper.CreateJwt(
+            tid: TenantA,
+            aud: GraphCommercial,
+            exp: FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            upn: null);
+        executor.ExecuteAsync(
+                "az", Arg.Is<string>(a => a.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = spJwt }));
+
+        using var handler = new TestHttpMessageHandler();
+        using var session = await AzCliFallbackSession.CreateAndValidateAsync(
+            executor, TenantA, GraphCommercial, NullLogger.Instance, CancellationToken.None,
+            forceIsolatedConfigDir: false, utcNow: FixedNow, httpMessageHandler: handler);
+
+        session.Should().NotBeNull(
+            because: "service principal az logins must not be rejected for lacking interactive user UPN claims");
+    }
+
+    [Fact]
+    public async Task CreateAndValidateAsync_WhenAzAccountExposesObjectId_ValidatesAgainstTokenOid()
+    {
+        const string expectedOid = "aaaaaaaa-1111-2222-3333-444444444444";
+        const string differentOid = "bbbbbbbb-1111-2222-3333-444444444444";
+
+        var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        executor.ExecuteAsync(
+                "az", Arg.Is<string>(a => a.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = $"{{\"tenantId\":\"{TenantA}\",\"user\":{{\"name\":\"alias@otherdomain.org\",\"oid\":\"{expectedOid}\"}}}}"
+            }));
+
+        var matchingOidJwt = TestJwtHelper.CreateJwtFromClaims(new Dictionary<string, object?>
+        {
+            ["tid"] = TenantA,
+            ["aud"] = GraphCommercial,
+            ["exp"] = FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            ["oid"] = expectedOid,
+        });
+        var mismatchedOidJwt = TestJwtHelper.CreateJwtFromClaims(new Dictionary<string, object?>
+        {
+            ["tid"] = TenantA,
+            ["aud"] = GraphCommercial,
+            ["exp"] = FixedNow.AddMinutes(30).ToUnixTimeSeconds(),
+            ["oid"] = differentOid,
+            ["upn"] = "alias@otherdomain.org",
+        });
+
+        executor.ExecuteAsync(
+                "az", Arg.Is<string>(a => a.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(
+                Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = matchingOidJwt }),
+                Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = mismatchedOidJwt }));
+
+        using var handler = new TestHttpMessageHandler();
+        using var matchingSession = await AzCliFallbackSession.CreateAndValidateAsync(
+            executor, TenantA, GraphCommercial, NullLogger.Instance, CancellationToken.None,
+            forceIsolatedConfigDir: false, utcNow: FixedNow, httpMessageHandler: handler);
+
+        matchingSession.Should().NotBeNull(
+            because: "a matching account OID from az account show must validate the token even without UPN claims");
+
+        using var mismatchedSession = await AzCliFallbackSession.CreateAndValidateAsync(
+            executor, TenantA, GraphCommercial, NullLogger.Instance, CancellationToken.None,
+            forceIsolatedConfigDir: false, utcNow: FixedNow, httpMessageHandler: handler);
+
+        mismatchedSession.Should().BeNull(
+            because: "a mismatched account OID must reject the token even when UPN claims match");
+    }
+
+    [Theory]
+    [InlineData("https://graph.microsoft.us", "AzureUSGovernment")]
+    [InlineData("https://dod-graph.microsoft.us", "AzureUSGovernment")]
+    [InlineData("https://microsoftgraph.chinacloudapi.cn", "AzureChinaCloud")]
+    public async Task CreateAndValidateAsync_WhenIsolatedEnvVarEnabledForSovereignCloud_SetsAzureCloudBeforeLogin(
+        string graphOrigin,
+        string expectedCloudName)
+    {
+        var previous = Environment.GetEnvironmentVariable(AzCliFallbackSession.IsolatedSessionEnvVar);
+        Environment.SetEnvironmentVariable(AzCliFallbackSession.IsolatedSessionEnvVar, "true");
+        try
+        {
+            var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+            var accountShowCount = 0;
+            var invokedArgs = new List<string>();
+
+            executor.ExecuteAsync(
+                    "az",
+                    Arg.Any<string>(),
+                    Arg.Any<string?>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<IReadOnlyDictionary<string, string?>?>())
+                .Returns(ci =>
+                {
+                    var args = ci.ArgAt<string>(1);
+                    var env = ci.ArgAt<IReadOnlyDictionary<string, string?>?>(6);
+                    env.Should().ContainKey("AZURE_CONFIG_DIR",
+                        because: "sovereign cloud selection and login must run inside the ephemeral AZURE_CONFIG_DIR");
+                    invokedArgs.Add(args);
+
+                    if (args.StartsWith("account show", StringComparison.OrdinalIgnoreCase))
+                    {
+                        accountShowCount++;
+                        return accountShowCount == 1
+                            ? Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "Please run 'az login'" })
+                            : Task.FromResult(new CommandResult
+                            {
+                                ExitCode = 0,
+                                StandardOutput = $"{{\"tenantId\":\"{TenantA}\",\"user\":{{\"name\":\"admin@contoso.us\"}}}}"
+                            });
+                    }
+
+                    if (args.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Task.FromResult(new CommandResult
+                        {
+                            ExitCode = 0,
+                            StandardOutput = TestJwtHelper.CreateValidGraphJwt(TenantA, graphOrigin, upn: "admin@contoso.us")
+                        });
+                    }
+
+                    return Task.FromResult(new CommandResult { ExitCode = 0 });
+                });
+
+            using var handler = new TestHttpMessageHandler();
+            using var session = await AzCliFallbackSession.CreateAndValidateAsync(
+                executor, TenantA, graphOrigin, NullLogger.Instance, CancellationToken.None,
+                httpMessageHandler: handler);
+
+            session.Should().NotBeNull(
+                because: "isolated sovereign-cloud sessions must configure the matching Azure CLI cloud before signing in");
+            var cloudSetIndex = invokedArgs.FindIndex(a => a.Equals($"cloud set --name {expectedCloudName}", StringComparison.Ordinal));
+            var loginIndex = invokedArgs.FindIndex(a => a.StartsWith($"login --tenant {TenantA}", StringComparison.Ordinal));
+            cloudSetIndex.Should().BeGreaterOrEqualTo(0,
+                because: "an empty isolated AZURE_CONFIG_DIR defaults to AzureCloud unless az cloud set runs first");
+            loginIndex.Should().BeGreaterThan(cloudSetIndex,
+                because: "az cloud set must execute before az login so authentication targets the sovereign cloud");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(AzCliFallbackSession.IsolatedSessionEnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public async Task CreateAndValidateAsync_WhenIsolatedSovereignCloudSetFails_ReturnsNullWithoutLogin()
+    {
+        var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        var invokedArgs = new List<string>();
+        executor.ExecuteAsync(
+                "az",
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IReadOnlyDictionary<string, string?>?>())
+            .Returns(ci =>
+            {
+                var args = ci.ArgAt<string>(1);
+                invokedArgs.Add(args);
+                if (args.StartsWith("account show", StringComparison.OrdinalIgnoreCase) ||
+                    args.StartsWith("cloud set", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "cloud error" });
+                }
+
+                return Task.FromResult(new CommandResult { ExitCode = 0 });
+            });
+
+        using var handler = new TestHttpMessageHandler();
+        using var session = await AzCliFallbackSession.CreateAndValidateAsync(
+            executor, TenantA, GraphUsGov, NullLogger.Instance, CancellationToken.None,
+            forceIsolatedConfigDir: true, httpMessageHandler: handler);
+
+        session.Should().BeNull(
+            because: "failing to configure the sovereign cloud in an isolated session must abort before attempting az login");
+        invokedArgs.Should().NotContain(a => a.StartsWith("login ", StringComparison.OrdinalIgnoreCase),
+            because: "az login must not run against the default commercial cloud after az cloud set fails");
+    }
+
     // -- AzCliFallbackSession tests --------------------------------------------
 
     [Fact]

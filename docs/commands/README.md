@@ -47,6 +47,13 @@ The `deploy`, `create-instance`, `config`, `setup infrastructure`, and `setup ad
 
 CLI v3 requires .NET 10 or later. See the [README](../../README.md#install-or-update-the-cli) to install the latest stable release or opt in to a preview.
 
+## Cleanup and authentication notes
+
+- **Blueprint ownership verification (`--agent-name`)**: `a365 cleanup`, `a365 cleanup blueprint`, and `a365 cleanup instance` verify that the signed-in user owns the resolved Entra blueprint before deleting resources. If ownership cannot be confirmed (including when Microsoft Graph is unavailable or returns an indeterminate result), cleanup fails closed with exit code `1`, even when `--yes` is passed.
+- **Tenant administrator override (`--skip-ownership-check`)**: Tenant administrators cleaning up another user's blueprint by `--agent-name` can explicitly pass `--skip-ownership-check` to bypass ownership verification.
+- **Isolated Azure CLI fallback session (`A365_ISOLATED_AZ_SESSION`)**: Set `A365_ISOLATED_AZ_SESSION=true` (or `1`) to run Azure CLI fallback commands inside an ephemeral per-session `AZURE_CONFIG_DIR` instead of sharing `~/.azure` with other local processes. For sovereign clouds (`graph.microsoft.us`, `dod-graph.microsoft.us`, `microsoftgraph.chinacloudapi.cn`), the isolated session selects the matching Azure CLI cloud automatically before sign-in.
+- **Deleting legacy agent users (`AgentIdUser.ReadWrite.All`)**: If `a365 cleanup` or `a365 cleanup instance` fails to delete a legacy agent user (`agenticUserId`) with an authorization error, grant admin consent for the delegated `AgentIdUser.ReadWrite.All` Microsoft Graph permission on your client app registration and re-run cleanup (or remove the user in the Entra portal).
+
 ## Documentation policy
 
 As new Agent CLI commands are developed you may find documentation about these commands in this folder. These temporary artifacts support the workflow for developers creating features. After the feature ships, docs must be created or updated on learn.microsoft.com and the documentation in this folder should be deleted.

@@ -146,8 +146,10 @@ public class CleanupCommandFileSystemTests
             // Act
             var result = await command.InvokeAsync(new[] { "cleanup" });
 
-            // Assert
-            result.Should().Be(0, because: "cleanup exits 0 even when partial failures occur");
+            // Assert - Requirement change: previously asserted exit 0; skipping a required deletion
+            // when GraphApiService is unavailable must exit 1 while still preserving local config.
+            result.Should().Be(1,
+                because: "incomplete cleanup due to unavailable GraphApiService must return exit code 1");
             File.Exists(configFilePath).Should().BeTrue(
                 because: "a365.config.json must be preserved when cleanup does not fully succeed");
         }
@@ -315,6 +317,237 @@ public class CleanupCommandFileSystemTests
         (await command.InvokeAsync(["cleanup", "instance", "--agent-name", "ProjectA", "--yes", "--skip-ownership-check"])).Should().Be(0);
         (await File.ReadAllTextAsync(generatedPath)).Should().Be(originalJson,
             because: "cleanup instance must never erase resource IDs from an unrelated project's a365.generated.config.json");
+    }
+
+    [Fact]
+    public async Task Cleanup_WithAgentName_FromUnrelatedProjectDirectory_LeavesLocalAndGlobalConfigsUntouched()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string projectABlueprintId = "11111111-1111-1111-1111-111111111111";
+        const string projectABlueprintObjectId = "99999999-1111-1111-1111-111111111111";
+        const string projectBBlueprintId = "22222222-2222-2222-2222-222222222222";
+        const string projectCBlueprintId = "33333333-3333-3333-3333-333333333333";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var localStaticPath = Path.Combine(scope.WorkingDirectory, "a365.config.json");
+        var localGeneratedPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        var globalDir = ConfigService.GetGlobalConfigDirectory();
+        Directory.CreateDirectory(globalDir);
+        var globalGeneratedPath = Path.Combine(globalDir, "a365.generated.config.json");
+
+        var projectBStaticJson = $$"""
+        {
+          "tenantId": "{{tenantId}}",
+          "agentBlueprintDisplayName": "ProjectB Blueprint",
+          "agentIdentityDisplayName": "ProjectB Identity",
+          "agentDescription": "ProjectB"
+        }
+        """;
+        var projectBGeneratedJson = $$"""
+        {
+          "agentBlueprintId": "{{projectBBlueprintId}}",
+          "agenticAppId": "44444444-4444-4444-4444-444444444444"
+        }
+        """;
+        var projectCGlobalJson = $$"""
+        {
+          "agentBlueprintId": "{{projectCBlueprintId}}"
+        }
+        """;
+
+        await File.WriteAllTextAsync(localStaticPath, projectBStaticJson);
+        await File.WriteAllTextAsync(localGeneratedPath, projectBGeneratedJson);
+        await File.WriteAllTextAsync(globalGeneratedPath, projectCGlobalJson);
+
+        var targetConfig = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "ProjectA Blueprint",
+            AgentIdentityDisplayName = "ProjectA Identity",
+            AgentDescription = "ProjectA",
+            AgentBlueprintId = projectABlueprintId,
+            AgentBlueprintObjectId = projectABlueprintObjectId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("ProjectA", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(targetConfig));
+
+        var spyBlueprintService = BuildAgentBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService, resolver);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "--agent-name", "ProjectA", "--yes", "--skip-ownership-check"]);
+
+        exitCode.Should().Be(0);
+        await spyBlueprintService.Received(1).DeleteAgentBlueprintAsync(
+            tenantId, projectABlueprintObjectId, Arg.Any<CancellationToken>());
+        File.Exists(localStaticPath).Should().BeTrue(
+            because: "full cleanup --agent-name ProjectA run from ProjectB must never delete ProjectB's a365.config.json");
+        File.Exists(localGeneratedPath).Should().BeTrue(
+            because: "full cleanup --agent-name ProjectA run from ProjectB must never delete ProjectB's a365.generated.config.json");
+        File.Exists(globalGeneratedPath).Should().BeTrue(
+            because: "full cleanup --agent-name ProjectA must never delete an unrelated project's global a365.generated.config.json");
+        (await File.ReadAllTextAsync(localStaticPath)).Should().Be(projectBStaticJson);
+        (await File.ReadAllTextAsync(localGeneratedPath)).Should().Be(projectBGeneratedJson);
+        (await File.ReadAllTextAsync(globalGeneratedPath)).Should().Be(projectCGlobalJson);
+        Directory.GetFiles(scope.WorkingDirectory, "*.backup-*.json").Should().BeEmpty(
+            because: "unrelated project files must not be backed up or removed");
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WithAgentName_FromUnrelatedProjectDirectory_DoesNotOverwriteProjectBGeneratedConfig()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string projectABlueprintId = "11111111-1111-1111-1111-111111111111";
+        const string projectABlueprintObjectId = "99999999-1111-1111-1111-111111111111";
+        const string projectBBlueprintId = "22222222-2222-2222-2222-222222222222";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var localGeneratedPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        var projectBGeneratedJson = $$"""
+        {
+          "agentBlueprintId": "{{projectBBlueprintId}}",
+          "agenticAppId": "44444444-4444-4444-4444-444444444444"
+        }
+        """;
+        await File.WriteAllTextAsync(localGeneratedPath, projectBGeneratedJson);
+
+        var targetConfig = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "ProjectA Blueprint",
+            AgentBlueprintId = projectABlueprintId,
+            AgentBlueprintObjectId = projectABlueprintObjectId,
+            AgenticAppId = "55555555-5555-5555-5555-555555555555"
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("ProjectA", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(targetConfig));
+
+        var realConfigService = new ConfigService(NullLogger<ConfigService>.Instance);
+        var spyBlueprintService = BuildAgentBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, realConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService, resolver);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--agent-name", "ProjectA", "--yes", "--skip-ownership-check"]);
+
+        exitCode.Should().Be(0);
+        await spyBlueprintService.Received(1).DeleteAgentBlueprintAsync(
+            tenantId, projectABlueprintObjectId, Arg.Any<CancellationToken>());
+        (await File.ReadAllTextAsync(localGeneratedPath)).Should().Be(projectBGeneratedJson,
+            because: "cleanup blueprint --agent-name ProjectA must never call SaveStateAsync over ProjectB's a365.generated.config.json");
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenChildDeleteFailsAfterBlueprintDeleted_SecondInvocationRetriesAndCleansUpRetainedChild()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string clientAppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+        const string instanceId = "bbbbbbbb-1111-2222-3333-444444444444";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var staticConfigPath = Path.Combine(scope.WorkingDirectory, "a365.config.json");
+        var generatedConfigPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(staticConfigPath, $$"""
+        {
+          "tenantId": "{{tenantId}}",
+          "clientAppId": "{{clientAppId}}",
+          "agentIdentityDisplayName": "RetryAgent Identity",
+          "agentBlueprintDisplayName": "RetryAgent Blueprint",
+          "agentDescription": "RetryAgent"
+        }
+        """);
+        await File.WriteAllTextAsync(generatedConfigPath, $$"""
+        {
+          "agentBlueprintId": "{{blueprintId}}",
+          "agentBlueprintObjectId": "{{blueprintObjectId}}",
+          "agentInstanceId": "{{instanceId}}"
+        }
+        """);
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.DeleteAgentInstanceAsync(tenantId, instanceId, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(false), Task.FromResult(true));
+
+        var realConfigService = new ConfigService(NullLogger<ConfigService>.Instance);
+        var spyBlueprintService = BuildAgentBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, realConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph);
+
+        // First run: blueprint deletes, but child AgentInstanceId fails -> exits 1 and retains AgentInstanceId on disk.
+        var firstExit = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+        firstExit.Should().Be(1,
+            because: "failed child AgentInstanceId deletion must exit non-zero");
+
+        var afterFirstJson = await File.ReadAllTextAsync(generatedConfigPath);
+        afterFirstJson.Should().NotContain(blueprintId,
+            because: "deleted blueprint ID is cleared after blueprint deletion succeeds");
+        afterFirstJson.Should().Contain(instanceId,
+            because: "failed AgentInstanceId must be retained in saved state for retry");
+
+        // Second run: blueprint ID is already cleared, but retained AgentInstanceId must be retried and cleared.
+        var secondExit = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+        secondExit.Should().Be(0,
+            because: "re-running cleanup blueprint must retry retained child IDs even after blueprint IDs were cleared");
+
+        await mockGraph.Received(2).DeleteAgentInstanceAsync(tenantId, instanceId, Arg.Any<CancellationToken>());
+        await spyBlueprintService.Received(1).DeleteAgentBlueprintAsync(tenantId, blueprintObjectId, Arg.Any<CancellationToken>());
+        var afterSecondJson = await File.ReadAllTextAsync(generatedConfigPath);
+        afterSecondJson.Should().NotContain(instanceId,
+            because: "successful retry must clear the retained AgentInstanceId from local state");
+    }
+
+    [Fact]
+    public async Task ExecuteAllCleanup_WhenEntraLinkedIdentityDiscoveryThrows_Exits1AndPreservesLocalConfigs()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var staticConfigPath = Path.Combine(scope.WorkingDirectory, "a365.config.json");
+        var generatedConfigPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(staticConfigPath, "{}");
+        await File.WriteAllTextAsync(generatedConfigPath, $$"""{"agentBlueprintId":"{{blueprintId}}"}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintId = blueprintId,
+            AgentBlueprintObjectId = blueprintObjectId
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var spyBlueprintService = BuildAgentBlueprintService();
+        spyBlueprintService.GetAgentInstancesForBlueprintAsync(tenantId, blueprintId, Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<IReadOnlyList<AgentInstanceInfo>>(new InvalidOperationException("Simulated Graph outage")));
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "failing to query linked agent identities must return exit code 1");
+        File.Exists(staticConfigPath).Should().BeTrue(
+            because: "local static config must be preserved when linked-identity discovery fails");
+        File.Exists(generatedConfigPath).Should().BeTrue(
+            because: "local generated config must be preserved when linked-identity discovery fails");
     }
 
     private sealed class IsolatedConfigDirectoryScope : IDisposable

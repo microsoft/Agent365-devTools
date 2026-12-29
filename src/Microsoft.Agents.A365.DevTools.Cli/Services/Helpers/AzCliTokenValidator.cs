@@ -169,18 +169,32 @@ internal static class AzCliTokenValidator
         string? tokenOid,
         IReadOnlyList<string> tokenIdentityClaims)
     {
-        // Prefer stable object ID comparison when both expected and token oid are valid GUIDs.
-        if (CommandArgumentGuard.TryCanonicalizeGuid(expectedOid, out var canonicalExpectedOid) &&
-            CommandArgumentGuard.TryCanonicalizeGuid(tokenOid, out var canonicalTokenOid))
+        // Prefer stable object ID comparison when expected oid is a valid GUID.
+        if (CommandArgumentGuard.TryCanonicalizeGuid(expectedOid, out var canonicalExpectedOid))
         {
-            return string.Equals(canonicalExpectedOid, canonicalTokenOid, StringComparison.OrdinalIgnoreCase);
+            if (CommandArgumentGuard.TryCanonicalizeGuid(tokenOid, out var canonicalTokenOid))
+            {
+                return string.Equals(canonicalExpectedOid, canonicalTokenOid, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (string.IsNullOrWhiteSpace(expectedUpn) ||
+                !expectedUpn.Contains('@', StringComparison.Ordinal))
+            {
+                return false;
+            }
         }
 
+        // Non-interactive accounts (such as service principals without '@') or omitted expectations skip UPN binding.
         if (string.IsNullOrWhiteSpace(expectedUpn) ||
-            !expectedUpn.Contains('@', StringComparison.Ordinal) ||
-            tokenIdentityClaims.Count == 0)
+            !expectedUpn.Contains('@', StringComparison.Ordinal))
         {
             return true;
+        }
+
+        // Fail closed when an interactive user account is expected but the token carries no comparable identity claims.
+        if (tokenIdentityClaims.Count == 0)
+        {
+            return false;
         }
 
         var normalizedExpected = NormalizeAccountIdentity(expectedUpn);
@@ -242,11 +256,8 @@ internal static class AzCliTokenValidator
         if (string.Equals(normalizedActual, normalizedExpected, StringComparison.OrdinalIgnoreCase))
             return true;
 
-        // Microsoft Graph tokens may carry aud as either the exact cloud URI or the well-known Graph appId GUID.
-        var expectedIsGraphUri = MicrosoftGraphOrigins.Contains(normalizedExpected) ||
-            (Uri.TryCreate(normalizedExpected, UriKind.Absolute, out var expectedUri) &&
-             string.Equals(expectedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
-             expectedUri.Host.Contains("graph", StringComparison.OrdinalIgnoreCase));
+        // Microsoft Graph tokens may carry aud as either an allowlisted Graph cloud URI or the well-known Graph appId GUID.
+        var expectedIsGraphUri = MicrosoftGraphOrigins.Contains(normalizedExpected);
 
         var expectedIsGraphGuid = CommandArgumentGuard.TryCanonicalizeGuid(normalizedExpected, out var expectedGuid) &&
             string.Equals(expectedGuid, AuthenticationConstants.MicrosoftGraphResourceAppId, StringComparison.OrdinalIgnoreCase);

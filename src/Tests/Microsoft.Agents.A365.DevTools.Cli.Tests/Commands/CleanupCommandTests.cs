@@ -316,8 +316,9 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithValidConfig_ShouldReturnSuccess()
     {
-        // Arrange
+        // Arrange -- provide directory object ID because blueprint deletion requires a resolved object ID when Graph is unavailable.
         var config = CreateValidConfig();
+        config.AgentBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(true);
@@ -365,10 +366,10 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithInstances_DeletesInstancesBeforeBlueprint()
     {
-        // Arrange
+        // Arrange -- provide directory object ID because blueprint deletion never substitutes an unresolved appId.
+        const string expectedBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         var config = CreateValidConfig();
-        // Capture blueprint ID before the command clears it during config save
-        var expectedBlueprintId = config.AgentBlueprintId!;
+        config.AgentBlueprintObjectId = expectedBlueprintObjectId;
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(true);
@@ -399,7 +400,7 @@ public class CleanupCommandTests
             config.TenantId, "sp-id-1", Arg.Any<CancellationToken>());
 
         await spyService.Received(1).DeleteAgentBlueprintAsync(
-            config.TenantId, expectedBlueprintId, Arg.Any<CancellationToken>());
+            config.TenantId, expectedBlueprintObjectId, Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -409,10 +410,10 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithNoInstances_ProceedsAsNormal()
     {
-        // Arrange
+        // Arrange -- provide directory object ID because blueprint deletion requires a resolved object ID when Graph is unavailable.
+        const string expectedBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         var config = CreateValidConfig();
-        // Capture blueprint ID before the command clears it during config save
-        var expectedBlueprintId = config.AgentBlueprintId!;
+        config.AgentBlueprintObjectId = expectedBlueprintObjectId;
         var expectedIdentityId = config.AgenticAppId!;
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
@@ -445,7 +446,7 @@ public class CleanupCommandTests
             config.TenantId, expectedIdentityId, Arg.Any<CancellationToken>());
 
         await spyService.Received(1).DeleteAgentBlueprintAsync(
-            config.TenantId, expectedBlueprintId, Arg.Any<CancellationToken>());
+            config.TenantId, expectedBlueprintObjectId, Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -455,10 +456,10 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_InstanceDeletionFails_WarnsAndContinuesToBlueprint()
     {
-        // Arrange
+        // Arrange -- provide directory object ID because blueprint deletion requires a resolved object ID when Graph is unavailable.
+        const string expectedBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         var config = CreateValidConfig();
-        // Capture blueprint ID before the command clears it during config save
-        var expectedBlueprintId = config.AgentBlueprintId!;
+        config.AgentBlueprintObjectId = expectedBlueprintObjectId;
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(true);
@@ -491,7 +492,7 @@ public class CleanupCommandTests
 
         // Blueprint is still deleted despite the instance failure
         await spyService.Received(1).DeleteAgentBlueprintAsync(
-            config.TenantId, expectedBlueprintId, Arg.Any<CancellationToken>());
+            config.TenantId, expectedBlueprintObjectId, Arg.Any<CancellationToken>());
 
         // Verify a warning was logged about the failed agentic user deletion
         _mockLogger.Received().Log(
@@ -517,9 +518,10 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WhenBlueprintDeletionFailsWithInstances_LogsWarning()
     {
-        // Arrange
+        // Arrange -- provide directory object ID because blueprint deletion requires a resolved object ID when Graph is unavailable.
+        const string expectedBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         var config = CreateValidConfig();
-        var expectedBlueprintId = config.AgentBlueprintId!;
+        config.AgentBlueprintObjectId = expectedBlueprintObjectId;
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(true);
@@ -555,7 +557,7 @@ public class CleanupCommandTests
             config.TenantId, "sp-id-1", Arg.Any<CancellationToken>());
 
         await spyService.Received(1).DeleteAgentBlueprintAsync(
-            config.TenantId, expectedBlueprintId, Arg.Any<CancellationToken>());
+            config.TenantId, expectedBlueprintObjectId, Arg.Any<CancellationToken>());
 
         // Verify that a warning was logged about the blueprint deletion failure
         _mockLogger.Received().Log(
@@ -1042,11 +1044,12 @@ public class CleanupCommandTests
     }
 
     /// <summary>
-    /// Verifies that when GetAgentInstancesForBlueprintAsync throws, the exception is swallowed
-    /// and the overall cleanup continues — the Entra discovery path is non-fatal.
+    /// Verifies that when GetAgentInstancesForBlueprintAsync throws, cleanup records a failure
+    /// and returns exit code 1 so local config is preserved and operators know linked identities
+    /// could not be verified.
     /// </summary>
     [Fact]
-    public async Task ExecuteAllCleanup_WhenEntraQueryThrows_CleanupContinuesNonfatally()
+    public async Task ExecuteAllCleanup_WhenEntraQueryThrows_Exits1SoLocalConfigIsPreserved()
     {
         // Arrange - blueprint ID must be a valid GUID.
         var config = new Agent365Config
@@ -1080,9 +1083,11 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        result.Should().Be(0, because: "Entra discovery failure is non-fatal; cleanup must complete");
-        // AgenticAppId was empty and Entra query threw — no identity deletion should have occurred.
+        // Assert - Requirement change: previously asserted exit 0; failing to list linked identities
+        // must fail closed (exit 1) and preserve local config so potential orphans are not masked.
+        result.Should().Be(1,
+            because: "failing to query linked agent identities leaves unverified resources and must return exit code 1");
+        // AgenticAppId was empty and Entra query threw -- no identity deletion should have occurred.
         await stubbedBlueprintService.DidNotReceive().DeleteAgentIdentityAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
@@ -1511,5 +1516,80 @@ public class CleanupCommandTests
             because: "all locally read IDs must be validated as GUIDs before Graph deletion");
         await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ResolveBlueprintObjectIdForDeletionAsync_WhenGraphUnavailableAndOnlyAppIdKnown_ReturnsLookupFailed()
+    {
+        var configWithOnlyAppId = CreateValidConfig();
+        configWithOnlyAppId.AgentBlueprintObjectId = null;
+
+        var failedLookup = await CleanupCommand.ResolveBlueprintObjectIdForDeletionAsync(
+            graphApiService: null, configWithOnlyAppId, CancellationToken.None);
+
+        failedLookup.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed,
+            because: "an unresolved appId must never be returned as a directory object ID when GraphApiService is unavailable");
+        failedLookup.ObjectId.Should().BeNull();
+
+        const string explicitObjectId = "99999999-8888-7777-6666-555555555555";
+        var configWithObjectId = CreateValidConfig();
+        configWithObjectId.AgentBlueprintObjectId = explicitObjectId;
+
+        var foundLookup = await CleanupCommand.ResolveBlueprintObjectIdForDeletionAsync(
+            graphApiService: null, configWithObjectId, CancellationToken.None);
+
+        foundLookup.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.Found,
+            because: "an explicitly known AgentBlueprintObjectId can still be used when GraphApiService is unavailable");
+        foundLookup.ObjectId.Should().Be(explicitObjectId);
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenGraphUnavailableAndOnlyAppIdKnown_ReturnsExitCode1WithoutDeleting()
+    {
+        var config = CreateValidConfig();
+        var originalBlueprintId = config.AgentBlueprintId!;
+        config.AgentBlueprintObjectId = null;
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var spyBlueprintService = CreateStubbedBlueprintService(deleteBlueprintResult: true);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, graphApiService: null);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "cleanup blueprint must fail closed instead of sending an unresolved appId to object-ID delete routes");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        config.AgentBlueprintId.Should().Be(originalBlueprintId,
+            because: "local blueprint ID must be preserved when object-ID resolution cannot run");
+    }
+
+    [Theory]
+    [InlineData("reg-id-only", null)]
+    [InlineData(null, "aaaaaaaa-1111-2222-3333-444444444444")]
+    public async Task ExecuteAllCleanup_WhenGraphUnavailableAndRegistrationOrInstanceIdPresent_ReturnsExitCode1(
+        string? registrationId,
+        string? instanceId)
+    {
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentRegistrationId = registrationId,
+            AgentInstanceId = instanceId
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, CreateStubbedBlueprintService(), _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, graphApiService: null);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "skipping AgentRegistrationId or AgentInstanceId deletion when GraphApiService is null must fail cleanup with exit code 1");
     }
 }

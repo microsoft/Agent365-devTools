@@ -162,10 +162,22 @@ internal sealed class AzCliFallbackSession : IDisposable
         CancellationToken ct,
         IReadOnlyDictionary<string, string?>? environmentOverrides = null)
     {
+        var (matches, accountUpn, _) = await VerifyActiveAccountDetailsAsync(
+            executor, expectedTenantId, logger, ct, environmentOverrides);
+        return (matches, accountUpn);
+    }
+
+    private static async Task<(bool Matches, string? AccountUpn, string? AccountOid)> VerifyActiveAccountDetailsAsync(
+        CommandExecutor executor,
+        string expectedTenantId,
+        ILogger logger,
+        CancellationToken ct,
+        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
+    {
         if (!CommandArgumentGuard.TryCanonicalizeGuid(expectedTenantId, out var canonicalTenantId))
         {
             logger.LogWarning("Azure CLI tenant check failed: expected tenant ID is not a valid GUID.");
-            return (false, null);
+            return (false, null, null);
         }
 
         var accountResult = await ExecuteAzCommandAsync(
@@ -180,13 +192,13 @@ internal sealed class AzCliFallbackSession : IDisposable
                 "Azure CLI account verification failed (exit {ExitCode}): {Stderr}",
                 accountResult?.ExitCode ?? -1,
                 (accountResult?.StandardError ?? string.Empty).Trim());
-            return (false, null);
+            return (false, null, null);
         }
 
-        if (!TryParseAccountInfo(accountResult.StandardOutput, out var actualTenantId, out var accountUpn))
+        if (!TryParseAccountInfo(accountResult.StandardOutput, out var actualTenantId, out var accountUpn, out var accountOid))
         {
             logger.LogWarning("Azure CLI 'az account show' returned unreadable or missing tenantId.");
-            return (false, null);
+            return (false, null, null);
         }
 
         if (!string.Equals(actualTenantId, canonicalTenantId, StringComparison.OrdinalIgnoreCase))
@@ -198,10 +210,10 @@ internal sealed class AzCliFallbackSession : IDisposable
                 canonicalTenantId,
                 canonicalTenantId,
                 IsolatedSessionEnvVar);
-            return (false, accountUpn);
+            return (false, accountUpn, accountOid);
         }
 
-        return (true, accountUpn);
+        return (true, accountUpn, accountOid);
     }
 
     /// <summary>
@@ -298,11 +310,34 @@ internal sealed class AzCliFallbackSession : IDisposable
     private async Task<bool> VerifyAndBindSessionAsync(CancellationToken ct, DateTimeOffset? utcNow)
     {
         // Step 1: Verify active az account tenant (initiating isolated login if configured with an empty session dir).
-        var (tenantMatches, accountUpn) = await VerifyActiveAccountTenantAsync(
+        var (tenantMatches, accountUpn, accountOid) = await VerifyActiveAccountDetailsAsync(
             _executor, ExpectedTenantId, _logger, ct, EnvironmentOverrides);
 
         if (!tenantMatches && IsIsolatedConfigDir)
         {
+            var azureCloudName = ResolveAzureCloudName(ExpectedResource);
+            if (!string.Equals(azureCloudName, "AzureCloud", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation(
+                    "Setting isolated Azure CLI session cloud to {CloudName} for resource {Resource}...",
+                    azureCloudName,
+                    ExpectedResource);
+                var cloudSetResult = await ExecuteAzCommandAsync(
+                    _executor,
+                    $"cloud set --name {azureCloudName}",
+                    EnvironmentOverrides,
+                    ct);
+
+                if (cloudSetResult is null || !cloudSetResult.Success)
+                {
+                    _logger.LogWarning(
+                        "Failed to set isolated Azure CLI cloud to {CloudName} (exit {ExitCode}).",
+                        azureCloudName,
+                        cloudSetResult?.ExitCode ?? -1);
+                    return false;
+                }
+            }
+
             _logger.LogInformation(
                 "Initializing isolated Azure CLI fallback session for tenant {TenantId}...",
                 ExpectedTenantId);
@@ -321,7 +356,7 @@ internal sealed class AzCliFallbackSession : IDisposable
                 return false;
             }
 
-            (tenantMatches, accountUpn) = await VerifyActiveAccountTenantAsync(
+            (tenantMatches, accountUpn, accountOid) = await VerifyActiveAccountDetailsAsync(
                 _executor, ExpectedTenantId, _logger, ct, EnvironmentOverrides);
         }
 
@@ -349,7 +384,8 @@ internal sealed class AzCliFallbackSession : IDisposable
             ExpectedTenantId,
             ExpectedResource,
             utcNow: utcNow,
-            expectedAccountUpn: accountUpn);
+            expectedAccountUpn: accountUpn,
+            expectedAccountOid: accountOid);
 
         if (!validation.IsValid)
         {
@@ -372,6 +408,26 @@ internal sealed class AzCliFallbackSession : IDisposable
             TokenExpiresOnUtc);
 
         return true;
+    }
+
+    internal static string ResolveAzureCloudName(string expectedResource)
+    {
+        if (Uri.TryCreate(expectedResource.Trim(), UriKind.Absolute, out var uri) &&
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(uri.Host, "graph.microsoft.us", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(uri.Host, "dod-graph.microsoft.us", StringComparison.OrdinalIgnoreCase))
+            {
+                return "AzureUSGovernment";
+            }
+
+            if (string.Equals(uri.Host, "microsoftgraph.chinacloudapi.cn", StringComparison.OrdinalIgnoreCase))
+            {
+                return "AzureChinaCloud";
+            }
+        }
+
+        return "AzureCloud";
     }
 
     private HttpClient CreateBoundHttpClient(string validatedToken)
@@ -434,10 +490,15 @@ internal sealed class AzCliFallbackSession : IDisposable
                 cancellationToken: ct);
     }
 
-    private static bool TryParseAccountInfo(string? stdout, out string canonicalTenantId, out string? accountUpn)
+    private static bool TryParseAccountInfo(
+        string? stdout,
+        out string canonicalTenantId,
+        out string? accountUpn,
+        out string? accountOid)
     {
         canonicalTenantId = string.Empty;
         accountUpn = null;
+        accountOid = null;
 
         if (string.IsNullOrWhiteSpace(stdout))
             return false;
@@ -460,11 +521,31 @@ internal sealed class AzCliFallbackSession : IDisposable
             }
 
             if (doc.RootElement.TryGetProperty("user", out var userEl) &&
-                userEl.ValueKind == JsonValueKind.Object &&
-                userEl.TryGetProperty("name", out var nameEl) &&
-                nameEl.ValueKind == JsonValueKind.String)
+                userEl.ValueKind == JsonValueKind.Object)
             {
-                accountUpn = nameEl.GetString();
+                var isServicePrincipal =
+                    userEl.TryGetProperty("type", out var typeEl) &&
+                    typeEl.ValueKind == JsonValueKind.String &&
+                    string.Equals(typeEl.GetString(), "servicePrincipal", StringComparison.OrdinalIgnoreCase);
+
+                if (!isServicePrincipal &&
+                    userEl.TryGetProperty("name", out var nameEl) &&
+                    nameEl.ValueKind == JsonValueKind.String)
+                {
+                    accountUpn = nameEl.GetString();
+                }
+
+                // Extract optional directory object ID when present in account metadata without extra subprocesses.
+                foreach (var oidProperty in new[] { "oid", "objectId", "id" })
+                {
+                    if (userEl.TryGetProperty(oidProperty, out var oidEl) &&
+                        oidEl.ValueKind == JsonValueKind.String &&
+                        CommandArgumentGuard.TryCanonicalizeGuid(oidEl.GetString(), out var canonicalOid))
+                    {
+                        accountOid = canonicalOid;
+                        break;
+                    }
+                }
             }
 
             return true;
