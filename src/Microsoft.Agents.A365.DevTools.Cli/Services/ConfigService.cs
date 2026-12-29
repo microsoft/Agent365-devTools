@@ -338,6 +338,30 @@ public class ConfigService : IConfigService
             ? statePath
             : Path.Combine(Environment.CurrentDirectory, statePath);
 
+        if (secretProtectionFailure is not null && ExistingFileContainsClientSecret(targetPath))
+        {
+            // Preserve the existing file so an unrelated save during migration never destroys the only copy
+            // of a legacy credential; persist updated non-secret identifiers to a restricted sibling file.
+            var pendingStatePath = targetPath + ".pending-state.json";
+            try
+            {
+                await FileSecurityHelper.WriteAllTextRestrictedAsync(pendingStatePath, json, _logger);
+            }
+            catch (Exception pendingEx)
+            {
+                _logger?.LogDebug(pendingEx, "Could not write pending non-secret state to '{PendingPath}'.", pendingStatePath);
+            }
+
+            _logger?.LogError(
+                secretProtectionFailure,
+                "Could not encrypt agentBlueprintClientSecret while updating '{StatePath}'. " +
+                "Left the existing file untouched to avoid losing the stored credential and wrote updated non-secret identifiers to '{PendingPath}'. " +
+                "Fix local key storage (verify HOME/XDG_CONFIG_HOME or OS credential store) and re-run the command.",
+                targetPath,
+                pendingStatePath);
+            throw secretProtectionFailure;
+        }
+
         try
         {
             await FileSecurityHelper.WriteAllTextRestrictedAsync(targetPath, json, _logger);
@@ -358,6 +382,40 @@ public class ConfigService : IConfigService
                 targetPath);
             throw secretProtectionFailure;
         }
+    }
+
+    private static bool ExistingFileContainsClientSecret(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Name.Equals("agentBlueprintClientSecret", StringComparison.OrdinalIgnoreCase) &&
+                    prop.Value.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Conservative: if an existing state file cannot be inspected, avoid overwriting it during an encryption failure.
+            return true;
+        }
+
+        return false;
     }
 
     /// <inheritdoc />

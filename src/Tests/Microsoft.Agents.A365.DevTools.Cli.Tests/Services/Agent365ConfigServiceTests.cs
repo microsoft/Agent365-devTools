@@ -753,6 +753,50 @@ public class Agent365ConfigServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveStateAsync_WhenMigratingExistingPlaintextConfigAndProtectionFails_PreservesOriginalFileAndSavesPendingState()
+    {
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        var pendingStatePath = statePath + ".pending-state.json";
+        const string originalJson = """
+        {
+          "agentBlueprintId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "agentBlueprintClientSecret": "legacy-plaintext-secret",
+          "agentBlueprintClientSecretProtected": false
+        }
+        """;
+        await File.WriteAllTextAsync(statePath, originalJson);
+
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgentBlueprintClientSecret = "legacy-plaintext-secret",
+            AgentBlueprintClientSecretProtected = false
+        };
+
+        var failingBackend = new FailingSecretProtectionBackend();
+        var service = new ConfigService(Substitute.For<ILogger<ConfigService>>());
+
+        using (SecretProtectionHelper.UseTestBackend(failingBackend))
+        {
+            var act = () => service.SaveStateAsync(config, statePath);
+            await act.Should().ThrowAsync<InvalidOperationException>(
+                because: "migration encryption failure must still fail loudly");
+        }
+
+        (await File.ReadAllTextAsync(statePath)).Should().Be(originalJson,
+            because: "failing migration must not destroy an existing file containing the only copy of a legacy secret");
+        File.Exists(pendingStatePath).Should().BeTrue(
+            because: "updated non-secret identifiers must still be retained in a restricted sibling recovery file");
+        var pendingJson = await File.ReadAllTextAsync(pendingStatePath);
+        pendingJson.Should().Contain("37fc1c47-5eda-46ca-93b2-76baba49e605",
+            because: "new non-secret identifiers must be saved in the pending recovery file");
+        pendingJson.Should().NotContain("legacy-plaintext-secret",
+            because: "the pending recovery file must never write plaintext secrets");
+    }
+
+    [Fact]
     public async Task InvalidateGeneratedConfigAsync_SameTenant_PreservesPermissionBaselineAndDetectsExpansion()
     {
         var configPath = Path.Combine(_testDirectory, "a365.config.json");
