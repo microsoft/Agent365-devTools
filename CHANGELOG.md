@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
+- Enabled deterministic CLI builds with embedded SourceLink metadata, and added CI SPDX 2.2 SBOM generation, full-package reproducible-build verification, and signed GitHub CI provenance attestations (#545).
 
 ## [3.0.0] - 2026-12-08
 

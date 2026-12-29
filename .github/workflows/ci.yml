@@ -5,9 +5,13 @@ permissions:
 
 on:
   push:
-    branches: main
+    branches:
+      - main
+      - 'release/**'
   pull_request:
-    branches: main
+    branches:
+      - main
+      - 'release/**'
 
 jobs:
   dotnet-sdk:
@@ -15,7 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
+    env:
+      DOTNET_MULTILEVEL_LOOKUP: '0'
+    outputs:
+      dotnet_version: ${{ steps.dotnet-version.outputs.version }}
     defaults:
       run:
         working-directory: ./src
@@ -32,13 +40,24 @@ jobs:
 
       - name: Setup .NET ${{ matrix.dotnet-version }}
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
           dotnet-version: ${{ matrix.dotnet-version }}
 
+      - name: Record exact .NET SDK version
+        id: dotnet-version
+        run: echo "version=$(dotnet --version)" >> "${GITHUB_OUTPUT}"
+
       - name: Setup Nerdbank.GitVersioning
+        id: nbgv
         uses: dotnet/nbgv@705dad19ab067f12f4e9eeaa60812e01edef5d25 # v0.5.2
         with:
+          path: ./src
           setAllVars: true
+
+      - name: Restore local .NET tools
+        run: dotnet tool restore
 
       - name: Restore source dependencies
         run: dotnet restore dirs.proj
@@ -55,28 +74,210 @@ jobs:
       - name: Run tests
         run: dotnet test tests.proj --no-build --configuration Release --verbosity normal --blame-hang --blame-hang-timeout 5min
 
-      - name: Pack NuGet packages
+      - name: Pack deterministic NuGet packages
         id: pack
-        run: dotnet pack dirs.proj --configuration Release --output ../NuGetPackages
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          dotnet pack dirs.proj --no-restore --configuration Release -p:DeterministicTimestamp="${SOURCE_DATE_EPOCH}" --output ../NuGetPackages
+          for pkg in ../NuGetPackages/*.nupkg; do
+            python3 ../scripts/ci/normalize-nupkg.py "${pkg}" "${SOURCE_DATE_EPOCH}"
+          done
 
-      - name: Verify package was created
+      - name: Verify package and generate SHA-256 checksums
         run: |
           if ! ls ../NuGetPackages/*.nupkg 1> /dev/null 2>&1; then
             echo "Error: No package file was created"
             exit 1
           fi
-          echo "✅ Package created successfully (NU5017 is a known false positive with centralized package management)"
+          echo "[OK] Package created successfully (NU5017 is a known false positive with centralized package management)"
           ls -lh ../NuGetPackages/*.nupkg
+          (cd ../NuGetPackages && sha256sum *.nupkg > ../SHA256SUMS.txt)
+          echo "Package SHA-256 checksums:"
+          cat ../SHA256SUMS.txt
 
-      - name: Copy NuGet packages
+      - name: Generate SPDX 2.2 SBOM
+        env:
+          PACKAGE_VERSION: ${{ steps.nbgv.outputs.NuGetPackageVersion }}
         run: |
-          mkdir -p ~/drop/dotnet/NuGetPackages && cp -v ../NuGetPackages/*.nupkg $_
- 
+          if [ -z "${PACKAGE_VERSION}" ]; then
+            echo "Error: NuGetPackageVersion output from nbgv is empty"
+            exit 1
+          fi
+          mkdir -p ../sbom
+          dotnet sbom-tool generate \
+            -b ../NuGetPackages \
+            -bc . \
+            -cd "--DirectoryExclusionList **/Tests/**" \
+            -m ../sbom \
+            -pn Microsoft.Agents.A365.DevTools.Cli \
+            -pv "${PACKAGE_VERSION}" \
+            -ps "Microsoft Corporation" \
+            -nsb "https://github.com/microsoft/Agent365-devTools" \
+            -mi "SPDX:2.2" \
+            -D true \
+            -V Warning
+
+      - name: Validate SPDX 2.2 SBOM
+        run: |
+          dotnet sbom-tool validate \
+            -b ../NuGetPackages \
+            -m ../sbom/_manifest \
+            -o ../sbom/validation-result.json \
+            -mi "SPDX:2.2" \
+            -FailIfNoPackages true \
+            -V Warning
+
+      - name: Stage NuGet packages, checksums, and SBOM
+        run: |
+          mkdir -p ~/drop/dotnet/NuGetPackages ~/drop/dotnet/sbom
+          cp -v ../NuGetPackages/*.nupkg ../SHA256SUMS.txt ~/drop/dotnet/NuGetPackages/
+          cp -v ../sbom/_manifest/spdx_2.2/manifest.spdx.json ../sbom/_manifest/spdx_2.2/manifest.spdx.json.sha256 ~/drop/dotnet/sbom/
+
       - name: Upload NuGet packages as artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dotnet-packages-${{ github.run_number }}
           path: ~/drop/dotnet/NuGetPackages/*
+
+      - name: Upload SPDX 2.2 SBOM as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-${{ github.run_number }}
+          path: ~/drop/dotnet/sbom/*
+
+  # Rebuild from a distinct checkout path on a fresh runner and verify bit-identical .nupkg SHA-256.
+  verify-reproducible-build:
+    name: Verify Reproducible Build
+    needs: dotnet-sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DOTNET_MULTILEVEL_LOOKUP: '0'
+
+    steps:
+      - name: Checkout repository into distinct path
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: repro-checkout
+          fetch-depth: 0
+
+      - name: Setup exact .NET SDK ${{ needs.dotnet-sdk.outputs.dotnet_version }}
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: ${{ needs.dotnet-sdk.outputs.dotnet_version }}
+
+      - name: Assert exact .NET SDK version
+        working-directory: ./repro-checkout/src
+        env:
+          EXPECTED_DOTNET_VERSION: ${{ needs.dotnet-sdk.outputs.dotnet_version }}
+        run: |
+          ACTUAL_DOTNET_VERSION="$(dotnet --version)"
+          if [ "${ACTUAL_DOTNET_VERSION}" != "${EXPECTED_DOTNET_VERSION}" ]; then
+            echo "Error: .NET SDK version mismatch (expected ${EXPECTED_DOTNET_VERSION}, got ${ACTUAL_DOTNET_VERSION})"
+            exit 1
+          fi
+          echo "[OK] .NET SDK version matches: ${ACTUAL_DOTNET_VERSION}"
+
+      - name: Setup Nerdbank.GitVersioning
+        uses: dotnet/nbgv@705dad19ab067f12f4e9eeaa60812e01edef5d25 # v0.5.2
+        with:
+          path: ./repro-checkout/src
+          setAllVars: true
+
+      - name: Download NuGet packages artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dotnet-packages-${{ github.run_number }}
+          path: downloaded-packages
+
+      - name: Verify downloaded package checksums
+        run: |
+          cd downloaded-packages
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Rebuild and repack CLI cleanly
+        working-directory: ./repro-checkout/src
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          dotnet restore dirs.proj
+          dotnet build dirs.proj --no-restore --configuration Release
+          dotnet pack dirs.proj --no-restore --configuration Release -p:DeterministicTimestamp="${SOURCE_DATE_EPOCH}" --output ../../repro-packages
+          for pkg in ../../repro-packages/*.nupkg; do
+            python3 ../scripts/ci/normalize-nupkg.py "${pkg}" "${SOURCE_DATE_EPOCH}"
+          done
+
+      - name: Compare full .nupkg SHA-256 and compiled assemblies
+        run: |
+          set -euo pipefail
+          ORIG_PKGS=(downloaded-packages/*.nupkg)
+          REPRO_PKGS=(repro-packages/*.nupkg)
+          if [ "${#ORIG_PKGS[@]}" -ne 1 ] || [ "${#REPRO_PKGS[@]}" -ne 1 ]; then
+            echo "Error: Expected exactly one .nupkg in each build output"
+            exit 1
+          fi
+          python3 repro-checkout/scripts/ci/verify-reproducible-nupkg.py "${ORIG_PKGS[0]}" "${REPRO_PKGS[0]}"
+
+  # Sign SLSA build provenance and SPDX SBOM attestations only after reproducible-build verification passes on push.
+  attest-artifacts:
+    name: Attest Build Provenance and SBOM
+    needs:
+      - dotnet-sdk
+      - verify-reproducible-build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+      contents: read
+
+    steps:
+      - name: Download NuGet packages artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dotnet-packages-${{ github.run_number }}
+          path: artifacts/packages
+
+      - name: Download SPDX 2.2 SBOM artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom-${{ github.run_number }}
+          path: artifacts/sbom
+
+      - name: Verify package and SBOM checksums before attestation
+        run: |
+          set -euo pipefail
+          (cd artifacts/packages && sha256sum -c SHA256SUMS.txt)
+          EXPECTED_SBOM_SHA="$(tr -d '[:space:]' < artifacts/sbom/manifest.spdx.json.sha256)"
+          ACTUAL_SBOM_SHA="$(sha256sum artifacts/sbom/manifest.spdx.json | awk '{print $1}')"
+          if [ "${EXPECTED_SBOM_SHA,,}" != "${ACTUAL_SBOM_SHA,,}" ]; then
+            echo "Error: SBOM SHA-256 mismatch (expected ${EXPECTED_SBOM_SHA}, got ${ACTUAL_SBOM_SHA})"
+            exit 1
+          fi
+          echo "[OK] Package and SBOM checksums verified"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/packages/*.nupkg
+
+      # Uses actions/attest directly because actions/attest-sbom is deprecated in favor of actions/attest.
+      - name: Attest SPDX 2.2 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/packages/*.nupkg
+          sbom-path: artifacts/sbom/manifest.spdx.json
 
   # The CLI wraps az/npm/func in cmd.exe on Windows; run those tests against a real cmd.exe.
   windows-cmd-tests:

@@ -4,6 +4,21 @@ updates:
     directory: "/autoTriage"
     schedule:
       interval: "weekly"
+  - package-ecosystem: "nuget"
+    directory: "/src"
+    groups:
+      nuget-dependencies:
+        applies-to: "version-updates"
+        patterns: ["*"]
+        update-types:
+          - "minor"
+          - "patch"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    labels:
+      - "dependencies"
   - package-ecosystem: "github-actions"
     directory: "/"
     groups:
