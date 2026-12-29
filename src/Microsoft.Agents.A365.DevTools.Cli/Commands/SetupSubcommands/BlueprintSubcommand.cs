@@ -2380,7 +2380,6 @@ internal static class BlueprintSubcommand
             }
 
             var secretText = secretTextNode.GetValue<string>(); // lgtm[cs/cleartext-storage-of-sensitive-information] - immediately protected by ProtectSecret below
-            var createdKeyId = passwordResult["keyId"]?.GetValue<string>();
 
             string protectedSecret;
             bool isProtected;
@@ -2399,7 +2398,7 @@ internal static class BlueprintSubcommand
             }
             catch (Exception persistEx)
             {
-                // The credential already exists in Entra ID; display it once and surface recovery steps so it is not orphaned.
+                // The credential already exists in Entra ID; display it once to stdout and surface recovery steps so it is not orphaned.
                 setupConfig.AgentBlueprintClientSecret = null;
                 setupConfig.AgentBlueprintClientSecretProtected = false;
                 try
@@ -2413,11 +2412,10 @@ internal static class BlueprintSubcommand
 
                 logger.LogError(
                     persistEx,
-                    "A client secret was created in Entra ID (Key ID: {KeyId}), but local secret protection or saving failed: {Message}",
-                    createdKeyId ?? "(unknown)",
+                    "A client secret was created in Entra ID, but local secret protection or saving failed: {Message}",
                     persistEx.Message);
                 Console.WriteLine($"        Blueprint client secret: {secretText}");
-                logger.LogWarning("Copy this secret now or delete credential '{KeyId}' in Entra ID so it is not left orphaned:", createdKeyId ?? "(unknown)");
+                logger.LogWarning("Copy this secret now or delete the newly created credential in Entra ID so it is not left orphaned:");
                 logger.LogWarning("  https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Credentials/appId/{AppId}", blueprintAppId);
                 logger.LogWarning("After fixing local secret storage, store the secret or re-run 'a365 setup blueprint'.");
                 return false;
