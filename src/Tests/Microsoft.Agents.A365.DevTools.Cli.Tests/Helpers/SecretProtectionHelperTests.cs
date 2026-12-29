@@ -896,6 +896,55 @@ public class SecretProtectionHelperTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ProtectSecret_WhenKeyringMarkerCannotBeWritten_DoesNotReturnKeyringEnvelope(bool keyAlreadyInKeyring)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-marker-fail-{Guid.NewGuid():N}");
+        var tempKeyPath = Path.Combine(tempDir, "secret.key");
+        var blockingMarkerDir = Path.Combine(tempDir, SecretProtectionHelper.KeyringMarkerFileName);
+        Directory.CreateDirectory(tempDir);
+        // A directory at the marker file path guarantees WriteAllTextRestricted fails cross-platform without requiring special ACLs.
+        Directory.CreateDirectory(blockingMarkerDir);
+
+        try
+        {
+            string? storedKey = keyAlreadyInKeyring
+                ? Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))
+                : null;
+
+            var runner = new FakeProcessRunner((_, args, stdin) =>
+            {
+                if (args.Count > 0 && args[0] == "lookup")
+                    return storedKey is not null ? (0, storedKey, string.Empty) : (1, string.Empty, string.Empty);
+                if (args.Count > 0 && args[0] == "store")
+                {
+                    storedKey = stdin!.Trim();
+                    return (0, string.Empty, string.Empty);
+                }
+                return (-1, string.Empty, string.Empty);
+            });
+
+            var backend = new SecretProtectionHelper.PlatformSecretProtectionBackend(
+                runner, SecretPlatform.Linux, tempKeyPath);
+
+            var protectedValue = SecretProtectionHelper.ProtectSecret("MarkerFailSecret", _logger, backend);
+
+            protectedValue.Should().NotStartWith("enc:v1:secretservice:",
+                because: "when the keyring marker cannot be persisted, secret protection must fail closed and not emit a keyring-encrypted envelope");
+            protectedValue.Should().StartWith("enc:v1:aesgcm:",
+                because: "when keyring marker persistence fails, protection must fall back to the owner-only AES-256-GCM key file");
+            SecretProtectionHelper.UnprotectSecret(protectedValue, isProtected: true, _logger, backend)
+                .Should().Be("MarkerFailSecret");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class ThrowingSecretProtectionBackend : ISecretProtectionBackend
     {
         public SecretPlatform Platform => SecretPlatform.Windows;

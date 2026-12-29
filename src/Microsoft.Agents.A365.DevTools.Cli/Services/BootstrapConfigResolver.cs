@@ -294,11 +294,20 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         var localGeneratedPath = Path.Combine(Environment.CurrentDirectory, ConfigConstants.DefaultStateFileName);
         if (File.Exists(localGeneratedPath) && IsSameTenantOrAbsentConfig(localConfigPath, tenantId))
         {
-            config.PermissionBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(localGeneratedPath, _logger);
+            var candidate = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(localGeneratedPath, _logger);
+            if (IsBaselineForTenant(candidate, tenantId))
+            {
+                config.PermissionBaseline = candidate;
+            }
         }
 
         return config;
     }
+
+    private static bool IsBaselineForTenant(PermissionIntegrityBaseline? baseline, string tenantId) =>
+        baseline is not null &&
+        (string.IsNullOrWhiteSpace(baseline.TenantId) ||
+         string.Equals(baseline.TenantId, tenantId, StringComparison.OrdinalIgnoreCase));
 
     private static bool IsSameTenantOrAbsentConfig(string configPath, string tenantId)
     {
@@ -364,6 +373,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         }
 
         // Step 4: Load generated config and cross-validate blueprint IDs.
+        var localConfigPath = Path.Combine(Environment.CurrentDirectory, ConfigConstants.DefaultConfigFileName);
         var generatedConfigPath = Path.Combine(Environment.CurrentDirectory, "a365.generated.config.json");
 
         string? agentRegistrationId = null;
@@ -387,7 +397,6 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                     agentRegistrationId = SetupHelpers.GetJsonString(root, "agentRegistrationId");
                     agenticAppId = SetupHelpers.GetJsonString(root, "AgenticAppId");
                     agentBlueprintSpObjectId = SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId");
-                    permissionBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(generatedConfigPath, _logger);
                     _logger.LogInformation("Loaded resource IDs from {Path}", generatedConfigPath);
                 }
                 else if (!string.IsNullOrWhiteSpace(configBlueprintId) && !string.IsNullOrWhiteSpace(resolvedBlueprintId))
@@ -411,6 +420,16 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                     _logger.LogInformation("");
                     _logger.LogInformation("To clean up a specific agent by name, ensure --agent-name matches an existing Entra blueprint, or delete a365.generated.config.json first.");
                     return null;
+                }
+
+                // Load same-tenant permission baseline independently of blueprint-ID match so switching --agent-name in the same tenant cannot bypass expansion checks.
+                if (IsSameTenantOrAbsentConfig(localConfigPath, tenantId))
+                {
+                    var candidate = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(generatedConfigPath, _logger);
+                    if (IsBaselineForTenant(candidate, tenantId))
+                    {
+                        permissionBaseline = candidate;
+                    }
                 }
             }
             catch (Exception ex)

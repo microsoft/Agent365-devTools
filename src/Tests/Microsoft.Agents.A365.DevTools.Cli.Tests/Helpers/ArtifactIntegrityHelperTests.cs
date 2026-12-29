@@ -239,4 +239,81 @@ public sealed class ArtifactIntegrityHelperTests : IDisposable
         var reVerified = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, blueprintId);
         reVerified.IsValid.Should().BeTrue();
     }
+
+    [Fact]
+    public async Task UpdateManifestIdentifiersAsync_WhenWebApplicationInfoPresent_UpdatesIdAndPassesVerification()
+    {
+        const string newBlueprintId = "11111111-2222-3333-4444-555555555555";
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+
+        var manifestPath = Path.Combine(_tempDir, "manifest.json");
+        var manifestNode = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(manifestPath))!.AsObject();
+        manifestNode["webApplicationInfo"] = new System.Text.Json.Nodes.JsonObject
+        {
+            ["id"] = "00000000-0000-0000-0000-000000000001",
+            ["resource"] = "api://00000000-0000-0000-0000-000000000001"
+        };
+        await File.WriteAllTextAsync(manifestPath, manifestNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+        var updated = await _service.UpdateManifestIdentifiersAsync(_tempDir, newBlueprintId, approveManifestChanges: true);
+        updated.Should().BeTrue();
+
+        var savedNode = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(manifestPath))!.AsObject();
+        savedNode["webApplicationInfo"]!["id"]!.GetValue<string>().Should().Be(newBlueprintId,
+            because: "UpdateManifestIdentifiersAsync must update webApplicationInfo.id to keep manifest binding consistent with integrity verification");
+        savedNode["webApplicationInfo"]!["resource"]!.GetValue<string>().Should().Be($"api://{newBlueprintId}");
+
+        var integrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, expectedBlueprintId: newBlueprintId);
+        integrity.IsValid.Should().BeTrue(
+            because: "updated manifest.json with synchronized webApplicationInfo.id must pass blueprint ID verification");
+        integrity.BlueprintIdMismatch.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CreateManifestZipAsync_WhenManifestTamperedAfterVerification_PackagesExactVerifiedBytes()
+    {
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        var zipPath = Path.Combine(_tempDir, "manifest.zip");
+
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+        (await _service.UpdateManifestIdentifiersAsync(_tempDir, blueprintId, "Verified Agent")).Should().BeTrue();
+
+        var manifestPath = Path.Combine(_tempDir, "manifest.json");
+        var verifiedManifestBytes = await File.ReadAllBytesAsync(manifestPath);
+        var verifiedManifestSha256 = ArtifactIntegrityHelper.ComputeFileSha256(manifestPath);
+
+        // Tamper with manifest.json on disk immediately after VerifyManifestIntegrityAsync returns.
+        var toctouService = new PostVerifyTamperingManifestTemplateService(_logger, manifestPath);
+
+        var created = await toctouService.CreateManifestZipAsync(_tempDir, zipPath, blueprintId);
+        created.Should().BeTrue();
+
+        using var archive = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        var entry = archive.GetEntry("manifest.json");
+        entry.Should().NotBeNull();
+        using var entryStream = entry!.Open();
+        using var ms = new MemoryStream();
+        await entryStream.CopyToAsync(ms);
+        var packagedBytes = ms.ToArray();
+
+        packagedBytes.Should().Equal(verifiedManifestBytes,
+            because: "CreateManifestZipAsync must package the exact in-memory bytes verified during integrity checking instead of reopening files from disk");
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(packagedBytes))
+            .Should().Be(verifiedManifestSha256);
+    }
+
+    private sealed class PostVerifyTamperingManifestTemplateService(
+        ILogger<ManifestTemplateService> logger,
+        string pathToTamper) : ManifestTemplateService(logger)
+    {
+        public override async Task<ManifestIntegrityResult> VerifyManifestIntegrityAsync(
+            string workingDirectory,
+            string? expectedBlueprintId = null,
+            bool includePackageZip = false)
+        {
+            var result = await base.VerifyManifestIntegrityAsync(workingDirectory, expectedBlueprintId, includePackageZip);
+            await File.WriteAllTextAsync(pathToTamper, """{"id":"99999999-9999-9999-9999-999999999999","name":{"short":"Tampered"}}""");
+            return result;
+        }
+    }
 }

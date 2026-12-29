@@ -54,6 +54,12 @@ public sealed class ManifestIntegrityResult
 
     public bool HasRequiredMissingFiles =>
         MissingFiles.Any(f => ArtifactIntegrityHelper.IsRequiredManifestJsonFile(f));
+
+    /// <summary>
+    /// Exact manifest source file bytes captured and verified during integrity checking,
+    /// reused directly for zip packaging to eliminate verify-then-read TOCTOU races.
+    /// </summary>
+    internal Dictionary<string, byte[]> VerifiedFileContents { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -363,6 +369,19 @@ public static class ArtifactIntegrityHelper
         var checksumPath = Path.Combine(manifestDirectory, ChecksumFileName);
         ManifestChecksumMetadata? metadata = null;
 
+        // Read each existing manifest source file once into memory so hashing, blueprint-ID checks,
+        // and downstream zip packaging all operate on the exact same verified bytes.
+        var capturedFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sourceFileName in ManifestSourceFileNames)
+        {
+            var sourcePath = Path.Combine(manifestDirectory, sourceFileName);
+            if (File.Exists(sourcePath))
+            {
+                capturedFiles[sourceFileName] = await File.ReadAllBytesAsync(sourcePath, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         if (File.Exists(checksumPath))
         {
             result.ChecksumsPresent = true;
@@ -408,14 +427,23 @@ public static class ArtifactIntegrityHelper
                     continue;
                 }
 
-                var artifactPath = Path.Combine(manifestDirectory, fileName);
-                if (!File.Exists(artifactPath))
+                string actualHash;
+                if (capturedFiles.TryGetValue(fileName, out var capturedBytes))
                 {
-                    result.MissingFiles.Add(fileName);
-                    continue;
+                    actualHash = Convert.ToHexStringLower(SHA256.HashData(capturedBytes));
+                }
+                else
+                {
+                    var artifactPath = Path.Combine(manifestDirectory, fileName);
+                    if (!File.Exists(artifactPath))
+                    {
+                        result.MissingFiles.Add(fileName);
+                        continue;
+                    }
+
+                    actualHash = ComputeFileSha256(artifactPath);
                 }
 
-                var actualHash = ComputeFileSha256(artifactPath);
                 if (!ConstantTimeEqualsHex(recordedHash, actualHash))
                 {
                     result.ModifiedFiles.Add(fileName);
@@ -431,8 +459,7 @@ public static class ArtifactIntegrityHelper
         // Unconditionally require both manifest JSON files even if omitted from manifest.checksums.json or when no checksum file exists.
         foreach (var requiredFile in RequiredManifestJsonFiles)
         {
-            var requiredPath = Path.Combine(manifestDirectory, requiredFile);
-            if (!File.Exists(requiredPath) &&
+            if (!capturedFiles.ContainsKey(requiredFile) &&
                 !result.MissingFiles.Contains(requiredFile, StringComparer.OrdinalIgnoreCase))
             {
                 result.MissingFiles.Add(requiredFile);
@@ -463,8 +490,15 @@ public static class ArtifactIntegrityHelper
                     $"Recorded blueprint ID '{metadata.AgentBlueprintId}' in {ChecksumFileName} does not match expected '{authoritativeBlueprintId}'.";
             }
 
-            await VerifyManifestBlueprintIdsAsync(manifestDirectory, authoritativeBlueprintId, result, cancellationToken)
-                .ConfigureAwait(false);
+            VerifyManifestBlueprintIds(capturedFiles, authoritativeBlueprintId, result);
+        }
+
+        if (result.IsValid)
+        {
+            foreach (var (fileName, bytes) in capturedFiles)
+            {
+                result.VerifiedFileContents[fileName] = bytes;
+            }
         }
 
         if (!result.IsValid && string.IsNullOrWhiteSpace(result.FailureReason))
@@ -489,18 +523,16 @@ public static class ArtifactIntegrityHelper
         return result;
     }
 
-    private static async Task VerifyManifestBlueprintIdsAsync(
-        string manifestDirectory,
+    private static void VerifyManifestBlueprintIds(
+        IReadOnlyDictionary<string, byte[]> capturedFiles,
         string expectedBlueprintId,
-        ManifestIntegrityResult result,
-        CancellationToken cancellationToken)
+        ManifestIntegrityResult result)
     {
-        var manifestPath = Path.Combine(manifestDirectory, "manifest.json");
-        if (File.Exists(manifestPath))
+        if (capturedFiles.TryGetValue("manifest.json", out var manifestBytes))
         {
             try
             {
-                var node = JsonNode.Parse(await File.ReadAllTextAsync(manifestPath, cancellationToken).ConfigureAwait(false));
+                var node = JsonNode.Parse(ReadUtf8Text(manifestBytes));
                 CheckBlueprintField(node?["id"], expectedBlueprintId, "manifest.json (id)", result);
 
                 if (node?["bots"] is JsonArray bots && bots.Count > 0 && bots[0] is JsonObject botObj)
@@ -528,12 +560,11 @@ public static class ArtifactIntegrityHelper
             }
         }
 
-        var templateManifestPath = Path.Combine(manifestDirectory, "agenticUserTemplateManifest.json");
-        if (File.Exists(templateManifestPath))
+        if (capturedFiles.TryGetValue("agenticUserTemplateManifest.json", out var templateBytes))
         {
             try
             {
-                var node = JsonNode.Parse(await File.ReadAllTextAsync(templateManifestPath, cancellationToken).ConfigureAwait(false));
+                var node = JsonNode.Parse(ReadUtf8Text(templateBytes));
                 CheckBlueprintField(
                     node?["agentIdentityBlueprintId"],
                     expectedBlueprintId,
@@ -546,6 +577,13 @@ public static class ArtifactIntegrityHelper
                 result.FailureReason ??= $"agenticUserTemplateManifest.json is not valid JSON: {ex.Message}";
             }
         }
+    }
+
+    private static string ReadUtf8Text(byte[] bytes)
+    {
+        using var ms = new MemoryStream(bytes, writable: false);
+        using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
     }
 
     private static void CheckBlueprintField(

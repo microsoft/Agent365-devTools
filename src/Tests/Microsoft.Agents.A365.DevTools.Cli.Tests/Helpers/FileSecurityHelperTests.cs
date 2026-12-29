@@ -327,4 +327,34 @@ public sealed class FileSecurityHelperTests : IDisposable
         FileSecurityHelper.WarnIfWritableByOthers(configPath, _logger).Should().BeTrue(
             because: "even an 0600 file inside a non-sticky group/world-writable directory can be replaced by another local user");
     }
+
+    [Fact]
+    public void WarnIfDirectoryWritableByOthers_OnWindows_DetectsDeleteSubdirectoriesAndFilesAllowRule()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var dirPath = Path.Combine(_tempDir, "delete-child-dir");
+        FileSecurityHelper.EnsureRestrictedDirectory(dirPath, _logger);
+
+        // Grant BuiltinUsersSid ONLY FILE_DELETE_CHILD (DeleteSubdirectoriesAndFiles) on the directory.
+        var dirInfo = new DirectoryInfo(dirPath);
+        var security = dirInfo.GetAccessControl(AccessControlSections.Access);
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.DeleteSubdirectoriesAndFiles,
+            AccessControlType.Allow));
+        dirInfo.SetAccessControl(security);
+
+        FileSecurityHelper.WarnIfDirectoryWritableByOthers(dirPath, _logger).Should().BeTrue(
+            because: "NTFS DeleteSubdirectoriesAndFiles allows non-owner users to delete files inside the directory even if files have owner-only ACLs");
+        _logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("writable by non-owner", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
 }

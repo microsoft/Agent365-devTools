@@ -247,6 +247,13 @@ public class ManifestTemplateService
                 ceObj["id"] = blueprintId;
             }
 
+            // Update webApplicationInfo.id (and resource) when present so binding checks stay consistent with PublishCommand.
+            if (manifestNode["webApplicationInfo"] is JsonObject webInfo)
+            {
+                webInfo["id"] = blueprintId;
+                webInfo["resource"] = $"api://{blueprintId}";
+            }
+
             var updatedManifest = manifestNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
             await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, updatedManifest, _logger);
             _logger.LogInformation("Updated manifest.json with blueprint ID: {Id}", blueprintId);
@@ -313,11 +320,10 @@ public class ManifestTemplateService
             ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
             ArgumentException.ThrowIfNullOrWhiteSpace(outputZipPath);
 
-            var integrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            var integrity = await VerifyManifestIntegrityAsync(
                 workingDirectory,
                 expectedBlueprintId: expectedBlueprintId,
-                includePackageZip: false,
-                logger: _logger);
+                includePackageZip: false);
 
             if (!integrity.IsValid)
             {
@@ -347,8 +353,8 @@ public class ManifestTemplateService
             {
                 foreach (var fileName in filesToZip)
                 {
-                    var filePath = Path.Combine(workingDirectory, fileName);
-                    if (!File.Exists(filePath))
+                    // Write the exact bytes verified above instead of reopening from disk to prevent verify-then-zip TOCTOU.
+                    if (!integrity.VerifiedFileContents.TryGetValue(fileName, out var verifiedBytes))
                     {
                         _logger.LogWarning("Skipping missing file: {File}", fileName);
                         continue;
@@ -356,9 +362,8 @@ public class ManifestTemplateService
 
                     var entry = archive.CreateEntry(fileName, CompressionLevel.Optimal);
                     await using var entryStream = entry.Open();
-                    await using var fileStream = File.OpenRead(filePath);
-                    await fileStream.CopyToAsync(entryStream);
-                    
+                    await entryStream.WriteAsync(verifiedBytes);
+
                     _logger.LogDebug("Added {File} to manifest.zip", fileName);
                 }
             }

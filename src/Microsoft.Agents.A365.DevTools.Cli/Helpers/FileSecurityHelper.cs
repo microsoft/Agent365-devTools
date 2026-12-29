@@ -448,11 +448,15 @@ public static class FileSecurityHelper
         ArgumentNullException.ThrowIfNull(security);
         ArgumentNullException.ThrowIfNull(currentUserSid);
 
-        const FileSystemRights windowsWriteRightsMask =
+        const FileSystemRights baseWriteRightsMask =
             FileSystemRights.WriteData | FileSystemRights.AppendData |
             FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes |
             FileSystemRights.Delete | FileSystemRights.ChangePermissions |
             FileSystemRights.TakeOwnership;
+        // Include FILE_DELETE_CHILD on directories so non-owner child-delete permissions are flagged.
+        var windowsWriteRightsMask = security is DirectorySecurity
+            ? baseWriteRightsMask | FileSystemRights.DeleteSubdirectoriesAndFiles
+            : baseWriteRightsMask;
 
         var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);

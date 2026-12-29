@@ -406,4 +406,106 @@ public sealed class BootstrapConfigResolverBaselineTests : IDisposable
             because: "bootstrap --agent-name resolution must preserve PermissionBaseline so subsequent runs cannot silently re-baseline");
         resolved.PermissionBaseline!.ConfigFileSha256.Should().Be("deadbeef");
     }
+
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_WhenResolvedBlueprintDiffersInSameTenant_LoadsSameTenantBaselineAndSkipsStaleIds()
+    {
+        const string tenantId = "11111111-1111-1111-1111-111111111111";
+        const string localBlueprintId = "22222222-2222-2222-2222-222222222222";
+        const string otherBlueprintId = "44444444-4444-4444-4444-444444444444";
+        const string clientAppId = "33333333-3333-3333-3333-333333333333";
+
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.config.json"),
+            $$"""{"tenantId":"{{tenantId}}","clientAppId":"{{clientAppId}}"}""");
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.generated.config.json"),
+            $$"""
+            {
+              "agentBlueprintId": "{{localBlueprintId}}",
+              "AgenticAppId": "stale-agentic-app-id",
+              "permissionBaseline": {
+                "tenantId": "{{tenantId}}",
+                "toolingManifestSha256": "cafebabe",
+                "knownMcpPermissions": {
+                  "ea9ffc3e-8a23-4a7d-836d-234d7c7565c1": ["McpServers.Mail.All"]
+                }
+              }
+            }
+            """);
+
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty, StandardError = string.Empty }));
+
+        var graph = Substitute.ForPartsOf<GraphApiService>(
+            NullLogger<GraphApiService>.Instance, executor, (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        graph.LookupServicePrincipalByAppIdWithResponseAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, ServicePrincipalId = "sp-1", StatusCode = 200 });
+        graph.FindApplicationByDisplayNameAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(otherBlueprintId));
+
+        var resolver = new BootstrapConfigResolver(
+            Substitute.For<IConfigService>(), executor, graph, NullLoggerFactory.Instance);
+
+        var resolved = await resolver.ResolveAsync(
+            agentName: "AnotherExistingAgent",
+            tenantIdFlag: tenantId,
+            configFile: new FileInfo(Path.Combine(_tempDir, "a365.config.json")),
+            isCleanupMode: true);
+
+        resolved.Should().NotBeNull();
+        resolved!.AgentBlueprintId.Should().Be(otherBlueprintId);
+        resolved.AgenticAppId.Should().BeNull(
+            because: "blueprint-specific resource IDs from a different local blueprint must not be merged");
+        resolved.PermissionBaseline.Should().NotBeNull(
+            because: "a same-tenant PermissionBaseline must still be loaded when targeting another existing blueprint in the same tenant");
+        resolved.PermissionBaseline!.ToolingManifestSha256.Should().Be("cafebabe");
+        resolved.PermissionBaseline.KnownMcpPermissions.Should().ContainKey("ea9ffc3e-8a23-4a7d-836d-234d7c7565c1");
+    }
+
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_WhenBaselineBelongsToDifferentTenant_DoesNotLoadBaseline()
+    {
+        const string currentTenantId = "11111111-1111-1111-1111-111111111111";
+        const string otherTenantId = "99999999-9999-9999-9999-999999999999";
+        const string blueprintId = "44444444-4444-4444-4444-444444444444";
+
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.generated.config.json"),
+            $$"""
+            {
+              "agentBlueprintId": "22222222-2222-2222-2222-222222222222",
+              "permissionBaseline": {
+                "tenantId": "{{otherTenantId}}",
+                "toolingManifestSha256": "cafebabe",
+                "knownMcpPermissions": {}
+              }
+            }
+            """);
+
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty, StandardError = string.Empty }));
+
+        var graph = Substitute.ForPartsOf<GraphApiService>(
+            NullLogger<GraphApiService>.Instance, executor, (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        graph.LookupServicePrincipalByAppIdWithResponseAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, ServicePrincipalId = "sp-1", StatusCode = 200 });
+        graph.FindApplicationByDisplayNameAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(blueprintId));
+
+        var resolver = new BootstrapConfigResolver(
+            Substitute.For<IConfigService>(), executor, graph, NullLoggerFactory.Instance);
+
+        var resolved = await resolver.ResolveAsync(
+            agentName: "CrossTenantAgent",
+            tenantIdFlag: currentTenantId,
+            configFile: new FileInfo(Path.Combine(_tempDir, "a365.config.json")),
+            isCleanupMode: true);
+
+        resolved.Should().NotBeNull();
+        resolved!.PermissionBaseline.Should().BeNull(
+            because: "a PermissionBaseline recorded for a different tenant must not be applied across tenants");
+    }
 }

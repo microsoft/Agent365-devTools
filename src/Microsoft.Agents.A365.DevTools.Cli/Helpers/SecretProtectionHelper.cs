@@ -327,14 +327,24 @@ public static class SecretProtectionHelper
         {
             if (TryDecodeKey(readResult.Value, out var osKeyBytes))
             {
-                TryWriteKeyringMarker(backend, logger);
-                return (osScheme, osKeyBytes);
-            }
+                if (TryWriteKeyringMarker(backend, logger))
+                {
+                    return (osScheme, osKeyBytes);
+                }
 
-            // Do not overwrite an existing keyring entry whose contents could not be decoded.
-            logger.LogWarning(
-                "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
-                osScheme);
+                // Fail closed on marker persistence failure so a later locked-keyring run cannot overwrite the key.
+                CryptographicOperations.ZeroMemory(osKeyBytes);
+                logger.LogWarning(
+                    "Could not persist OS credential store marker for {Scheme}; falling back to owner-only AES-256-GCM key file.",
+                    osScheme);
+            }
+            else
+            {
+                // Do not overwrite an existing keyring entry whose contents could not be decoded.
+                logger.LogWarning(
+                    "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
+                    osScheme);
+            }
         }
         else if (readResult.Status == KeyringReadStatus.NotFound)
         {
@@ -365,13 +375,22 @@ public static class SecretProtectionHelper
                     {
                         if (TryDecodeKey(reReadResult.Value, out var winningKeyBytes))
                         {
-                            TryWriteKeyringMarker(backend, logger);
-                            return (osScheme, winningKeyBytes);
-                        }
+                            if (TryWriteKeyringMarker(backend, logger))
+                            {
+                                return (osScheme, winningKeyBytes);
+                            }
 
-                        logger.LogWarning(
-                            "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
-                            osScheme);
+                            CryptographicOperations.ZeroMemory(winningKeyBytes);
+                            logger.LogWarning(
+                                "Could not persist OS credential store marker for {Scheme}; falling back to owner-only AES-256-GCM key file.",
+                                osScheme);
+                        }
+                        else
+                        {
+                            logger.LogWarning(
+                                "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
+                                osScheme);
+                        }
                     }
                     else if (reReadResult.Status == KeyringReadStatus.NotFound && !HasKeyringMarker(backend))
                     {
@@ -379,13 +398,23 @@ public static class SecretProtectionHelper
                         var generatedBase64 = Convert.ToBase64String(generatedKey);
                         if (backend.TryWriteOsKeyringKey(KeyringServiceName, KeyringAccountName, generatedBase64, logger))
                         {
-                            TryWriteKeyringMarker(backend, logger);
-                            logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
-                            return (osScheme, generatedKey);
-                        }
+                            if (TryWriteKeyringMarker(backend, logger))
+                            {
+                                logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
+                                return (osScheme, generatedKey);
+                            }
 
-                        CryptographicOperations.ZeroMemory(generatedKey);
-                        logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
+                            CryptographicOperations.ZeroMemory(generatedKey);
+                            logger.LogWarning(
+                                "Initialized key in OS credential store ({Scheme}), but could not persist the keyring marker; " +
+                                "falling back to owner-only AES-256-GCM key file.",
+                                osScheme);
+                        }
+                        else
+                        {
+                            CryptographicOperations.ZeroMemory(generatedKey);
+                            logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
+                        }
                     }
                     else if (reReadResult.Status == KeyringReadStatus.NotFound)
                     {
@@ -456,12 +485,17 @@ public static class SecretProtectionHelper
         return !string.IsNullOrEmpty(markerPath) && File.Exists(markerPath);
     }
 
-    private static void TryWriteKeyringMarker(ISecretProtectionBackend backend, ILogger logger)
+    private static bool TryWriteKeyringMarker(ISecretProtectionBackend backend, ILogger logger)
     {
         var markerPath = TryGetKeyringMarkerPath(backend);
-        if (string.IsNullOrEmpty(markerPath) || File.Exists(markerPath))
+        if (string.IsNullOrEmpty(markerPath))
         {
-            return;
+            return false;
+        }
+
+        if (File.Exists(markerPath))
+        {
+            return true;
         }
 
         try
@@ -473,10 +507,12 @@ public static class SecretProtectionHelper
             }
 
             FileSecurityHelper.WriteAllTextRestricted(markerPath, "v1", logger);
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            logger.LogDebug(ex, "Could not write keyring marker file at '{Path}'.", markerPath);
+            logger.LogWarning(ex, "Could not write keyring marker file at '{Path}'.", markerPath);
+            return false;
         }
     }
 
