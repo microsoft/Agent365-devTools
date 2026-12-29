@@ -3,15 +3,20 @@ name: Dependency Review
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - 'release/**'
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   dependency-review:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -20,5 +25,7 @@ jobs:
         uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
         with:
           fail-on-severity: high
+          warn-only: false
+          show-patched-versions: true
           comment-summary-in-pr: always
           deny-licenses: GPL-3.0-only, AGPL-3.0-only

@@ -42,10 +42,12 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 
-    <!-- Source Link Support -->
+    <!-- Deterministic, Reproducible Builds and Source Link Support -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true' or '$(GITHUB_ACTIONS)' == 'true' or '$(TF_BUILD)' == 'true'">true</ContinuousIntegrationBuild>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
-    <DebugType>portable</DebugType>
+    <DebugType>embedded</DebugType>
     
     <!-- Suppress common NuGet warnings -->
     <NoWarn>$(NoWarn);NU1608;NU5128</NoWarn>
