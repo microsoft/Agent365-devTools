@@ -607,32 +607,6 @@ internal static class AllSubcommand
                 setupResults.InfrastructureSkipped = true;
                 setupResults.TenantId = setupConfig.TenantId;
 
-                // Validate all prerequisites in one pass
-                if (!skipRequirements)
-                {
-                    var checks = AllSubcommand.GetChecks(authValidator, clientAppValidator);
-
-                    try
-                    {
-                        await RequirementsSubcommand.RunChecksOrExitAsync(
-                            checks, setupConfig, logger, ct);
-                    }
-                    catch (Exception reqEx) when (reqEx is not OperationCanceledException && reqEx is not CleanExitException)
-                    {
-                        logger.LogError("Requirements check failed: {Message}", reqEx.Message);
-                        logger.LogDebug(reqEx, "Requirements check exception details");
-                        logger.LogInformation("To bypass requirement validation, rerun with --skip-requirements.");
-                        ExceptionHandler.ExitWithCleanup(1);
-                    }
-                }
-
-                logger.LogDebug("All validations passed. Starting setup execution...");
-
-                logger.LogInformation("Running all setup steps... (TraceId: {TraceId})", correlationId);
-                if (skipRequirements)
-                    logger.LogInformation("NOTE: Requirements validation skipped (--skip-requirements flag used)");
-                logger.LogInformation("");
-
                 var generatedConfigPath = Path.Combine(
                     config.DirectoryName ?? Environment.CurrentDirectory,
                     "a365.generated.config.json");
@@ -666,8 +640,34 @@ internal static class AllSubcommand
                     approvePermissionChanges: approvePermissionChanges);
                 setupResults.ObservabilityPermissionsSkipped = ctx.ObservabilityPermissionsEffectivelySkipped;
 
-                // Validate permission definition files before creating Entra resources so malformed manifests fail cleanly.
+                // Validate permission definition files before requirement checks (which may mutate custom client apps) or Entra resource creation.
                 await ValidatePermissionManifestsPreFlightAsync(ctx);
+
+                // Validate all prerequisites in one pass
+                if (!skipRequirements)
+                {
+                    var checks = AllSubcommand.GetChecks(authValidator, clientAppValidator);
+
+                    try
+                    {
+                        await RequirementsSubcommand.RunChecksOrExitAsync(
+                            checks, setupConfig, logger, ct);
+                    }
+                    catch (Exception reqEx) when (reqEx is not OperationCanceledException && reqEx is not CleanExitException)
+                    {
+                        logger.LogError("Requirements check failed: {Message}", reqEx.Message);
+                        logger.LogDebug(reqEx, "Requirements check exception details");
+                        logger.LogInformation("To bypass requirement validation, rerun with --skip-requirements.");
+                        ExceptionHandler.ExitWithCleanup(1);
+                    }
+                }
+
+                logger.LogDebug("All validations passed. Starting setup execution...");
+
+                logger.LogInformation("Running all setup steps... (TraceId: {TraceId})", correlationId);
+                if (skipRequirements)
+                    logger.LogInformation("NOTE: Requirements validation skipped (--skip-requirements flag used)");
+                logger.LogInformation("");
 
                 // Step 1: Infrastructure (optional, DW only)
                 await ExecuteInfrastructureStepAsync(ctx);

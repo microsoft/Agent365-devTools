@@ -27,16 +27,19 @@ public class Agent365ConfigServiceTests : IDisposable
 {
     private readonly string _testDirectory;
     private readonly ConfigService _service;
+    private readonly IDisposable _secretKeyScope;
 
     public Agent365ConfigServiceTests()
     {
         _testDirectory = Path.Combine(Path.GetTempPath(), $"agent365-test-{Guid.NewGuid()}");
         Directory.CreateDirectory(_testDirectory);
+        _secretKeyScope = SecretProtectionHelper.UseTestFallbackKeyPath(Path.Combine(_testDirectory, "secret.key"));
         _service = new ConfigService();
     }
 
     public void Dispose()
     {
+        _secretKeyScope.Dispose();
         if (Directory.Exists(_testDirectory))
         {
             Directory.Delete(_testDirectory, recursive: true);
@@ -710,6 +713,136 @@ public class Agent365ConfigServiceTests : IDisposable
         var invalid = Path.GetInvalidFileNameChars();
         fileName.Should().NotContainAny(invalid.Select(c => c.ToString()), because: "the backup file name is derived from a free-form reason string and must be safe to create on Windows, macOS, and Linux");
         fileName.Should().StartWith("a365.generated.config.before-", because: "the backup file naming convention is the documented contract callers rely on to locate backups");
+    }
+
+    [Fact]
+    public async Task SaveStateAsync_WhenSecretProtectionFails_PersistsNonSecretIdsWithoutPlaintextAndThrows()
+    {
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgentBlueprintClientSecret = "never-write-plaintext-secret",
+            AgentBlueprintClientSecretProtected = false
+        };
+
+        var failingBackend = new FailingSecretProtectionBackend();
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        var service = new ConfigService(logger);
+
+        using (SecretProtectionHelper.UseTestBackend(failingBackend))
+        {
+            var act = () => service.SaveStateAsync(config, statePath);
+            await act.Should().ThrowAsync<InvalidOperationException>(
+                because: "secret encryption failure must surface to callers rather than silently claiming the secret was saved");
+        }
+
+        File.Exists(statePath).Should().BeTrue(
+            because: "newly created non-secret identifiers must still be persisted even when secret encryption fails");
+        var savedJson = await File.ReadAllTextAsync(statePath);
+        savedJson.Should().Contain("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            because: "AgentBlueprintId must not be lost when secret encryption fails");
+        savedJson.Should().Contain("37fc1c47-5eda-46ca-93b2-76baba49e605",
+            because: "AgenticAppId must not be lost when secret encryption fails");
+        savedJson.Should().NotContain("never-write-plaintext-secret",
+            because: "plaintext secrets must never be written to disk when encryption fails");
+        savedJson.Should().NotContain("agentBlueprintClientSecret",
+            because: "the unprotected secret field must be omitted from the persisted state file");
+    }
+
+    [Fact]
+    public async Task InvalidateGeneratedConfigAsync_SameTenant_PreservesPermissionBaselineAndDetectsExpansion()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"12345678-1234-1234-1234-123456789012"}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintDisplayName = "Original Blueprint",
+            AgentBlueprintId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            AgentBlueprintClientSecret = "prior-secret",
+            CustomBlueprintPermissions =
+            [
+                new CustomResourcePermission
+                {
+                    ResourceAppId = "00000003-0000-0000-c000-000000000000",
+                    Scopes = ["User.Read"]
+                }
+            ]
+        };
+
+        var initialDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            config, configPath, null, scope: PermissionBaselineScope.Custom);
+        config.PermissionBaseline = initialDiff.CurrentSnapshot;
+        await _service.SaveStateAsync(config, statePath);
+
+        // Simulate changing blueprint displayName in the same tenant (triggers InvalidateGeneratedConfigAsync).
+        await _service.InvalidateGeneratedConfigAsync(config, "newblueprint", statePath);
+
+        config.AgentBlueprintId.Should().BeNull(
+            because: "stale blueprint identifiers must still be cleared on invalidation");
+        config.PermissionBaseline.Should().NotBeNull(
+            because: "same-tenant blueprint invalidation must preserve PermissionBaseline so displayName changes cannot bypass expansion detection");
+        config.PermissionBaseline!.KnownCustomPermissions.Should().ContainKey("00000003-0000-0000-c000-000000000000");
+
+        var reloadedBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(statePath);
+        reloadedBaseline.Should().NotBeNull(
+            because: "the preserved PermissionBaseline must also remain persisted on disk after invalidation");
+
+        // Adding a new scope after blueprint invalidation must still be caught as unexpected expansion (not first-run).
+        var expanded = config.WithCustomBlueprintPermissions(
+        [
+            new CustomResourcePermission
+            {
+                ResourceAppId = "00000003-0000-0000-c000-000000000000",
+                Scopes = ["User.Read", "Directory.ReadWrite.All"]
+            }
+        ]);
+        expanded.PermissionBaseline = reloadedBaseline;
+
+        var postResetDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            expanded, configPath, null, scope: PermissionBaselineScope.Custom);
+        postResetDiff.IsFirstRun.Should().BeFalse(
+            because: "changing blueprint displayName in the same tenant must not reset permission tracking to first-run");
+        postResetDiff.HasUnexpectedPermissionExpansion.Should().BeTrue(
+            because: "newly added scopes after blueprint displayName change must still trigger the expansion gate");
+    }
+
+    [Fact]
+    public async Task InvalidateGeneratedConfigAsync_DifferentTenantOrExplicitReset_ClearsPermissionBaseline()
+    {
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        var config = new Agent365Config
+        {
+            TenantId = "22222222-2222-2222-2222-222222222222",
+            PermissionBaseline = new PermissionIntegrityBaseline
+            {
+                TenantId = "11111111-1111-1111-1111-111111111111",
+                KnownCustomPermissions = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["00000003-0000-0000-c000-000000000000"] = ["User.Read"]
+                }
+            }
+        };
+
+        await _service.InvalidateGeneratedConfigAsync(config, "newblueprint", statePath);
+
+        config.PermissionBaseline.Should().BeNull(
+            because: "a PermissionBaseline from a different tenant must be cleared during invalidation");
+    }
+
+    private sealed class FailingSecretProtectionBackend : ISecretProtectionBackend
+    {
+        public SecretPlatform Platform => SecretPlatform.Windows;
+        public byte[] ProtectDpapi(byte[] plaintextBytes) => throw new InvalidOperationException("Simulated DPAPI failure");
+        public byte[] UnprotectDpapi(byte[] protectedBytes) => throw new InvalidOperationException("Simulated DPAPI failure");
+        public KeyringReadResult ReadOsKeyringKey(string serviceName, string accountName, ILogger logger) => new(KeyringReadStatus.Error);
+        public bool TryWriteOsKeyringKey(string serviceName, string accountName, string base64Key, ILogger logger) => false;
+        public string GetFallbackKeyFilePath() => throw new InvalidOperationException("Simulated key store failure");
     }
 
     #endregion

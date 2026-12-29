@@ -55,7 +55,8 @@ public class PublishCommand
         ILogger<PublishCommand> logger,
         IConfigService configService,
         ManifestTemplateService manifestTemplateService,
-        IBootstrapConfigResolver? resolver = null)
+        IBootstrapConfigResolver? resolver = null,
+        IConfirmationProvider? confirmationProvider = null)
     {
         var command = new Command("publish", "Update manifest IDs and create a package for upload to Microsoft 365 Admin Center");
 
@@ -80,6 +81,10 @@ public class PublishCommand
             description: "Identifies this as a blueprint-based non-DW agent. Registration is handled by 'a365 setup all'.\n" +
                         "Only meaningful with --aiteammate false");
 
+        var approveManifestChangesOption = new Option<bool>(
+            "--approve-manifest-changes",
+            description: "Approve modified manifest files and re-baseline checksums in non-interactive runs.");
+
         var verboseOption = new Option<bool>(
             ["--verbose", "-v"],
             description: "Enable verbose logging");
@@ -89,6 +94,7 @@ public class PublishCommand
         command.AddOption(dryRunOption);
         command.AddOption(aiTeammateOption);
         command.AddOption(useBlueprintOption);
+        command.AddOption(approveManifestChangesOption);
         command.AddOption(verboseOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
@@ -99,8 +105,10 @@ public class PublishCommand
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var aiTeammateFlag = context.ParseResult.GetValueForOption(aiTeammateOption);
             var useBlueprintFlag = context.ParseResult.GetValueForOption(useBlueprintOption);
+            var approveManifestChanges = context.ParseResult.GetValueForOption(approveManifestChangesOption);
             _ = context.ParseResult.GetValueForOption(verboseOption);
             var ct = context.GetCancellationToken();
+            var effectiveConfirmationProvider = confirmationProvider ?? new ConsoleConfirmationProvider();
 
             var isNormalExit = false;
 
@@ -231,6 +239,8 @@ public class PublishCommand
                 }
                 else
                 {
+                    // Preserve pre-existing workspace directory ACLs; warn if non-owner writable while still restricting CLI-written files.
+                    FileSecurityHelper.WarnIfDirectoryWritableByOthers(manifestDir, logger);
                     FileSecurityHelper.WarnIfOverlyPermissive(manifestPath, logger);
                     FileSecurityHelper.WarnIfOverlyPermissive(agenticUserManifestPath, logger);
 
@@ -241,6 +251,15 @@ public class PublishCommand
                         logger.LogWarning(
                             "Existing manifest files in '{Dir}' were modified since the last publish: {Reason}",
                             manifestDir, priorIntegrity.FailureReason);
+
+                        var approved = await ConfirmManifestRebaselineAsync(
+                            logger,
+                            effectiveConfirmationProvider,
+                            approveManifestChanges);
+                        if (!approved)
+                        {
+                            return;
+                        }
                     }
                 }
 
@@ -264,7 +283,6 @@ public class PublishCommand
                 var updatedManifestNode = JsonNode.Parse(updatedManifest);
                 var shortName = GetManifestStringValue(updatedManifestNode?["name"]?["short"]);
 
-                FileSecurityHelper.EnsureRestrictedDirectory(manifestDir, logger);
                 await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, updatedManifest, logger, cancellationToken: ct);
                 await FileSecurityHelper.WriteAllTextRestrictedAsync(agenticUserManifestPath, updatedAgenticUserManifest, logger, cancellationToken: ct);
                 await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
@@ -302,21 +320,11 @@ public class PublishCommand
                         throw new OperationCanceledException();
                     Console.WriteLine();
 
-                    // Re-verify that interactive edits did not alter the bound agentBlueprintId, then refresh checksums.
-                    var postEditIntegrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
-                        manifestDir, expectedBlueprintId: blueprintId, includePackageZip: false, logger: logger, cancellationToken: ct);
-                    if (postEditIntegrity.BlueprintIdMismatch)
+                    if (!await ValidateAndRefreshPostEditManifestAsync(
+                        manifestDir, manifestPath, agenticUserManifestPath, blueprintId, logger, ct))
                     {
-                        logger.LogError(
-                            "Manifest blueprint ID was modified during editing ({Reason}). Packaging aborted.",
-                            postEditIntegrity.FailureReason);
                         return;
                     }
-
-                    FileSecurityHelper.RestrictFilePermissions(manifestPath, logger);
-                    FileSecurityHelper.RestrictFilePermissions(agenticUserManifestPath, logger);
-                    await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
-                        manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct);
                 }
 
                 var zipPath = Path.Combine(manifestDir, "manifest.zip");
@@ -350,6 +358,74 @@ public class PublishCommand
         });
 
         return command;
+    }
+
+    internal static async Task<bool> ConfirmManifestRebaselineAsync(
+        ILogger logger,
+        IConfirmationProvider? confirmationProvider,
+        bool approveManifestChanges)
+    {
+        if (approveManifestChanges)
+        {
+            logger.LogInformation("Modified manifest files approved via --approve-manifest-changes.");
+            return true;
+        }
+
+        var canPrompt = confirmationProvider is not null &&
+            (confirmationProvider is not ConsoleConfirmationProvider || !Console.IsInputRedirected);
+
+        if (canPrompt)
+        {
+            var approved = await confirmationProvider!
+                .ConfirmAsync("Existing manifest files were modified since the last publish. Re-baseline checksums and continue? [y/N]: ")
+                .ConfigureAwait(false);
+            if (!approved)
+            {
+                logger.LogError("Publish aborted because modified manifest files were not approved.");
+                return false;
+            }
+
+            return true;
+        }
+
+        logger.LogError(
+            "Publish aborted: existing manifest files do not match recorded checksums in non-interactive mode. " +
+            "Review the modified files and re-run interactively or pass --approve-manifest-changes.");
+        return false;
+    }
+
+    internal static async Task<bool> ValidateAndRefreshPostEditManifestAsync(
+        string manifestDir,
+        string manifestPath,
+        string agenticUserManifestPath,
+        string blueprintId,
+        ILogger logger,
+        CancellationToken ct = default)
+    {
+        // Re-verify required manifest JSON files, valid JSON structure, and bound blueprint IDs after interactive edits.
+        var postEditIntegrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            manifestDir,
+            expectedBlueprintId: blueprintId,
+            includePackageZip: false,
+            logger: logger,
+            cancellationToken: ct,
+            verifyFileChecksums: false).ConfigureAwait(false);
+
+        if (!postEditIntegrity.IsValid ||
+            postEditIntegrity.HasRequiredMissingFiles ||
+            postEditIntegrity.BlueprintIdMismatch)
+        {
+            logger.LogError(
+                "Manifest validation failed after editing ({Reason}). Packaging aborted.",
+                postEditIntegrity.FailureReason);
+            return false;
+        }
+
+        FileSecurityHelper.RestrictFilePermissions(manifestPath, logger);
+        FileSecurityHelper.RestrictFilePermissions(agenticUserManifestPath, logger);
+        await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
+            manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct).ConfigureAwait(false);
+        return true;
     }
 
     private static void PrintNonDwDryRunPlan(Models.Agent365Config config, ILogger logger)

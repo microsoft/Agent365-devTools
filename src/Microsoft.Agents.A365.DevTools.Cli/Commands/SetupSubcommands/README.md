@@ -100,6 +100,10 @@ The audience only applies when a blueprint is created. An existing blueprint is 
 a365 setup all --blueprint-audience AzureADMyOrg
 ```
 
+### Permission change approval (`--approve-permission-changes`) and exit codes
+
+`setup all`, `setup blueprint`, and `setup permissions` (`mcp` and `custom`) record a per-section integrity baseline in `a365.generated.config.json`. When newly added scopes are detected in `a365.config.json` or `ToolingManifest.json`, interactive runs prompt for confirmation and non-interactive runs fail closed unless `--approve-permission-changes` is supplied. `setup blueprint` and `setup permissions` return exit code `1` when mandatory inheritable permissions fail or admin consent remains pending or unverified.
+
 ### Observability permissions
 
 `setup all` does not request `Agent365.Observability.OtelWrite` for blueprint agents (in any auth mode) or AI Teammates, and `setup permissions bot` and `create-instance` do not request it for any agent. Agents export telemetry with an app-only token through the S2S endpoint, which authorizes a blueprint agent by its agent registration and an AI Teammate by its blueprint's registration, so no Observability admin consent is needed. For blueprint agents, registration is then the agent's only authorization, so a registration failure is reported as an error (exit code 1). OtelWrite was the only app role setup requested. Unless another permission adds an app role, `--authmode s2s` and `both` have nothing to assign for blueprint agents, and the setup summary reports the S2S grant as not required.

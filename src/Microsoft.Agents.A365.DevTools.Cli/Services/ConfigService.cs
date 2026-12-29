@@ -23,6 +23,8 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Services;
 /// </summary>
 public class ConfigService : IConfigService
 {
+    private static string? _fallbackLogsDirectory;
+
     /// <summary>
     /// Gets the global directory path for config files.
     /// Cross-platform implementation following XDG Base Directory Specification:
@@ -34,12 +36,19 @@ public class ConfigService : IConfigService
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
             var localAppData = Environment.GetEnvironmentVariable("LocalAppData");
-            if (!string.IsNullOrEmpty(localAppData))
+            if (!string.IsNullOrEmpty(localAppData) && Path.IsPathFullyQualified(localAppData))
                 return Path.Combine(localAppData, AuthenticationConstants.ApplicationName);
-            
-            // Fallback to SpecialFolder if environment variable not set
+
             var fallbackPath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            return Path.Combine(fallbackPath, AuthenticationConstants.ApplicationName);
+            if (!string.IsNullOrEmpty(fallbackPath) && Path.IsPathFullyQualified(fallbackPath))
+                return Path.Combine(fallbackPath, AuthenticationConstants.ApplicationName);
+
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile) && Path.IsPathFullyQualified(userProfile))
+                return Path.Combine(userProfile, ".a365");
+
+            throw new InvalidOperationException(
+                "Unable to determine a private user configuration directory. Ensure LocalAppData or UserProfile is set.");
         }
         else
         {
@@ -58,8 +67,9 @@ public class ConfigService : IConfigService
             if (!string.IsNullOrEmpty(userProfile) && Path.IsPathFullyQualified(userProfile))
                 return Path.Combine(userProfile, ".config", "a365");
 
-            // Fallback to temp user directory instead of the current project working directory
-            return Path.Combine(Path.GetTempPath(), "a365");
+            // Fail closed rather than falling back to a predictable shared path in /tmp.
+            throw new InvalidOperationException(
+                "Unable to determine a private user configuration directory. Set an absolute HOME or XDG_CONFIG_HOME path.");
         }
     }
 
@@ -71,22 +81,28 @@ public class ConfigService : IConfigService
     /// </summary>
     public static string GetLogsDirectory()
     {
-        var configDir = GetGlobalConfigDirectory();
-        var logsDir = Path.Combine(configDir, "logs");
-        
-        // Ensure directory exists with owner-only permissions
         try
         {
+            var configDir = GetGlobalConfigDirectory();
+            var logsDir = Path.Combine(configDir, "logs");
             FileSecurityHelper.EnsureRestrictedDirectory(logsDir);
+            return logsDir;
         }
         catch
         {
-            // If we can't create the logs directory, fall back to temp
-            logsDir = Path.Combine(Path.GetTempPath(), "a365-logs");
-            FileSecurityHelper.EnsureRestrictedDirectory(logsDir);
+            // Use an unpredictable private subdirectory rather than a predictable shared path in temp.
+            if (!string.IsNullOrEmpty(_fallbackLogsDirectory) &&
+                Directory.Exists(_fallbackLogsDirectory) &&
+                !FileSecurityHelper.IsSymbolicLinkOrJunction(_fallbackLogsDirectory))
+            {
+                return _fallbackLogsDirectory;
+            }
+
+            var privateTempDir = Directory.CreateTempSubdirectory("a365-logs-").FullName;
+            FileSecurityHelper.EnsureRestrictedDirectory(privateTempDir);
+            _fallbackLogsDirectory = privateTempDir;
+            return privateTempDir;
         }
-        
-        return logsDir;
     }
 
     /// <summary>
@@ -278,6 +294,8 @@ public class ConfigService : IConfigService
         ArgumentException.ThrowIfNullOrWhiteSpace(statePath);
 
         // Ensure blueprint client secrets are never written in plaintext, migrating legacy plaintext configs on save.
+        // If secret protection fails, persist non-secret identifiers without the secret so newly created IDs are not lost.
+        Exception? secretProtectionFailure = null;
         if (!string.IsNullOrWhiteSpace(config.AgentBlueprintClientSecret))
         {
             if (SecretProtectionHelper.IsProtectedEnvelope(config.AgentBlueprintClientSecret))
@@ -287,15 +305,27 @@ public class ConfigService : IConfigService
             else if (!config.AgentBlueprintClientSecretProtected)
             {
                 _logger?.LogWarning("Encrypting unprotected blueprint client secret before saving '{StatePath}'.", statePath);
-                config.AgentBlueprintClientSecret = SecretProtectionHelper.ProtectSecret(
-                    config.AgentBlueprintClientSecret,
-                    (ILogger?)_logger ?? NullLogger.Instance);
-                config.AgentBlueprintClientSecretProtected = true;
+                try
+                {
+                    config.AgentBlueprintClientSecret = SecretProtectionHelper.ProtectSecret(
+                        config.AgentBlueprintClientSecret,
+                        (ILogger?)_logger ?? NullLogger.Instance);
+                    config.AgentBlueprintClientSecretProtected = true;
+                }
+                catch (Exception ex)
+                {
+                    secretProtectionFailure = ex;
+                }
             }
         }
 
         // Extract only dynamic (get/set) properties
         var dynamicData = ExtractDynamicProperties(config);
+        if (secretProtectionFailure is not null)
+        {
+            dynamicData.Remove("agentBlueprintClientSecret");
+            dynamicData.Remove("agentBlueprintClientSecretProtected");
+        }
 
         // Update metadata
         dynamicData["lastUpdated"] = DateTime.UtcNow;
@@ -304,34 +334,29 @@ public class ConfigService : IConfigService
         // Serialize to JSON
         var json = JsonSerializer.Serialize(dynamicData, DefaultJsonOptions);
 
-        // If an absolute path is provided, use it directly (for testing and explicit control)
-        if (Path.IsPathRooted(statePath))
-        {
-            try
-            {
-                await FileSecurityHelper.WriteAllTextRestrictedAsync(statePath, json, _logger);
-                _logger?.LogDebug("Saved dynamic state to absolute path: {StatePath}", statePath);
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogError(ex, "Failed to save dynamic state to: {StatePath}", statePath);
-                throw;
-            }
-        }
+        var targetPath = Path.IsPathRooted(statePath)
+            ? statePath
+            : Path.Combine(Environment.CurrentDirectory, statePath);
 
-        // Always save relative to the current directory.
-        // Global directory fallback has been removed — config is always project-local.
-        var currentDirPath = Path.Combine(Environment.CurrentDirectory, statePath);
         try
         {
-            await FileSecurityHelper.WriteAllTextRestrictedAsync(currentDirPath, json, _logger);
-            _logger?.LogDebug("Saved dynamic state to: {StatePath}", currentDirPath);
+            await FileSecurityHelper.WriteAllTextRestrictedAsync(targetPath, json, _logger);
+            _logger?.LogDebug("Saved dynamic state to: {StatePath}", targetPath);
         }
         catch (Exception ex)
         {
-            _logger?.LogError(ex, "Failed to save dynamic state to: {StatePath}", currentDirPath);
+            _logger?.LogError(ex, "Failed to save dynamic state to: {StatePath}", targetPath);
             throw;
+        }
+
+        if (secretProtectionFailure is not null)
+        {
+            _logger?.LogError(
+                secretProtectionFailure,
+                "Saved non-secret state to '{StatePath}', but could not encrypt agentBlueprintClientSecret and omitted it to avoid plaintext storage. " +
+                "Fix local key storage (verify HOME/XDG_CONFIG_HOME or OS credential store) and re-save or rotate the blueprint client secret.",
+                targetPath);
+            throw secretProtectionFailure;
         }
     }
 
@@ -383,10 +408,10 @@ public class ConfigService : IConfigService
                 reason, targetPath);
         }
 
-        // Reset every dynamic (get/set) property to its default. This wipes the in-memory mirror of
-        // the generated file so callers do not continue acting on stale identifiers (agent identity,
-        // registration, SP IDs, secrets, consents, bot, infra) that belong to a now-orphaned root.
-        ResetDynamicProperties(config);
+        // Reset dynamic properties while preserving same-tenant PermissionBaseline unless explicitly resetting tenant/baseline.
+        var clearBaseline = reason.Contains("tenant", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("baseline", StringComparison.OrdinalIgnoreCase);
+        ResetDynamicProperties(config, clearPermissionBaseline: clearBaseline);
 
         // Persist the empty state so subsequent writers see a clean file and the on-disk view matches
         // the in-memory view atomically.
@@ -396,12 +421,10 @@ public class ConfigService : IConfigService
     }
 
     /// <summary>
-    /// Resets every dynamic (get/set) property on the supplied config to its CLR default
-    /// (null for reference/Nullable&lt;T&gt;, default(T) for value types). Collection properties whose
-    /// default would be null are replaced with a fresh empty instance to preserve non-null
-    /// invariants expected by downstream code (e.g. ResourceConsents).
+    /// Resets dynamic (get/set) properties on the supplied config to their CLR defaults while
+    /// preserving non-null collection invariants and same-tenant permission baselines.
     /// </summary>
-    private static void ResetDynamicProperties(Agent365Config config)
+    private static void ResetDynamicProperties(Agent365Config config, bool clearPermissionBaseline = false)
     {
         var type = typeof(Agent365Config);
         var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
@@ -416,6 +439,22 @@ public class ConfigService : IConfigService
             var returnParamMods = setMethod.ReturnParameter.GetRequiredCustomModifiers();
             var isInitOnly = returnParamMods.Any(m => m.FullName == "System.Runtime.CompilerServices.IsExternalInit");
             if (isInitOnly) continue;
+
+            // Preserve same-tenant permission baseline across blueprint invalidation so display-name edits cannot bypass expansion checks.
+            if (prop.PropertyType == typeof(PermissionIntegrityBaseline))
+            {
+                var existingBaseline = config.PermissionBaseline;
+                var sameTenant = !clearPermissionBaseline &&
+                    existingBaseline is not null &&
+                    (string.IsNullOrWhiteSpace(existingBaseline.TenantId) ||
+                     string.IsNullOrWhiteSpace(config.TenantId) ||
+                     string.Equals(existingBaseline.TenantId, config.TenantId, StringComparison.OrdinalIgnoreCase));
+                if (!sameTenant)
+                {
+                    prop.SetValue(config, null);
+                }
+                continue;
+            }
 
             // Preserve non-null collection invariants by allocating an empty instance instead of null.
             if (prop.PropertyType == typeof(List<Models.ResourceConsent>))

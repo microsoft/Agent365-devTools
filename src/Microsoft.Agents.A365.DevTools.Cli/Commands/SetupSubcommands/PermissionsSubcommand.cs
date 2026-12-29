@@ -756,16 +756,19 @@ internal static class PermissionsSubcommand
             localResults.BlueprintId ??= setupConfig.AgentBlueprintId;
             localResults.TenantId ??= setupConfig.TenantId;
 
+            // Treat poll-timeout / unverified browser consent (non-null adminConsentUrl) as pending rather than verified.
+            var consentVerified = consentGranted && string.IsNullOrWhiteSpace(adminConsentUrl);
+
             logger.LogInformation("");
             if (!inheritedConfigured)
             {
                 logger.LogError("Failed to configure mandatory inheritable permissions for MCP server resources.");
             }
-            if (inheritedConfigured && consentGranted)
+            if (inheritedConfigured && consentVerified)
             {
                 logger.LogInformation("MCP server permissions configured successfully");
             }
-            else if (!consentGranted)
+            else if (!consentVerified)
             {
                 logger.LogInformation("MCP server permissions configured; admin consent required");
                 LogAdminConsentNextSteps(logger, adminConsentUrl, localResults, specs);
@@ -781,7 +784,7 @@ internal static class PermissionsSubcommand
                 setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
             }
             await configService.SaveStateAsync(setupConfig);
-            return inheritedConfigured && consentGranted;
+            return inheritedConfigured && consentVerified;
         }
         catch (Exception mcpEx)
         {
@@ -851,16 +854,19 @@ internal static class PermissionsSubcommand
 
             await configService.SaveStateAsync(setupConfig);
 
+            // Treat poll-timeout / unverified browser consent (non-null adminConsentUrl) as pending rather than verified.
+            var consentVerified = consentGranted && string.IsNullOrWhiteSpace(adminConsentUrl);
+
             logger.LogInformation("");
             if (!inheritedConfigured)
             {
                 logger.LogError("Failed to configure mandatory inheritable permissions for Messaging Bot API resources.");
             }
-            if (inheritedConfigured && consentGranted)
+            if (inheritedConfigured && consentVerified)
             {
                 logger.LogInformation("Bot API permissions configured successfully");
             }
-            else if (!consentGranted)
+            else if (!consentVerified)
             {
                 logger.LogInformation("Bot API permissions configured; admin consent required");
                 LogAdminConsentNextSteps(logger, adminConsentUrl, localResults, specs);
@@ -870,7 +876,7 @@ internal static class PermissionsSubcommand
             {
                 logger.LogInformation("Next step: Run 'a365 publish' to package your agent for upload to the Microsoft 365 Admin Center.");
             }
-            return inheritedConfigured && consentGranted;
+            return inheritedConfigured && consentVerified;
         }
         catch (Exception ex)
         {
@@ -1094,7 +1100,10 @@ internal static class PermissionsSubcommand
             if (setupConfig.CustomBlueprintPermissions == null || setupConfig.CustomBlueprintPermissions.Count == 0)
             {
                 logger.LogDebug("No custom blueprint permissions to configure.");
-                setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
+                if (customBaselineScope != PermissionBaselineScope.None || setupConfig.PermissionBaseline is not null)
+                {
+                    setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
+                }
                 await configService.SaveStateAsync(setupConfig);
                 return true;
             }
@@ -1185,7 +1194,8 @@ internal static class PermissionsSubcommand
                     knownMcpAudienceAppIds: customManifestAudiences.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase));
 
                 customAdminConsentUrl = adminConsentUrl;
-                customConsentGranted = consentGranted;
+                // Treat poll-timeout / unverified browser consent (non-null adminConsentUrl) as pending rather than verified.
+                customConsentGranted = consentGranted && string.IsNullOrWhiteSpace(adminConsentUrl);
                 if (!inheritedConfigured)
                 {
                     logger.LogError("Failed to configure mandatory inheritable permissions for custom blueprint resources.");

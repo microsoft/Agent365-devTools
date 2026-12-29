@@ -13,7 +13,7 @@ This folder contains utility helper classes that provide common functionality us
 | **FileHelper** | `FileHelper.cs` | File system operations (read, write, copy, delete) |
 | **CommandStringHelper** | `CommandStringHelper.cs` | Command-line argument building and escaping |
 | **ManifestHelper** | `ManifestHelper.cs` | Teams app manifest parsing and modification |
-| **SecretProtectionHelper** | `SecretProtectionHelper.cs` | Mask secrets in logs and output |
+| **SecretProtectionHelper** | `SecretProtectionHelper.cs` | Encrypt and decrypt local secrets via Windows DPAPI, macOS Keychain, or Linux/WSL Secret Service with owner-only AES-256-GCM key-file fallback |
 | **TenantDetectionHelper** | `TenantDetectionHelper.cs` | Detect tenant from Azure CLI or environment |
 | **ProjectSettingsSyncHelper** | `ProjectSettingsSyncHelper.cs` | Sync settings between project files |
 | **SecretFileGuard** | `SecretFileGuard.cs` | Allow secret writes only to files inside the `a365.config.json` directory, never through links |

@@ -538,4 +538,270 @@ public class PublishCommandTests : IDisposable
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
         }
     }
+
+    [Theory]
+    [InlineData("manifest.json")]
+    [InlineData("agenticUserTemplateManifest.json")]
+    public async Task ValidateAndRefreshPostEditManifestAsync_WhenRequiredManifestDeleted_ReturnsFalseWithoutRefreshingChecksums(
+        string deletedFileName)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+
+        try
+        {
+            const string blueprintId = "11111111-2222-3333-4444-555555555555";
+            _manifestTemplateService.ExtractTemplates(manifestDir).Should().BeTrue();
+            (await _manifestTemplateService.UpdateManifestIdentifiersAsync(manifestDir, blueprintId)).Should().BeTrue();
+
+            var checksumPath = Path.Combine(manifestDir, ArtifactIntegrityHelper.ChecksumFileName);
+            var originalChecksumJson = await File.ReadAllTextAsync(checksumPath);
+
+            // Simulate user deleting a required JSON manifest during the interactive edit pause.
+            File.Delete(Path.Combine(manifestDir, deletedFileName));
+
+            var ok = await PublishCommand.ValidateAndRefreshPostEditManifestAsync(
+                manifestDir,
+                Path.Combine(manifestDir, "manifest.json"),
+                Path.Combine(manifestDir, "agenticUserTemplateManifest.json"),
+                blueprintId,
+                _logger);
+
+            ok.Should().BeFalse(
+                because: $"deleting required file '{deletedFileName}' during interactive editing must abort packaging");
+            (await File.ReadAllTextAsync(checksumPath)).Should().Be(originalChecksumJson,
+                because: "checksums must not be refreshed when post-edit validation fails");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task ValidateAndRefreshPostEditManifestAsync_WhenValidEditMade_RefreshesChecksumsAndWhenInvalidJson_Fails()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+
+        try
+        {
+            const string blueprintId = "11111111-2222-3333-4444-555555555555";
+            _manifestTemplateService.ExtractTemplates(manifestDir).Should().BeTrue();
+            (await _manifestTemplateService.UpdateManifestIdentifiersAsync(manifestDir, blueprintId)).Should().BeTrue();
+
+            var manifestPath = Path.Combine(manifestDir, "manifest.json");
+            var templatePath = Path.Combine(manifestDir, "agenticUserTemplateManifest.json");
+
+            // Legitimate edit (incrementing version while keeping blueprint ID intact) must succeed and re-baseline.
+            var bumped = (await File.ReadAllTextAsync(manifestPath)).Replace("\"1.1.4\"", "\"1.1.5\"");
+            await File.WriteAllTextAsync(manifestPath, bumped);
+
+            var validResult = await PublishCommand.ValidateAndRefreshPostEditManifestAsync(
+                manifestDir, manifestPath, templatePath, blueprintId, _logger);
+            validResult.Should().BeTrue(
+                because: "valid interactive manifest edits that preserve blueprint binding must refresh checksums");
+
+            // Corrupting JSON during edit must fail closed.
+            await File.WriteAllTextAsync(manifestPath, "{ invalid json");
+            var invalidJsonResult = await PublishCommand.ValidateAndRefreshPostEditManifestAsync(
+                manifestDir, manifestPath, templatePath, blueprintId, _logger);
+            invalidJsonResult.Should().BeFalse(
+                because: "corrupted JSON produced during interactive editing must abort packaging");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task PublishCommand_WhenExistingChecksumsMismatch_InteractiveConfirmationControlsRebaseline()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+
+        try
+        {
+            const string blueprintId = "11111111-2222-3333-4444-555555555555";
+            _manifestTemplateService.ExtractTemplates(manifestDir).Should().BeTrue();
+            (await _manifestTemplateService.UpdateManifestIdentifiersAsync(manifestDir, blueprintId)).Should().BeTrue();
+
+            // Tamper with manifest.json after checksums were written.
+            var manifestPath = Path.Combine(manifestDir, "manifest.json");
+            await File.WriteAllTextAsync(
+                manifestPath,
+                (await File.ReadAllTextAsync(manifestPath)).Replace("Your Agent Name", "Edited Agent"));
+
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = blueprintId,
+                AgentBlueprintDisplayName = "Edited Agent",
+                TenantId = "test-tenant",
+                DeploymentProjectPath = tempDir
+            });
+
+            // Interactive decline -> exit code 1, no manifest.zip created.
+            var decliningConfirmation = Substitute.For<IConfirmationProvider>();
+            decliningConfirmation.ConfirmAsync(Arg.Any<string>()).Returns(false);
+            var declineRoot = new RootCommand();
+            declineRoot.AddCommand(PublishCommand.CreateCommand(
+                _logger, _configService, _manifestTemplateService, confirmationProvider: decliningConfirmation));
+
+            var declineExit = await declineRoot.InvokeAsync(["publish"]);
+            declineExit.Should().Be(1,
+                because: "declining confirmation when manifest checksums mismatch must abort publish with exit code 1");
+            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeFalse(
+                because: "aborted publish must not produce a manifest.zip package");
+
+            // Interactive approve -> exit code 0, checksums re-baselined and manifest.zip created.
+            var approvingConfirmation = Substitute.For<IConfirmationProvider>();
+            approvingConfirmation.ConfirmAsync(Arg.Any<string>()).Returns(true);
+            var approveRoot = new RootCommand();
+            approveRoot.AddCommand(PublishCommand.CreateCommand(
+                _logger, _configService, _manifestTemplateService, confirmationProvider: approvingConfirmation));
+
+            var approveExit = await approveRoot.InvokeAsync(["publish"]);
+            approveExit.Should().Be(0,
+                because: "confirming manifest changes interactively must re-baseline checksums and complete publish");
+            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task PublishCommand_WhenExistingChecksumsMismatch_NonInteractiveFailsClosedUnlessFlagPassed()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+
+        try
+        {
+            const string blueprintId = "11111111-2222-3333-4444-555555555555";
+            _manifestTemplateService.ExtractTemplates(manifestDir).Should().BeTrue();
+            (await _manifestTemplateService.UpdateManifestIdentifiersAsync(manifestDir, blueprintId)).Should().BeTrue();
+
+            var manifestPath = Path.Combine(manifestDir, "manifest.json");
+            await File.WriteAllTextAsync(
+                manifestPath,
+                (await File.ReadAllTextAsync(manifestPath)).Replace("Your Agent Name", "Edited In CI"));
+
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = blueprintId,
+                AgentBlueprintDisplayName = "Edited In CI",
+                TenantId = "test-tenant",
+                DeploymentProjectPath = tempDir
+            });
+
+            // Default ConsoleConfirmationProvider with redirected Console.In (non-interactive) must fail closed.
+            var root = new RootCommand();
+            root.AddCommand(PublishCommand.CreateCommand(_logger, _configService, _manifestTemplateService));
+
+            var blockedExit = await root.InvokeAsync(["publish"]);
+            blockedExit.Should().Be(1,
+                because: "non-interactive publish with mismatched manifest checksums must fail closed unless --approve-manifest-changes is supplied");
+            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeFalse();
+
+            // Passing --approve-manifest-changes explicitly approves re-baselining in non-interactive mode.
+            var approvedExit = await root.InvokeAsync(["publish", "--approve-manifest-changes"]);
+            approvedExit.Should().Be(0,
+                because: "--approve-manifest-changes must allow non-interactive re-baselining of modified manifest files");
+            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task PublishCommand_WithPreExistingManifestDir_PreservesDirectoryPermissionsWhileRestrictingCliArtifacts()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    manifestDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+            else
+            {
+                var dirInfo = new DirectoryInfo(manifestDir);
+                var security = dirInfo.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+                    System.Security.AccessControl.FileSystemRights.ReadAndExecute,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                dirInfo.SetAccessControl(security);
+            }
+
+            await File.WriteAllTextAsync(Path.Combine(manifestDir, "manifest.json"), "{\"id\":\"old-id\"}");
+            await File.WriteAllTextAsync(Path.Combine(manifestDir, "agenticUserTemplateManifest.json"), "{\"agentIdentityBlueprintId\":\"old-id\"}");
+
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = "test-blueprint-id",
+                AgentBlueprintDisplayName = "Test Agent",
+                TenantId = "test-tenant",
+                DeploymentProjectPath = tempDir
+            });
+
+            var root = new RootCommand();
+            root.AddCommand(PublishCommand.CreateCommand(_logger, _configService, _manifestTemplateService));
+
+            var exitCode = await root.InvokeAsync(["publish"]);
+            exitCode.Should().Be(0);
+
+            // Pre-existing workspace directory ACL/mode must NOT be stripped to owner-only.
+            if (!OperatingSystem.IsWindows())
+            {
+                File.GetUnixFileMode(manifestDir).Should().NotBe(FileSecurityHelper.OwnerOnlyDirectoryMode,
+                    because: "publish must not overwrite permissions on a pre-existing workspace manifest directory");
+            }
+            else
+            {
+                var dirSecurity = new DirectoryInfo(manifestDir).GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+                var usersSid = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
+                var rules = dirSecurity.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(System.Security.Principal.SecurityIdentifier));
+                var hasUsersRule = false;
+                foreach (System.Security.AccessControl.AuthorizationRule rule in rules)
+                {
+                    if (rule is System.Security.AccessControl.FileSystemAccessRule fsRule &&
+                        fsRule.AccessControlType == System.Security.AccessControl.AccessControlType.Allow &&
+                        usersSid.Equals(fsRule.IdentityReference))
+                    {
+                        hasUsersRule = true;
+                        break;
+                    }
+                }
+                hasUsersRule.Should().BeTrue(
+                    because: "publish must not strip existing ACL entries from a pre-existing workspace manifest directory");
+            }
+
+            // CLI-created artifacts inside the directory must still have owner-only permissions.
+            FileSecurityHelper.WarnIfOverlyPermissive(Path.Combine(manifestDir, ArtifactIntegrityHelper.ChecksumFileName)).Should().BeFalse(
+                because: "manifest.checksums.json created by the CLI must still use owner-only permissions");
+            FileSecurityHelper.WarnIfOverlyPermissive(Path.Combine(manifestDir, "manifest.zip")).Should().BeFalse(
+                because: "manifest.zip created by the CLI must still use owner-only permissions");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
 }

@@ -79,9 +79,11 @@ public static class SecretProtectionHelper
     private static readonly Regex SafeKeyringTokenPattern = new(@"^[A-Za-z0-9._+/=-]+$", RegexOptions.Compiled);
     private static readonly ISecretProtectionBackend DefaultBackend = new PlatformSecretProtectionBackend(new SystemProcessRunner());
     private static readonly AsyncLocal<string?> TestFallbackKeyPathOverride = new();
+    private static readonly AsyncLocal<ISecretProtectionBackend?> TestBackendOverride = new();
 
     /// <summary>
-    /// Isolates the fallback key file path for the current async execution flow during tests.
+    /// Isolates the fallback key file path for the current async execution flow during tests
+    /// and disables real OS keyring process invocation so tests never touch user credentials.
     /// </summary>
     internal static IDisposable UseTestFallbackKeyPath(string keyPath)
     {
@@ -91,9 +93,25 @@ public static class SecretProtectionHelper
         return new TestFallbackKeyPathScope(previous);
     }
 
+    /// <summary>
+    /// Overrides the active secret protection backend for the current async execution flow during tests.
+    /// </summary>
+    internal static IDisposable UseTestBackend(ISecretProtectionBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        var previous = TestBackendOverride.Value;
+        TestBackendOverride.Value = backend;
+        return new TestBackendScope(previous);
+    }
+
     private sealed class TestFallbackKeyPathScope(string? previous) : IDisposable
     {
         public void Dispose() => TestFallbackKeyPathOverride.Value = previous;
+    }
+
+    private sealed class TestBackendScope(ISecretProtectionBackend? previous) : IDisposable
+    {
+        public void Dispose() => TestBackendOverride.Value = previous;
     }
 
     /// <summary>
@@ -101,13 +119,34 @@ public static class SecretProtectionHelper
     /// Windows uses DPAPI (CurrentUser); macOS uses Keychain; Linux/WSL uses Secret Service with an owner-only AES-256-GCM key-file fallback.
     /// </summary>
     public static string ProtectSecret(string plaintext, ILogger logger) =>
-        ProtectSecret(plaintext, logger, DefaultBackend);
+        ProtectSecret(plaintext, logger, TestBackendOverride.Value ?? DefaultBackend);
 
     /// <summary>
     /// Decrypts a protected secret across all supported schemes while remaining compatible with legacy plaintext configs.
     /// </summary>
     public static string UnprotectSecret(string protectedData, bool isProtected, ILogger logger) =>
-        UnprotectSecret(protectedData, isProtected, logger, DefaultBackend);
+        UnprotectSecret(protectedData, isProtected, logger, TestBackendOverride.Value ?? DefaultBackend);
+
+    /// <summary>
+    /// Verifies that local secret protection can encrypt and decrypt before provisioning credentials in Entra ID.
+    /// </summary>
+    public static void EnsureProtectionReady(ILogger logger) =>
+        EnsureProtectionReady(logger, TestBackendOverride.Value ?? DefaultBackend);
+
+    internal static void EnsureProtectionReady(ILogger logger, ISecretProtectionBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(backend);
+
+        const string probe = "a365-protection-preflight";
+        var protectedProbe = ProtectSecret(probe, logger, backend);
+        var roundTripped = UnprotectSecret(protectedProbe, isProtected: true, logger, backend);
+        if (!string.Equals(roundTripped, probe, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "Secret protection pre-flight verification failed: encrypted probe could not be decrypted.");
+        }
+    }
 
     /// <summary>
     /// Indicates whether secret protection is available on the current platform.
@@ -296,17 +335,49 @@ public static class SecretProtectionHelper
             }
             else
             {
-                var generatedKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
-                var generatedBase64 = Convert.ToBase64String(generatedKey);
-                if (backend.TryWriteOsKeyringKey(KeyringServiceName, KeyringAccountName, generatedBase64, logger))
-                {
-                    TryWriteKeyringMarker(backend, logger);
-                    logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
-                    return (osScheme, generatedKey);
-                }
+                // Serialize first-time keyring provisioning across concurrent processes so two runs cannot overwrite each other's key.
+                using var keyringLock = TryAcquireKeyringProvisioningLock(backend, logger);
 
-                CryptographicOperations.ZeroMemory(generatedKey);
-                logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
+                var reReadResult = backend.ReadOsKeyringKey(KeyringServiceName, KeyringAccountName, logger);
+                if (reReadResult.Status == KeyringReadStatus.Found)
+                {
+                    if (TryDecodeKey(reReadResult.Value, out var winningKeyBytes))
+                    {
+                        TryWriteKeyringMarker(backend, logger);
+                        return (osScheme, winningKeyBytes);
+                    }
+
+                    logger.LogWarning(
+                        "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
+                        osScheme);
+                }
+                else if (reReadResult.Status == KeyringReadStatus.NotFound && !HasKeyringMarker(backend))
+                {
+                    var generatedKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
+                    var generatedBase64 = Convert.ToBase64String(generatedKey);
+                    if (backend.TryWriteOsKeyringKey(KeyringServiceName, KeyringAccountName, generatedBase64, logger))
+                    {
+                        TryWriteKeyringMarker(backend, logger);
+                        logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
+                        return (osScheme, generatedKey);
+                    }
+
+                    CryptographicOperations.ZeroMemory(generatedKey);
+                    logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
+                }
+                else if (reReadResult.Status == KeyringReadStatus.NotFound)
+                {
+                    logger.LogWarning(
+                        "OS credential store ({Scheme}) reported key not found after lock acquisition, and a keyring marker exists. " +
+                        "Falling back to owner-only AES-256-GCM key file without overwriting the OS credential store.",
+                        osScheme);
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "OS credential store ({Scheme}) returned an error during provisioning; using owner-only AES-256-GCM key file without modifying keyring.",
+                        osScheme);
+                }
             }
         }
         else
@@ -318,6 +389,28 @@ public static class SecretProtectionHelper
 
         var fileKey = ReadOrCreateFallbackFileKey(backend.GetFallbackKeyFilePath(), logger);
         return (SchemeAesGcm, fileKey);
+    }
+
+    private static FileStream? TryAcquireKeyringProvisioningLock(ISecretProtectionBackend backend, ILogger logger)
+    {
+        try
+        {
+            var fallbackPath = backend.GetFallbackKeyFilePath();
+            var dir = Path.GetDirectoryName(Path.GetFullPath(fallbackPath));
+            if (string.IsNullOrEmpty(dir))
+            {
+                return null;
+            }
+
+            FileSecurityHelper.EnsureRestrictedDirectory(dir, logger);
+            var lockPath = Path.Combine(dir, FallbackKeyLockFileName);
+            return AcquireExclusiveKeyLock(lockPath, logger);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            logger.LogDebug(ex, "Could not acquire keyring provisioning lock; proceeding cautiously.");
+            return null;
+        }
     }
 
     private static string? TryGetKeyringMarkerPath(ISecretProtectionBackend backend)
@@ -710,8 +803,16 @@ public static class SecretProtectionHelper
             return ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, scope: DataProtectionScope.CurrentUser);
         }
 
+        private bool IsRealOsKeyringDisabledForTests() =>
+            _processRunner is SystemProcessRunner && !string.IsNullOrWhiteSpace(TestFallbackKeyPathOverride.Value);
+
         public KeyringReadResult ReadOsKeyringKey(string serviceName, string accountName, ILogger logger)
         {
+            if (IsRealOsKeyringDisabledForTests())
+            {
+                return new KeyringReadResult(KeyringReadStatus.Error);
+            }
+
             if (!IsSafeKeyringToken(serviceName) || !IsSafeKeyringToken(accountName))
             {
                 return new KeyringReadResult(KeyringReadStatus.Error);
@@ -757,6 +858,11 @@ public static class SecretProtectionHelper
 
         public bool TryWriteOsKeyringKey(string serviceName, string accountName, string base64Key, ILogger logger)
         {
+            if (IsRealOsKeyringDisabledForTests())
+            {
+                return false;
+            }
+
             if (!IsSafeKeyringToken(serviceName) || !IsSafeKeyringToken(accountName) || !IsSafeKeyringToken(base64Key))
             {
                 return false;

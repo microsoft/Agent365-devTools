@@ -937,4 +937,340 @@ public sealed class PermissionsSubcommandIntegrityExitCodeTests : IDisposable
             AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
         }
     }
+
+    [Fact]
+    public async Task EvaluateAsync_FromNoBaseline_CustomOnlyThenMcpOnly_RecordsSectionsIndependentlyWithoutFalseExpansion()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        await File.WriteAllTextAsync(manifestPath, """
+            {
+              "mcpServers": [
+                {
+                  "mcpServerName": "mcp_MailTools",
+                  "scope": "McpServers.Mail.All"
+                }
+              ]
+            }
+            """);
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            DeploymentProjectPath = _tempDir,
+            PermissionBaseline = null
+        };
+
+        // Step 1: simulate 'a365 setup blueprint' (Custom-only evaluation from no baseline).
+        var customDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            config, configPath, manifestPath, scope: PermissionBaselineScope.Custom);
+        customDiff.IsFirstRun.Should().BeTrue(
+            because: "Custom-only evaluation with no prior baseline must record the custom baseline without error");
+        customDiff.CurrentSnapshot.KnownCustomPermissions.Should().NotBeNull(
+            because: "an evaluated custom section must be recorded even when empty");
+        customDiff.CurrentSnapshot.KnownMcpPermissions.Should().BeNull(
+            because: "an unevaluated MCP section must remain unrecorded rather than saved as an empty map");
+
+        // Round-trip through JSON with WhenWritingNull (matching ConfigService) to confirm null stays unrecorded.
+        var jsonOpts = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
+        var persistedBaseline = System.Text.Json.JsonSerializer.Deserialize<PermissionIntegrityBaseline>(
+            System.Text.Json.JsonSerializer.Serialize(customDiff.CurrentSnapshot, jsonOpts), jsonOpts);
+        config.PermissionBaseline = persistedBaseline;
+
+        // Step 2: simulate 'a365 setup permissions mcp' (MCP-only evaluation right after setup blueprint).
+        var mcpDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            config, configPath, manifestPath, scope: PermissionBaselineScope.Mcp);
+        mcpDiff.IsFirstRun.Should().BeTrue(
+            because: "first-ever MCP evaluation after a Custom-only baseline must treat MCP as first-run");
+        mcpDiff.HasUnexpectedPermissionExpansion.Should().BeFalse(
+            because: "initial MCP scopes including McpServersMetadata.Read.All must not be falsely flagged as unexpected expansion");
+        mcpDiff.CurrentSnapshot.KnownMcpPermissions.Should().NotBeNull();
+        mcpDiff.CurrentSnapshot.KnownCustomPermissions.Should().NotBeNull(
+            because: "previously recorded custom baseline must be preserved when MCP is recorded");
+
+        // Step 3: once MCP is recorded, adding a new MCP scope must trigger the expansion gate.
+        config.PermissionBaseline = mcpDiff.CurrentSnapshot;
+        await File.WriteAllTextAsync(manifestPath, """
+            {
+              "mcpServers": [
+                {
+                  "mcpServerName": "mcp_MailTools",
+                  "scope": "McpServers.Mail.All"
+                },
+                {
+                  "mcpServerName": "mcp_TeamsServer",
+                  "scope": "Tools.ListInvoke.All",
+                  "audience": "2cc60bb0-1024-48c8-95f0-1fce211a04d8"
+                }
+              ]
+            }
+            """);
+
+        var expandedMcpDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            config, configPath, manifestPath, scope: PermissionBaselineScope.Mcp);
+        expandedMcpDiff.IsFirstRun.Should().BeFalse(
+            because: "MCP baseline was recorded in Step 2");
+        expandedMcpDiff.HasUnexpectedPermissionExpansion.Should().BeTrue(
+            because: "a scope added after recording the MCP baseline must be flagged as unexpected expansion");
+        expandedMcpDiff.AddedMcpPermissions.Should().ContainSingle(c => c.Scope == "Tools.ListInvoke.All");
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_CustomRecordedOnly_ThenAllScopeWithCustomExpansion_DiffsCustomWithoutFalseMcpExpansion()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        await File.WriteAllTextAsync(manifestPath, """{"mcpServers":[{"mcpServerName":"mcp_MailTools","scope":"McpServers.Mail.All"}]}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            DeploymentProjectPath = _tempDir,
+            CustomBlueprintPermissions =
+            [
+                new CustomResourcePermission
+                {
+                    ResourceAppId = "00000003-0000-0000-c000-000000000000",
+                    Scopes = ["User.Read"]
+                }
+            ]
+        };
+
+        var customFirst = await PermissionIntegrityHelper.EvaluateAsync(
+            config, configPath, manifestPath, scope: PermissionBaselineScope.Custom);
+        config.PermissionBaseline = customFirst.CurrentSnapshot;
+
+        var expandedConfig = config.WithCustomBlueprintPermissions(
+        [
+            new CustomResourcePermission
+            {
+                ResourceAppId = "00000003-0000-0000-c000-000000000000",
+                Scopes = ["User.Read", "Directory.ReadWrite.All"]
+            }
+        ]);
+        expandedConfig.PermissionBaseline = config.PermissionBaseline;
+
+        var allDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            expandedConfig, configPath, manifestPath, scope: PermissionBaselineScope.All);
+
+        allDiff.IsFirstRun.Should().BeFalse(
+            because: "the custom section already has a recorded baseline");
+        allDiff.AddedCustomPermissions.Should().ContainSingle(c => c.Scope == "Directory.ReadWrite.All",
+            because: "custom expansion must still be caught when running full evaluation");
+        allDiff.AddedMcpPermissions.Should().BeEmpty(
+            because: "an unrecorded MCP section must record its initial snapshot without false expansion");
+        allDiff.CurrentSnapshot.KnownMcpPermissions.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task ConfigureMcpPermissionsAsync_WhenAdminConsentIsUnverified_LogsNextStepsAndReturnsFalse()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        await File.WriteAllTextAsync(manifestPath, """{"mcpServers":[{"mcpServerName":"mcp_MailTools","scope":"McpServers.Mail.All"}]}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            // Non-GUID blueprint ID causes PollAdminConsentAsync to return false immediately (unverified/timeout outcome).
+            AgentBlueprintId = "unverified-consent-bp",
+            AgentBlueprintServicePrincipalObjectId = "sp-blueprint-obj",
+            DeploymentProjectPath = _tempDir
+        };
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = """{"value":[]}""", StandardError = string.Empty }));
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+
+        var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
+        var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
+        BrowserHelper.OpenUrlOverrideForTests = (_, _) => { };
+        AdminConsentHelper.BypassConsentChecksForTests = false;
+        try
+        {
+            var result = await PermissionsSubcommand.ConfigureMcpPermissionsAsync(
+                configPath, logger, configService, executor, graphService, blueprintService,
+                config, iSetupAll: false, confirmationProvider: Substitute.For<IConfirmationProvider>());
+
+            result.Should().BeFalse(
+                because: "unverified browser consent (non-null adminConsentUrl) must return false so the CLI exits 1");
+            logger.Received().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("admin consent required", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+            logger.DidNotReceive().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("configured successfully", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+        }
+        finally
+        {
+            BrowserHelper.OpenUrlOverrideForTests = previousBrowser;
+            AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
+        }
+    }
+
+    [Fact]
+    public async Task ConfigureBotPermissionsAsync_WhenAdminConsentIsUnverified_LogsNextStepsAndReturnsFalse()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            AgentBlueprintId = "unverified-consent-bp",
+            AgentBlueprintServicePrincipalObjectId = "sp-blueprint-obj",
+            DeploymentProjectPath = _tempDir
+        };
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = """{"value":[]}""", StandardError = string.Empty }));
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+
+        var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
+        var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
+        BrowserHelper.OpenUrlOverrideForTests = (_, _) => { };
+        AdminConsentHelper.BypassConsentChecksForTests = false;
+        try
+        {
+            var result = await PermissionsSubcommand.ConfigureBotPermissionsAsync(
+                configPath, logger, configService, executor, config, graphService, blueprintService,
+                iSetupAll: false, confirmationProvider: Substitute.For<IConfirmationProvider>());
+
+            result.Should().BeFalse(
+                because: "unverified Bot API browser consent (non-null adminConsentUrl) must return false so the CLI exits 1");
+            logger.Received().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("admin consent required", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+            logger.DidNotReceive().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("configured successfully", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+        }
+        finally
+        {
+            BrowserHelper.OpenUrlOverrideForTests = previousBrowser;
+            AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
+        }
+    }
+
+    [Fact]
+    public async Task ConfigureCustomPermissionsAsync_WhenAdminConsentIsUnverified_LogsNextStepsAndReturnsFalse()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            AgentBlueprintId = "unverified-consent-bp",
+            AgentBlueprintServicePrincipalObjectId = "sp-blueprint-obj",
+            DeploymentProjectPath = _tempDir,
+            CustomBlueprintPermissions =
+            [
+                new CustomResourcePermission
+                {
+                    ResourceAppId = "00000003-0000-0000-c000-000000000000",
+                    ResourceName = "Microsoft Graph",
+                    Scopes = ["User.Read"]
+                }
+            ]
+        };
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = """{"value":[]}""", StandardError = string.Empty }));
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+
+        var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
+        var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
+        BrowserHelper.OpenUrlOverrideForTests = (_, _) => { };
+        AdminConsentHelper.BypassConsentChecksForTests = false;
+        try
+        {
+            var result = await PermissionsSubcommand.ConfigureCustomPermissionsAsync(
+                configPath, logger, configService, executor, graphService, blueprintService,
+                config, isSetupAll: false, confirmationProvider: Substitute.For<IConfirmationProvider>());
+
+            result.Should().BeFalse(
+                because: "unverified custom-permission browser consent (non-null adminConsentUrl) must return false so the CLI exits 1");
+            logger.Received().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("admin consent required", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+            logger.DidNotReceive().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("configured successfully", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
+        }
+        finally
+        {
+            BrowserHelper.OpenUrlOverrideForTests = previousBrowser;
+            AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
+        }
+    }
+
+    private static GraphApiService CreateUnverifiedAdminGraphService()
+    {
+        var graphService = Substitute.ForPartsOf<GraphApiService>();
+        graphService.GraphGetAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(_ => System.Text.Json.JsonDocument.Parse("{}"));
+        graphService.IsCurrentUserAdminAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(RoleCheckResult.HasRole);
+        graphService.IsCurrentUserAgentIdAdminAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(RoleCheckResult.HasRole);
+        graphService.LookupServicePrincipalByAppIdAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>())
+            .Returns("sp-resource-obj");
+        graphService.GetOauth2PermissionGrantsAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new List<(string resourceId, string scope, string consentType)>());
+        return graphService;
+    }
+
+    private static AgentBlueprintService CreateSucceedingBlueprintService(GraphApiService graphService)
+    {
+        var blueprintService = Substitute.ForPartsOf<AgentBlueprintService>(NullLogger<AgentBlueprintService>.Instance, graphService);
+        blueprintService.ListInheritablePermissionsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<CancellationToken>())
+            .Returns(new List<(string, bool, bool)>());
+        blueprintService.SetInheritablePermissionsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IEnumerable<string>>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>())
+            .Returns((true, false, (string?)null));
+        blueprintService.VerifyInheritablePermissionsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+                Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns((true, true, true, (string?)null));
+        return blueprintService;
+    }
 }

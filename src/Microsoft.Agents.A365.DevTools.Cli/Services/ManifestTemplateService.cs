@@ -119,7 +119,11 @@ public class ManifestTemplateService
 
         try
         {
-            FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            if (!Directory.Exists(workingDirectory))
+            {
+                FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            }
+
             var fullResourceName = $"{ResourcePrefix}{fileName}";
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(fullResourceName);
 
@@ -151,22 +155,32 @@ public class ManifestTemplateService
 
     /// <summary>
     /// Updates manifest files with agent-specific identifiers.
+    /// Returns false without modifying files when existing checksums fail verification and <paramref name="approveManifestChanges"/> is false.
     /// </summary>
     /// <param name="workingDirectory">Directory containing extracted templates</param>
     /// <param name="blueprintId">Agent blueprint ID to inject</param>
     /// <param name="agentDisplayName">Display name for the agent (optional)</param>
+    /// <param name="approveManifestChanges">True to allow re-baselining when existing checksums do not match</param>
     /// <returns>True if update succeeded</returns>
     public async Task<bool> UpdateManifestIdentifiersAsync(
         string workingDirectory,
         string blueprintId,
-        string? agentDisplayName = null)
+        string? agentDisplayName = null,
+        bool approveManifestChanges = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(blueprintId);
 
         try
         {
-            FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            if (!Directory.Exists(workingDirectory))
+            {
+                FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            }
+            else
+            {
+                FileSecurityHelper.WarnIfDirectoryWritableByOthers(workingDirectory, _logger);
+            }
 
             // Update manifest.json
             var manifestPath = Path.Combine(workingDirectory, "manifest.json");
@@ -180,7 +194,18 @@ public class ManifestTemplateService
                 workingDirectory, expectedBlueprintId: null, includePackageZip: false, logger: _logger);
             if (priorIntegrity.ChecksumsPresent && !priorIntegrity.IsValid)
             {
-                _logger.LogWarning("Existing manifest files were modified since the last CLI write: {Reason}", priorIntegrity.FailureReason);
+                if (!approveManifestChanges)
+                {
+                    _logger.LogError(
+                        "Manifest integrity verification failed before updating identifiers ({Reason}). " +
+                        "Approve the modified manifest files (for example via 'a365 publish --approve-manifest-changes') to re-baseline.",
+                        priorIntegrity.FailureReason);
+                    return false;
+                }
+
+                _logger.LogWarning(
+                    "Existing manifest files were modified since the last CLI write ({Reason}); re-baselining because changes were approved.",
+                    priorIntegrity.FailureReason);
             }
 
             var manifestText = await File.ReadAllTextAsync(manifestPath);

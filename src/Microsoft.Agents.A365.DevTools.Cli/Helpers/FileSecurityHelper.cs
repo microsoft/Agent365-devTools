@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -31,24 +33,65 @@ public static class FileSecurityHelper
 
     /// <summary>
     /// Creates <paramref name="directoryPath"/> if missing and restricts it to owner-only access (0700 on Unix, owner + SYSTEM ACL on Windows).
+    /// Rejects symbolic links and junctions before modifying permissions.
     /// </summary>
     public static void EnsureRestrictedDirectory(string directoryPath, ILogger? logger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
 
+        var fullPath = Path.GetFullPath(directoryPath);
+        if (IsSymbolicLinkOrJunction(fullPath))
+        {
+            throw new IOException($"Refusing to create or restrict directory '{fullPath}' because it is a symbolic link or junction.");
+        }
+
         if (OperatingSystem.IsWindows())
         {
-            TryCreateOrRestrictWindowsDirectory(directoryPath, logger);
+            TryCreateOrRestrictWindowsDirectory(fullPath, logger);
         }
         else
         {
-            if (!Directory.Exists(directoryPath))
+            if (!Directory.Exists(fullPath))
             {
-                Directory.CreateDirectory(directoryPath, OwnerOnlyDirectoryMode);
+                Directory.CreateDirectory(fullPath, OwnerOnlyDirectoryMode);
             }
 
-            TrySetUnixFileMode(directoryPath, OwnerOnlyDirectoryMode, logger);
+            TrySetUnixFileMode(fullPath, OwnerOnlyDirectoryMode, logger);
         }
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="path"/> is a symbolic link or junction (including dangling links).
+    /// </summary>
+    internal static bool IsSymbolicLinkOrJunction(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                return true;
+            }
+
+            if (new DirectoryInfo(path).LinkTarget is not null)
+            {
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -234,6 +277,12 @@ public static class FileSecurityHelper
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
+        if (IsSymbolicLinkOrJunction(path))
+        {
+            logger?.LogWarning("Refusing to modify permissions on symbolic link '{Path}'.", path);
+            return;
+        }
+
         if (!File.Exists(path))
         {
             return;
@@ -293,6 +342,27 @@ public static class FileSecurityHelper
     }
 
     /// <summary>
+    /// Checks whether <paramref name="directoryPath"/> grants write access to non-owner users and logs a warning if so.
+    /// </summary>
+    /// <returns>True when non-owner write permissions were detected; false otherwise.</returns>
+    public static bool WarnIfDirectoryWritableByOthers(string directoryPath, ILogger? logger = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+
+        if (!Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return CheckWindowsDirectoryWritableByOthers(directoryPath, logger);
+        }
+
+        return CheckUnixDirectoryWritableByOthers(directoryPath, logger);
+    }
+
+    /// <summary>
     /// Returns true when any group or other permission bit is set on a Unix mode.
     /// </summary>
     internal static bool IsUnixModeOverlyPermissive(UnixFileMode mode) =>
@@ -303,6 +373,19 @@ public static class FileSecurityHelper
     /// </summary>
     internal static bool IsUnixModeWritableByOthers(UnixFileMode mode) =>
         (mode & GroupOrOtherWriteMask) != UnixFileMode.None;
+
+    /// <summary>
+    /// Returns true when a Unix directory grants group or other write access without the sticky bit.
+    /// </summary>
+    internal static bool IsUnixDirectoryWritableByOthers(UnixFileMode mode) =>
+        (mode & GroupOrOtherWriteMask) != UnixFileMode.None &&
+        !mode.HasFlag(UnixFileMode.StickyBit);
+
+    /// <summary>
+    /// Returns true when a Unix file or directory owner UID differs from the current effective user.
+    /// </summary>
+    internal static bool IsUnexpectedUnixOwner(uint ownerUid, uint currentUid, bool allowRoot) =>
+        ownerUid != currentUid && (!allowRoot || ownerUid != 0);
 
     /// <summary>
     /// Formats a <see cref="UnixFileMode"/> as a 4-digit octal string (e.g. "0600").
@@ -405,24 +488,183 @@ public static class FileSecurityHelper
     }
 
     [UnsupportedOSPlatform("windows")]
-    private static bool CheckUnixWritableByOthers(string path, ILogger? logger)
+    [DllImport("libc", EntryPoint = "geteuid", SetLastError = false)]
+    private static extern uint GetUnixEffectiveUserId();
+
+    [UnsupportedOSPlatform("windows")]
+    private static uint? TryGetUnixOwnerUid(string fullPath)
     {
         try
         {
-            var mode = File.GetUnixFileMode(path);
-            if (!IsUnixModeWritableByOthers(mode))
+            var fileName = OperatingSystem.IsMacOS() ? "/usr/bin/stat" : "stat";
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            if (OperatingSystem.IsMacOS())
+            {
+                startInfo.ArgumentList.Add("-f");
+                startInfo.ArgumentList.Add("%u");
+            }
+            else
+            {
+                startInfo.ArgumentList.Add("-c");
+                startInfo.ArgumentList.Add("%u");
+            }
+            startInfo.ArgumentList.Add(fullPath);
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return null;
+            }
+
+            if (!process.WaitForExit(1500))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+                return null;
+            }
+
+            if (process.ExitCode != 0)
+            {
+                return null;
+            }
+
+            var output = process.StandardOutput.ReadToEnd().Trim();
+            return uint.TryParse(output, out var uid) ? uid : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static bool CheckUnixWritableByOthers(string path, ILogger? logger)
+    {
+        var issueFound = false;
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var mode = File.GetUnixFileMode(fullPath);
+            if (IsUnixModeWritableByOthers(mode))
+            {
+                logger?.LogWarning(
+                    "Permission definition file '{Path}' is writable by non-owner users ({Mode}). Restrict write access to the owner (chmod go-w).",
+                    path, FormatUnixModeOctal(mode));
+                issueFound = true;
+            }
+
+            var parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+            {
+                var parentMode = File.GetUnixFileMode(parentDir);
+                if (IsUnixDirectoryWritableByOthers(parentMode))
+                {
+                    logger?.LogWarning(
+                        "Parent directory '{Dir}' of '{Path}' is writable by non-owner users ({Mode}). Restrict directory write access (chmod go-w).",
+                        parentDir, path, FormatUnixModeOctal(parentMode));
+                    issueFound = true;
+                }
+            }
+
+            var currentUid = GetUnixEffectiveUserId();
+            var fileOwnerUid = TryGetUnixOwnerUid(fullPath);
+            if (fileOwnerUid.HasValue && IsUnexpectedUnixOwner(fileOwnerUid.Value, currentUid, allowRoot: false))
+            {
+                logger?.LogWarning(
+                    "Permission definition file '{Path}' is owned by UID {OwnerUid} rather than the current user (UID {CurrentUid}).",
+                    path, fileOwnerUid.Value, currentUid);
+                issueFound = true;
+            }
+
+            if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+            {
+                var parentOwnerUid = TryGetUnixOwnerUid(parentDir);
+                if (parentOwnerUid.HasValue && IsUnexpectedUnixOwner(parentOwnerUid.Value, currentUid, allowRoot: true))
+                {
+                    logger?.LogWarning(
+                        "Parent directory '{Dir}' of '{Path}' is owned by UID {OwnerUid} rather than the current user (UID {CurrentUid}).",
+                        parentDir, path, parentOwnerUid.Value, currentUid);
+                    issueFound = true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            logger?.LogDebug(ex, "Could not inspect Unix write permissions on '{Path}'", path);
+        }
+
+        return issueFound;
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static bool CheckUnixDirectoryWritableByOthers(string directoryPath, ILogger? logger)
+    {
+        var issueFound = false;
+        try
+        {
+            var fullPath = Path.GetFullPath(directoryPath);
+            var mode = File.GetUnixFileMode(fullPath);
+            if (IsUnixDirectoryWritableByOthers(mode))
+            {
+                logger?.LogWarning(
+                    "Directory '{Dir}' is writable by non-owner users ({Mode}). Restrict directory write access (chmod go-w).",
+                    directoryPath, FormatUnixModeOctal(mode));
+                issueFound = true;
+            }
+
+            var currentUid = GetUnixEffectiveUserId();
+            var ownerUid = TryGetUnixOwnerUid(fullPath);
+            if (ownerUid.HasValue && IsUnexpectedUnixOwner(ownerUid.Value, currentUid, allowRoot: true))
+            {
+                logger?.LogWarning(
+                    "Directory '{Dir}' is owned by UID {OwnerUid} rather than the current user (UID {CurrentUid}).",
+                    directoryPath, ownerUid.Value, currentUid);
+                issueFound = true;
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            logger?.LogDebug(ex, "Could not inspect Unix write permissions on directory '{Dir}'", directoryPath);
+        }
+
+        return issueFound;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool CheckWindowsDirectoryWritableByOthers(string directoryPath, ILogger? logger)
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var currentUserSid = identity.User;
+            if (currentUserSid is null)
+            {
+                return false;
+            }
+
+            var dirInfo = new DirectoryInfo(directoryPath);
+            var security = dirInfo.GetAccessControl(AccessControlSections.Access);
+            var unexpected = GetUnexpectedWindowsWritePrincipals(security, currentUserSid);
+            if (unexpected.Count == 0)
             {
                 return false;
             }
 
             logger?.LogWarning(
-                "Permission definition file '{Path}' is writable by non-owner users ({Mode}). Restrict write access to the owner (chmod go-w).",
-                path, FormatUnixModeOctal(mode));
+                "Directory '{Dir}' is writable by non-owner principals ({Principals}). Consider restricting NTFS write permissions.",
+                directoryPath, string.Join(", ", unexpected));
             return true;
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException or PrivilegeNotHeldException or InvalidOperationException)
         {
-            logger?.LogDebug(ex, "Could not inspect Unix write permissions on '{Path}'", path);
+            logger?.LogDebug(ex, "Could not inspect NTFS write permissions on directory '{Dir}'", directoryPath);
             return false;
         }
     }

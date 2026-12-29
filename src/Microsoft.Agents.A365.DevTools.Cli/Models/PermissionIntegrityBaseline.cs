@@ -12,6 +12,12 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Models;
 public sealed class PermissionIntegrityBaseline
 {
     /// <summary>
+    /// Tenant ID that this permission integrity baseline applies to.
+    /// </summary>
+    [JsonPropertyName("tenantId")]
+    public string? TenantId { get; set; }
+
+    /// <summary>
     /// SHA-256 hex digest of a365.config.json at the last recorded baseline.
     /// </summary>
     [JsonPropertyName("configFileSha256")]
@@ -25,15 +31,17 @@ public sealed class PermissionIntegrityBaseline
 
     /// <summary>
     /// Snapshot of custom blueprint permissions (resourceAppId to sorted scopes) from a365.config.json.
+    /// Null indicates the custom permissions section has not yet been baselined.
     /// </summary>
     [JsonPropertyName("knownCustomPermissions")]
-    public Dictionary<string, List<string>> KnownCustomPermissions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<string>>? KnownCustomPermissions { get; set; }
 
     /// <summary>
     /// Snapshot of MCP server permissions (audience resourceAppId to sorted scopes) from ToolingManifest.json.
+    /// Null indicates the MCP permissions section has not yet been baselined.
     /// </summary>
     [JsonPropertyName("knownMcpPermissions")]
-    public Dictionary<string, List<string>> KnownMcpPermissions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<string>>? KnownMcpPermissions { get; set; }
 
     /// <summary>
     /// UTC timestamp when this baseline was recorded.

@@ -354,7 +354,8 @@ public static class ArtifactIntegrityHelper
         string? expectedBlueprintId = null,
         bool includePackageZip = false,
         ILogger? logger = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool verifyFileChecksums = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(manifestDirectory);
 
@@ -397,6 +398,11 @@ public static class ArtifactIntegrityHelper
                     return result;
                 }
 
+                if (!verifyFileChecksums)
+                {
+                    continue;
+                }
+
                 if (!includePackageZip && string.Equals(fileName, "manifest.zip", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -420,6 +426,22 @@ public static class ArtifactIntegrityHelper
             {
                 result.IsValid = false;
             }
+        }
+
+        // Unconditionally require both manifest JSON files even if omitted from manifest.checksums.json or when no checksum file exists.
+        foreach (var requiredFile in RequiredManifestJsonFiles)
+        {
+            var requiredPath = Path.Combine(manifestDirectory, requiredFile);
+            if (!File.Exists(requiredPath) &&
+                !result.MissingFiles.Contains(requiredFile, StringComparer.OrdinalIgnoreCase))
+            {
+                result.MissingFiles.Add(requiredFile);
+            }
+        }
+
+        if (result.HasRequiredMissingFiles)
+        {
+            result.IsValid = false;
         }
 
         // Verify blueprint ID consistency across checksum metadata and manifest JSON files whenever a blueprint ID is known.
@@ -534,18 +556,25 @@ public static class ArtifactIntegrityHelper
     {
         if (fieldNode is null)
         {
+            result.BlueprintIdMismatch = true;
+            result.ExpectedBlueprintId ??= expectedBlueprintId;
+            result.ActualBlueprintId ??= "(missing)";
+            result.IsValid = false;
+            result.FailureReason ??=
+                $"Required blueprint ID field is missing or null in {fieldLabel}: expected '{expectedBlueprintId}'.";
             return;
         }
 
         var actual = fieldNode is JsonValue val && val.TryGetValue<string>(out var str) ? str : fieldNode.ToJsonString();
-        if (!string.Equals(actual, expectedBlueprintId, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(actual) ||
+            !string.Equals(actual, expectedBlueprintId, StringComparison.OrdinalIgnoreCase))
         {
             result.BlueprintIdMismatch = true;
             result.ExpectedBlueprintId ??= expectedBlueprintId;
-            result.ActualBlueprintId ??= actual;
+            result.ActualBlueprintId ??= string.IsNullOrWhiteSpace(actual) ? "(empty)" : actual;
             result.IsValid = false;
             result.FailureReason ??=
-                $"Blueprint ID mismatch in {fieldLabel}: expected '{expectedBlueprintId}', found '{actual}'.";
+                $"Blueprint ID mismatch in {fieldLabel}: expected '{expectedBlueprintId}', found '{result.ActualBlueprintId}'.";
         }
     }
 }

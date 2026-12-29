@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
-- Local configuration files, blueprint client secrets, manifest packages, and permission definitions are now protected across Windows, macOS, Linux, and WSL with owner-only permissions, cross-platform secret encryption, SHA-256 manifest verification, and fail-closed permission change detection (with `--approve-permission-changes` for non-interactive runs, and non-zero exit codes from `setup permissions` and `setup blueprint` when mandatory configuration fails or admin consent remains pending) (#493, #546).
+- Hardened local configuration, blueprint secrets, manifest packages, and permission definitions across Windows, macOS, Linux, and WSL with owner-only file permissions, OS-backed secret encryption, SHA-256 manifest verification, and explicit approval for permission or manifest changes (#493, #546).
 
 ## [3.0.0] - 2026-12-08
 

@@ -494,7 +494,11 @@ internal static class BlueprintSubcommand
                 approvePermissionChanges: approvePermissionChanges,
                 isBootstrap: !string.IsNullOrWhiteSpace(agentName)
                 );
-            if (!blueprintCreationResult.BlueprintCreated || blueprintCreationResult.CustomPermissionsFailed)
+            if (!blueprintCreationResult.BlueprintCreated ||
+                blueprintCreationResult.CustomPermissionsFailed ||
+                blueprintCreationResult.GraphInheritablePermissionsFailed ||
+                !blueprintCreationResult.GraphPermissionsConfigured ||
+                !string.IsNullOrWhiteSpace(blueprintCreationResult.AdminConsentUrl))
             {
                 context.ExitCode = 1;
             }
@@ -711,6 +715,16 @@ internal static class BlueprintSubcommand
         {
             generatedConfig["messagingEndpoint"] = derivedMessagingEndpoint;
             setupConfig.BotMessagingEndpoint = derivedMessagingEndpoint;
+        }
+
+        if (setupConfig.PermissionBaseline is not null && generatedConfig["permissionBaseline"] is null)
+        {
+            generatedConfig["permissionBaseline"] = JsonSerializer.SerializeToNode(
+                setupConfig.PermissionBaseline,
+                new JsonSerializerOptions
+                {
+                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+                });
         }
 
         await FileSecurityHelper.WriteAllTextRestrictedAsync(
@@ -2259,6 +2273,21 @@ internal static class BlueprintSubcommand
         using var clientSecretScope = logger.Indent();
         try
         {
+            // Verify local secret protection before mutating Entra via addPassword so key-store errors never orphan a credential.
+            try
+            {
+                SecretProtectionHelper.EnsureProtectionReady(logger);
+            }
+            catch (Exception preflightEx)
+            {
+                logger.LogError(
+                    preflightEx,
+                    "Local secret protection is unavailable ({Message}). Aborting client secret creation before modifying Entra ID.",
+                    preflightEx.Message);
+                logger.LogWarning("Verify local credential storage (HOME/XDG_CONFIG_HOME or OS credential store) and re-run 'a365 setup blueprint'.");
+                return false;
+            }
+
             // No pre-flight owner check: right after creation the owner edge hasn't replicated, so a
             // one-shot check false-negatives. addPassword below retries that lag; a genuine non-owner
             // surfaces as Authorization_RequestDenied in the catch, with guidance there.
@@ -2307,11 +2336,12 @@ internal static class BlueprintSubcommand
             // may not yet recognize the caller as owner when addPassword is called immediately after
             // creation). Do NOT retry on Authorization_RequestDenied (permanent permission failure).
             var retryHelper = new RetryHelper(logger);
-            var passwordResponse = await retryHelper.ExecuteWithRetryAsync(
-                async token => await httpClient.PostAsync(
-                    addPasswordUrl,
-                    new StringContent(secretBodyJson, System.Text.Encoding.UTF8, "application/json"),
-                    token),
+            using var passwordResponse = await retryHelper.ExecuteWithRetryAsync(
+                async token =>
+                {
+                    using var content = new StringContent(secretBodyJson, System.Text.Encoding.UTF8, "application/json");
+                    return await httpClient.PostAsync(addPasswordUrl, content, token);
+                },
                 async (response, token) =>
                 {
                     if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -2350,17 +2380,48 @@ internal static class BlueprintSubcommand
             }
 
             var secretText = secretTextNode.GetValue<string>(); // lgtm[cs/cleartext-storage-of-sensitive-information] - immediately protected by ProtectSecret below
-            var protectedSecret = Microsoft.Agents.A365.DevTools.Cli.Helpers.SecretProtectionHelper.ProtectSecret(secretText, logger);
+            var createdKeyId = passwordResult["keyId"]?.GetValue<string>();
 
-            var isProtected = !string.Equals(protectedSecret, secretText, StringComparison.Ordinal);
-            setupConfig.AgentBlueprintClientSecret = protectedSecret;
-            setupConfig.AgentBlueprintClientSecretProtected = isProtected;
+            string protectedSecret;
+            bool isProtected;
+            try
+            {
+                protectedSecret = SecretProtectionHelper.ProtectSecret(secretText, logger);
+                isProtected = !string.Equals(protectedSecret, secretText, StringComparison.Ordinal);
+                setupConfig.AgentBlueprintClientSecret = protectedSecret;
+                setupConfig.AgentBlueprintClientSecretProtected = isProtected;
 
-            // Save to the explicit path so the write always lands in the same file that the
-            // generatedConfig JsonObject write above targeted - prevents a path divergence on
-            // macOS where Environment.CurrentDirectory (getcwd, symlink-resolved) can differ
-            // from config.DirectoryName (unresolved) when a symlink is in the path.
-            await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+                // Save to the explicit path so the write always lands in the same file that the
+                // generatedConfig JsonObject write above targeted - prevents a path divergence on
+                // macOS where Environment.CurrentDirectory (getcwd, symlink-resolved) can differ
+                // from config.DirectoryName (unresolved) when a symlink is in the path.
+                await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+            }
+            catch (Exception persistEx)
+            {
+                // The credential already exists in Entra ID; display it once and surface recovery steps so it is not orphaned.
+                setupConfig.AgentBlueprintClientSecret = null;
+                setupConfig.AgentBlueprintClientSecretProtected = false;
+                try
+                {
+                    await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+                }
+                catch (Exception fallbackSaveEx)
+                {
+                    logger.LogDebug(fallbackSaveEx, "Could not save non-secret state after secret protection failure.");
+                }
+
+                logger.LogError(
+                    persistEx,
+                    "A client secret was created in Entra ID (Key ID: {KeyId}), but local secret protection or saving failed: {Message}",
+                    createdKeyId ?? "(unknown)",
+                    persistEx.Message);
+                Console.WriteLine($"        Blueprint client secret: {secretText}");
+                logger.LogWarning("Copy this secret now or delete credential '{KeyId}' in Entra ID so it is not left orphaned:", createdKeyId ?? "(unknown)");
+                logger.LogWarning("  https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Credentials/appId/{AppId}", blueprintAppId);
+                logger.LogWarning("After fixing local secret storage, store the secret or re-run 'a365 setup blueprint'.");
+                return false;
+            }
 
             logger.LogInformation("Client secret created successfully!");
             // Console.WriteLine bypasses the log formatter's indent scope (the secret is never written

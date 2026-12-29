@@ -695,6 +695,161 @@ public class SecretProtectionHelperTests
             because: "keyring tokens passed to OS credential tools must never contain whitespace, newlines, or command metacharacters");
     }
 
+    [Fact]
+    public void EnsureProtectionReady_WhenBackendWorks_SucceedsAndWhenBroken_ThrowsBeforeProvisioning()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-preflight-{Guid.NewGuid():N}");
+        var tempKeyPath = Path.Combine(tempDir, "secret.key");
+        try
+        {
+            var workingRunner = new FakeProcessRunner((_, _, _) => (-1, string.Empty, "unavailable"));
+            var workingBackend = new SecretProtectionHelper.PlatformSecretProtectionBackend(
+                workingRunner, SecretPlatform.Linux, tempKeyPath);
+
+            var okAct = () => SecretProtectionHelper.EnsureProtectionReady(_logger, workingBackend);
+            okAct.Should().NotThrow(
+                because: "pre-flight verification must succeed when local secret protection can encrypt and decrypt");
+
+            var failingBackend = new ThrowingSecretProtectionBackend();
+            var failAct = () => SecretProtectionHelper.EnsureProtectionReady(_logger, failingBackend);
+            failAct.Should().Throw<InvalidOperationException>(
+                because: "pre-flight verification must fail fast before calling addPassword when key storage is broken");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ProtectSecret_ConcurrentFirstTimeKeyringProvisioning_SerializesAndWritesKeyOnce()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-keyring-race-{Guid.NewGuid():N}");
+        var tempKeyPath = Path.Combine(tempDir, "secret.key");
+        try
+        {
+            string? storedKey = null;
+            int writeCount = 0;
+            var gate = new object();
+
+            var runner = new FakeProcessRunner((_, args, stdin) =>
+            {
+                if (args.Count > 0 && args[0] == "find-generic-password")
+                {
+                    lock (gate)
+                    {
+                        return storedKey is not null
+                            ? (0, storedKey, string.Empty)
+                            : (44, string.Empty, "not found");
+                    }
+                }
+
+                if (args.Count == 1 && args[0] == "-i")
+                {
+                    // Delay inside write to maximize contention if locking were missing.
+                    Thread.Sleep(50);
+                    var tokenPrefix = " -w ";
+                    var idx = stdin!.IndexOf(tokenPrefix, StringComparison.Ordinal);
+                    var key = stdin[(idx + tokenPrefix.Length)..].Trim();
+                    lock (gate)
+                    {
+                        Interlocked.Increment(ref writeCount);
+                        storedKey = key;
+                    }
+                    return (0, string.Empty, string.Empty);
+                }
+
+                return (-1, string.Empty, "unexpected");
+            });
+
+            var backend = new SecretProtectionHelper.PlatformSecretProtectionBackend(
+                runner, SecretPlatform.MacOS, tempKeyPath);
+
+            using var barrier = new Barrier(6);
+            var tasks = Enumerable.Range(0, 6)
+                .Select(i => Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    return SecretProtectionHelper.ProtectSecret($"concurrent-keyring-secret-{i}", _logger, backend);
+                }))
+                .ToArray();
+
+            var ciphertexts = await Task.WhenAll(tasks);
+
+            writeCount.Should().Be(1,
+                because: "cross-process locking and post-lock keyring re-read must ensure only one process provisions the keyring key");
+            for (var i = 0; i < ciphertexts.Length; i++)
+            {
+                ciphertexts[i].Should().StartWith("enc:v1:keychain:");
+                SecretProtectionHelper.UnprotectSecret(ciphertexts[i], isProtected: true, _logger, backend)
+                    .Should().Be($"concurrent-keyring-secret-{i}",
+                        because: "every concurrent process must encrypt with the single provisioned keyring key");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void UseTestFallbackKeyPath_KeepsInjectedFakeRunnerWorkingWhileIsolatingDefaultBackend()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-test-iso-{Guid.NewGuid():N}");
+        var tempKeyPath = Path.Combine(tempDir, "secret.key");
+        try
+        {
+            using var _ = SecretProtectionHelper.UseTestFallbackKeyPath(tempKeyPath);
+
+            // Default backend must round-trip cleanly without touching real OS keyrings.
+            var protectedByDefault = SecretProtectionHelper.ProtectSecret("IsolatedTestSecret", _logger);
+            SecretProtectionHelper.UnprotectSecret(protectedByDefault, isProtected: true, _logger)
+                .Should().Be("IsolatedTestSecret");
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                protectedByDefault.Should().StartWith("enc:v1:aesgcm:",
+                    because: "UseTestFallbackKeyPath must disable real OS keyring processes on non-Windows hosts");
+            }
+
+            // Explicitly injected fake IProcessRunner must still execute when UseTestFallbackKeyPath is active.
+            string? fakeKey = null;
+            var fakeRunner = new FakeProcessRunner((_, args, stdin) =>
+            {
+                if (args.Count > 0 && args[0] == "lookup")
+                    return fakeKey is not null ? (0, fakeKey, string.Empty) : (1, string.Empty, string.Empty);
+                if (args.Count > 0 && args[0] == "store")
+                {
+                    fakeKey = stdin!.Trim();
+                    return (0, string.Empty, string.Empty);
+                }
+                return (-1, string.Empty, string.Empty);
+            });
+
+            var fakeBackend = new SecretProtectionHelper.PlatformSecretProtectionBackend(
+                fakeRunner, SecretPlatform.Linux, tempKeyPath);
+            var protectedByFake = SecretProtectionHelper.ProtectSecret("FakeRunnerSecret", _logger, fakeBackend);
+            protectedByFake.Should().StartWith("enc:v1:secretservice:",
+                because: "explicitly injected fake process runners must remain active inside test fallback scopes");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private sealed class ThrowingSecretProtectionBackend : ISecretProtectionBackend
+    {
+        public SecretPlatform Platform => SecretPlatform.Windows;
+        public byte[] ProtectDpapi(byte[] plaintextBytes) => throw new InvalidOperationException("Simulated key store failure");
+        public byte[] UnprotectDpapi(byte[] protectedBytes) => throw new InvalidOperationException("Simulated key store failure");
+        public KeyringReadResult ReadOsKeyringKey(string serviceName, string accountName, ILogger logger) => new(KeyringReadStatus.Error);
+        public bool TryWriteOsKeyringKey(string serviceName, string accountName, string base64Key, ILogger logger) => false;
+        public string GetFallbackKeyFilePath() => throw new InvalidOperationException("Simulated key directory failure");
+    }
+
     private static bool IsBase64String(string value)
     {
         if (string.IsNullOrEmpty(value))

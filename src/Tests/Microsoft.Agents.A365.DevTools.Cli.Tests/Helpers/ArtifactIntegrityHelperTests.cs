@@ -148,4 +148,95 @@ public sealed class ArtifactIntegrityHelperTests : IDisposable
         _service.EnsureTemplateFile(_tempDir, "..\\escaped.json").Should().BeFalse(
             because: "EnsureTemplateFile must reject path traversal attempts");
     }
+
+    [Theory]
+    [InlineData("""{"name":{"short":"Agent"}}""", """{"agentIdentityBlueprintId":"11111111-2222-3333-4444-555555555555"}""")]
+    [InlineData("""{"id":null}""", """{"agentIdentityBlueprintId":"11111111-2222-3333-4444-555555555555"}""")]
+    [InlineData("""{"id":""}""", """{"agentIdentityBlueprintId":"11111111-2222-3333-4444-555555555555"}""")]
+    [InlineData("""{"id":"11111111-2222-3333-4444-555555555555"}""", """{"schemaVersion":"0.1.0-preview"}""")]
+    [InlineData("""{"id":"11111111-2222-3333-4444-555555555555"}""", """{"agentIdentityBlueprintId":null}""")]
+    [InlineData("""{"id":"11111111-2222-3333-4444-555555555555"}""", """{"agentIdentityBlueprintId":""}""")]
+    public async Task VerifyManifestIntegrityAsync_WhenRequiredBlueprintIdMissingOrNull_ReportsBlueprintIdMismatch(
+        string manifestJson,
+        string templateManifestJson)
+    {
+        const string expectedBlueprintId = "11111111-2222-3333-4444-555555555555";
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "manifest.json"), manifestJson);
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "agenticUserTemplateManifest.json"), templateManifestJson);
+
+        var integrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            _tempDir, expectedBlueprintId: expectedBlueprintId);
+
+        integrity.IsValid.Should().BeFalse(
+            because: "removing, nulling, or emptying a required blueprint binding field must fail manifest verification");
+        integrity.BlueprintIdMismatch.Should().BeTrue(
+            because: "missing or null required blueprint IDs must be flagged explicitly as a blueprint binding failure");
+    }
+
+    [Fact]
+    public async Task VerifyManifestIntegrityAsync_UnconditionallyRequiresBothManifestJsonFiles()
+    {
+        // Case 1: no manifest.checksums.json exists, and agenticUserTemplateManifest.json is missing.
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "manifest.json"),
+            """{"id":"11111111-2222-3333-4444-555555555555"}""");
+
+        var noChecksumsResult = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            _tempDir, expectedBlueprintId: "11111111-2222-3333-4444-555555555555");
+
+        noChecksumsResult.HasRequiredMissingFiles.Should().BeTrue(
+            because: "both manifest.json and agenticUserTemplateManifest.json are unconditionally required even without manifest.checksums.json");
+        noChecksumsResult.MissingFiles.Should().Contain("agenticUserTemplateManifest.json");
+        noChecksumsResult.IsValid.Should().BeFalse();
+
+        // Case 2: manifest.checksums.json exists but omits manifest.json, and manifest.json is deleted.
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "agenticUserTemplateManifest.json"),
+            """{"agentIdentityBlueprintId":"11111111-2222-3333-4444-555555555555"}""");
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "color.png"), "icon");
+        await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
+            _tempDir, "11111111-2222-3333-4444-555555555555", ["color.png"]);
+        File.Delete(Path.Combine(_tempDir, "manifest.json"));
+
+        var omittedFromChecksumsResult = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            _tempDir, expectedBlueprintId: "11111111-2222-3333-4444-555555555555");
+
+        omittedFromChecksumsResult.HasRequiredMissingFiles.Should().BeTrue(
+            because: "a missing required manifest JSON must be detected even if absent from manifest.checksums.json");
+        omittedFromChecksumsResult.MissingFiles.Should().Contain("manifest.json");
+        omittedFromChecksumsResult.IsValid.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task UpdateManifestIdentifiersAsync_WhenExistingChecksumsFail_AbortsUnlessExplicitlyApproved()
+    {
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+        (await _service.UpdateManifestIdentifiersAsync(_tempDir, blueprintId)).Should().BeTrue();
+
+        var manifestPath = Path.Combine(_tempDir, "manifest.json");
+        var checksumPath = Path.Combine(_tempDir, ArtifactIntegrityHelper.ChecksumFileName);
+        var originalChecksumJson = await File.ReadAllTextAsync(checksumPath);
+        var modifiedManifest = (await File.ReadAllTextAsync(manifestPath)).Replace("Your Agent Name", "Modified Agent");
+        await File.WriteAllTextAsync(manifestPath, modifiedManifest);
+
+        // Unapproved update must fail closed without touching files or checksums.
+        var unapproved = await _service.UpdateManifestIdentifiersAsync(_tempDir, "99999999-9999-9999-9999-999999999999");
+
+        unapproved.Should().BeFalse(
+            because: "UpdateManifestIdentifiersAsync must fail closed when existing checksums do not match and re-baselining is not approved");
+        (await File.ReadAllTextAsync(manifestPath)).Should().Be(modifiedManifest,
+            because: "a rejected update must not overwrite manifest.json");
+        (await File.ReadAllTextAsync(checksumPath)).Should().Be(originalChecksumJson,
+            because: "a rejected update must not overwrite manifest.checksums.json");
+
+        // Explicitly approved update re-baselines cleanly.
+        var approved = await _service.UpdateManifestIdentifiersAsync(
+            _tempDir, blueprintId, approveManifestChanges: true);
+
+        approved.Should().BeTrue(
+            because: "explicitly approving modified manifest files must allow updating identifiers and re-baselining checksums");
+        var reVerified = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, blueprintId);
+        reVerified.IsValid.Should().BeTrue();
+    }
 }

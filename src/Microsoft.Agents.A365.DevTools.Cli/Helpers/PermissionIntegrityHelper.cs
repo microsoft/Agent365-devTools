@@ -378,6 +378,7 @@ public static class PermissionIntegrityHelper
 
         var snapshot = new PermissionIntegrityBaseline
         {
+            TenantId = !string.IsNullOrWhiteSpace(config.TenantId) ? config.TenantId : baseline?.TenantId,
             ConfigFileSha256 = evaluateCustom
                 ? (!string.IsNullOrWhiteSpace(configPath) && File.Exists(configPath)
                     ? ArtifactIntegrityHelper.ComputeFileSha256(configPath)
@@ -404,28 +405,34 @@ public static class PermissionIntegrityHelper
             CurrentSnapshot = snapshot
         };
 
-        if (baseline is null)
+        // Track first-run independently per section so evaluating one section does not falsely flag the other as expanded.
+        var customBaselineRecorded = baseline?.KnownCustomPermissions is not null;
+        var mcpBaselineRecorded = baseline?.KnownMcpPermissions is not null;
+        var evaluatedCustomHasBaseline = evaluateCustom && customBaselineRecorded;
+        var evaluatedMcpHasBaseline = evaluateMcp && mcpBaselineRecorded;
+
+        if (baseline is null || ((evaluateCustom || evaluateMcp) && !evaluatedCustomHasBaseline && !evaluatedMcpHasBaseline))
         {
             diff.IsFirstRun = true;
             return diff;
         }
 
-        if (evaluateCustom)
+        if (evaluatedCustomHasBaseline)
         {
             diff.ConfigFileHashChanged = HasHashChanged(baseline.ConfigFileSha256, snapshot.ConfigFileSha256);
             ComputePermissionDiff(
                 baseline.KnownCustomPermissions,
-                snapshot.KnownCustomPermissions,
+                snapshot.KnownCustomPermissions!,
                 diff.AddedCustomPermissions,
                 diff.RemovedCustomPermissions);
         }
 
-        if (evaluateMcp)
+        if (evaluatedMcpHasBaseline)
         {
             diff.ToolingManifestHashChanged = HasHashChanged(baseline.ToolingManifestSha256, snapshot.ToolingManifestSha256);
             ComputePermissionDiff(
                 baseline.KnownMcpPermissions,
-                snapshot.KnownMcpPermissions,
+                snapshot.KnownMcpPermissions!,
                 diff.AddedMcpPermissions,
                 diff.RemovedMcpPermissions);
         }
@@ -433,13 +440,14 @@ public static class PermissionIntegrityHelper
         return diff;
     }
 
-    private static Dictionary<string, List<string>> ClonePermissionMap(Dictionary<string, List<string>>? source)
+    private static Dictionary<string, List<string>>? ClonePermissionMap(Dictionary<string, List<string>>? source)
     {
-        var copy = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         if (source is null)
         {
-            return copy;
+            return null;
         }
+
+        var copy = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var (resourceId, scopes) in source)
         {
@@ -517,13 +525,19 @@ public static class PermissionIntegrityHelper
         if (diff.IsFirstRun)
         {
             logger?.LogInformation("Recording initial permission integrity baseline for a365.config.json and ToolingManifest.json.");
-            foreach (var (resourceId, scopes) in diff.CurrentSnapshot.KnownCustomPermissions)
+            if (diff.CurrentSnapshot.KnownCustomPermissions is not null)
             {
-                logger?.LogInformation("  Baseline [a365.config.json] {ResourceAppId}: {Scopes}", resourceId, string.Join(", ", scopes));
+                foreach (var (resourceId, scopes) in diff.CurrentSnapshot.KnownCustomPermissions)
+                {
+                    logger?.LogInformation("  Baseline [a365.config.json] {ResourceAppId}: {Scopes}", resourceId, string.Join(", ", scopes));
+                }
             }
-            foreach (var (resourceId, scopes) in diff.CurrentSnapshot.KnownMcpPermissions)
+            if (diff.CurrentSnapshot.KnownMcpPermissions is not null)
             {
-                logger?.LogInformation("  Baseline [ToolingManifest.json] {ResourceAppId}: {Scopes}", resourceId, string.Join(", ", scopes));
+                foreach (var (resourceId, scopes) in diff.CurrentSnapshot.KnownMcpPermissions)
+                {
+                    logger?.LogInformation("  Baseline [ToolingManifest.json] {ResourceAppId}: {Scopes}", resourceId, string.Join(", ", scopes));
+                }
             }
             return true;
         }

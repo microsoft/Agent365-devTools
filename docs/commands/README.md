@@ -47,6 +47,12 @@ The `deploy`, `create-instance`, `config`, `setup infrastructure`, and `setup ad
 
 CLI v3 requires .NET 10 or later. See the [README](../../README.md#install-or-update-the-cli) to install the latest stable release or opt in to a preview.
 
+## Security and non-interactive automation notes
+
+- **Permission and manifest change approval**: `a365 setup all`, `a365 setup blueprint`, and `a365 setup permissions` (`mcp` and `custom`) detect newly added scopes against the recorded baseline in `a365.generated.config.json` and fail closed in non-interactive runs unless `--approve-permission-changes` is passed. Likewise, `a365 publish` verifies `manifest.checksums.json` and requires interactive confirmation or `--approve-manifest-changes` in non-interactive runs when manifest files were modified since the last publish.
+- **Exit codes on pending consent**: `a365 setup blueprint` and `a365 setup permissions` (`mcp`, `bot`, `custom`) return exit code `1` whenever mandatory inheritable permissions fail or tenant-wide admin consent remains pending or unverified.
+- **Cross-platform secret storage**: Blueprint client secrets in `a365.generated.config.json` are encrypted using DPAPI (`CurrentUser`) on Windows, Keychain on macOS, and Secret Service (`secret-tool`) with an owner-only AES-256-GCM key-file fallback (`~/.config/a365/secret.key` or `$XDG_CONFIG_HOME/a365/secret.key`) on Linux and WSL.
+
 ## Documentation policy
 
 As new Agent CLI commands are developed you may find documentation about these commands in this folder. These temporary artifacts support the workflow for developers creating features. After the feature ships, docs must be created or updated on learn.microsoft.com and the documentation in this folder should be deleted.

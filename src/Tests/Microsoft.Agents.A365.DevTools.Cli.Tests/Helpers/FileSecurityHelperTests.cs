@@ -230,4 +230,101 @@ public sealed class FileSecurityHelperTests : IDisposable
         FileSecurityHelper.WarnIfOverlyPermissive(manifestPath, _logger).Should().BeFalse(
             because: "ToolingManifest.json written by the CLI must use owner-only permissions");
     }
+
+    [Fact]
+    public void EnsureRestrictedDirectory_WhenPathIsSymbolicLinkOrJunction_ThrowsIOException()
+    {
+        var targetDir = Path.Combine(_tempDir, "real-target");
+        Directory.CreateDirectory(targetDir);
+        var linkPath = Path.Combine(_tempDir, "link-dir");
+
+        bool linkCreated = false;
+        if (OperatingSystem.IsWindows())
+        {
+            // Directory junctions work without elevated privileges on Windows.
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetDir}\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            });
+            proc?.WaitForExit(5000);
+            linkCreated = proc is { ExitCode: 0 } && Directory.Exists(linkPath);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(linkPath, targetDir);
+            linkCreated = true;
+        }
+
+        linkCreated.Should().BeTrue(because: "test must create a real symlink or directory junction");
+
+        try
+        {
+            var act = () => FileSecurityHelper.EnsureRestrictedDirectory(linkPath, _logger);
+            act.Should().Throw<IOException>(
+                because: "EnsureRestrictedDirectory must reject symbolic links and junctions before changing permissions");
+        }
+        finally
+        {
+            if (Directory.Exists(linkPath))
+            {
+                Directory.Delete(linkPath, recursive: false);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, false)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute, false)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupWrite, true)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherWrite, true)]
+    [InlineData(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherWrite | UnixFileMode.StickyBit, false)]
+    public void IsUnixDirectoryWritableByOthers_EvaluatesWriteAndStickyBits(UnixFileMode mode, bool expected)
+    {
+        FileSecurityHelper.IsUnixDirectoryWritableByOthers(mode).Should().Be(expected,
+            because: "non-sticky group/other writable parent directories allow other users to unlink and replace owner-only files");
+    }
+
+    [Theory]
+    [InlineData(1000u, 1000u, false, false)]
+    [InlineData(1001u, 1000u, false, true)]
+    [InlineData(0u, 1000u, false, true)]
+    [InlineData(0u, 1000u, true, false)]
+    [InlineData(1001u, 1000u, true, true)]
+    public void IsUnexpectedUnixOwner_EvaluatesOwnerOwnershipAccurately(
+        uint ownerUid,
+        uint currentUid,
+        bool allowRoot,
+        bool expected)
+    {
+        FileSecurityHelper.IsUnexpectedUnixOwner(ownerUid, currentUid, allowRoot).Should().Be(expected,
+            because: "files or directories owned by another non-root user can be tampered with outside the current user's control");
+    }
+
+    [Fact]
+    public void WarnIfWritableByOthers_OnUnix_DetectsNonOwnerWritableParentDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var sharedParent = Path.Combine(_tempDir, "shared-parent");
+        Directory.CreateDirectory(sharedParent);
+        File.SetUnixFileMode(
+            sharedParent,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+
+        var configPath = Path.Combine(sharedParent, "a365.config.json");
+        File.WriteAllText(configPath, "{}");
+        File.SetUnixFileMode(configPath, FileSecurityHelper.OwnerOnlyFileMode);
+
+        FileSecurityHelper.WarnIfWritableByOthers(configPath, _logger).Should().BeTrue(
+            because: "even an 0600 file inside a non-sticky group/world-writable directory can be replaced by another local user");
+    }
 }
