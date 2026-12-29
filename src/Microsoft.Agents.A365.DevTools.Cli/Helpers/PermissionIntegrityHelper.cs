@@ -482,6 +482,15 @@ public static class PermissionIntegrityHelper
         ArgumentNullException.ThrowIfNull(config);
 
         var baseline = config.PermissionBaseline;
+        if (baseline is not null &&
+            !string.IsNullOrWhiteSpace(baseline.TenantId) &&
+            !string.IsNullOrWhiteSpace(config.TenantId) &&
+            !string.Equals(baseline.TenantId, config.TenantId, StringComparison.OrdinalIgnoreCase))
+        {
+            // Never reuse or carry forward a saved baseline from a different tenant.
+            baseline = null;
+        }
+
         var evaluateCustom = scope.HasFlag(PermissionBaselineScope.Custom);
         var evaluateMcp = scope.HasFlag(PermissionBaselineScope.Mcp);
         var effectiveAtgAppId = resolvedAtgAppId ?? ConfigConstants.GetAgent365ToolsResourceAppId(config.Environment);

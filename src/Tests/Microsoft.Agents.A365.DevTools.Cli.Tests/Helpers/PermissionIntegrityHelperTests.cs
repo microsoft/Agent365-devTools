@@ -1460,4 +1460,49 @@ public sealed class PermissionsSubcommandIntegrityExitCodeTests : IDisposable
         specs.Should().NotContain(s => string.Equals(s.ResourceAppId, rogueAudience, StringComparison.OrdinalIgnoreCase),
             because: "unapproved scopes written to ToolingManifest.json during the confirmation prompt must not reach Graph");
     }
+
+    [Fact]
+    public async Task EvaluateAsync_WhenSavedBaselineBelongsToDifferentTenant_TreatsAsFirstRunAndDoesNotCarryForward()
+    {
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        await File.WriteAllTextAsync(configPath, "{}");
+
+        const string oldTenantId = "11111111-1111-1111-1111-111111111111";
+        const string newTenantId = "22222222-2222-2222-2222-222222222222";
+        const string oldCustomResource = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        var config = new Agent365Config
+        {
+            TenantId = newTenantId,
+            PermissionBaseline = new PermissionIntegrityBaseline
+            {
+                TenantId = oldTenantId,
+                ConfigFileSha256 = "old-tenant-hash",
+                KnownCustomPermissions = new Dictionary<string, List<string>>
+                {
+                    [oldCustomResource] = ["OldTenant.Read"]
+                },
+                KnownMcpPermissions = new Dictionary<string, List<string>>
+                {
+                    ["ea9ffc3e-8a23-4a7d-836d-234d7c7565c1"] = ["McpServersMetadata.Read.All"]
+                }
+            }
+        };
+
+        var diff = await PermissionIntegrityHelper.EvaluateAsync(
+            config,
+            configPath,
+            toolingManifestPath: null,
+            scope: PermissionBaselineScope.Mcp);
+
+        diff.IsFirstRun.Should().BeTrue(
+            because: "a saved baseline from a different tenant must be treated as absent for the new tenant");
+        diff.HasUnexpectedPermissionExpansion.Should().BeFalse(
+            because: "the new tenant's first run must not be falsely flagged against another tenant's baseline");
+        diff.CurrentSnapshot.TenantId.Should().Be(newTenantId);
+        diff.CurrentSnapshot.KnownCustomPermissions.Should().BeNull(
+            because: "unrelated custom permission sections from another tenant must not be carried forward under the new tenant ID");
+        diff.CurrentSnapshot.ConfigFileSha256.Should().BeNull(
+            because: "config file hashes from another tenant must not be carried forward");
+    }
 }
