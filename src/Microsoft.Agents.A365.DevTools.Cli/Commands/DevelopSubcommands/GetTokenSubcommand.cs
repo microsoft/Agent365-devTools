@@ -413,6 +413,8 @@ internal static class GetTokenSubcommand
         var serverNamesByAudience = await ManifestHelper.GetServerNamesByAudienceAsync(manifestPath, resolvedAtgAppId: tokenAtgAppId);
 
         var tokenResults = new List<McpServerTokenResult>();
+        // Reset the device-code session at most once per batch when --force-refresh is set across multiple audiences.
+        using var deviceCodeBatch = authService.BeginDeviceCodeBatchScope();
         try
         {
             foreach (var kvp in scopesByAudience)

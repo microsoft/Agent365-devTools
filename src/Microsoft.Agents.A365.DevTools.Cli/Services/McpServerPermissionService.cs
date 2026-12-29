@@ -56,6 +56,9 @@ public class McpServerPermissionService
 
         var displayName = McpConstants.BuildByoAppDisplayName(serverName);
 
+        // Resolving an explicit MCP server for grant-agents-access is steady-state permission management.
+        using var steadyStateScope = _graphApiService.BeginSteadyStateLookupScope();
+
         var lookup = await _graphApiService.TryFindApplicationAppIdsByDisplayNameForAgentAccessAsync(
             tenantId, displayName, ct, UseDeviceCodeAuthentication);
         var appIds = lookup.AppIds;

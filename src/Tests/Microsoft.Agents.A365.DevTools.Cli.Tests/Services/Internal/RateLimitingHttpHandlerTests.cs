@@ -9,6 +9,7 @@ using System.Text;
 using Azure.Core;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
@@ -480,7 +481,7 @@ public class RateLimitingHttpHandlerTests
     }
 
     [Fact]
-    public async Task SendAsync_WhenRetryAfterExceedsMaxRetryAfterDelay_PreservesFullServerCooldownForSubsequentRequests()
+    public async Task SendAsync_WhenRetryAfterExceedsMaxRetryAfterDelay_FailsFastDuringLongCooldownThenLogsAndWaitsWhenWithinBound()
     {
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
         var client2Delays = new List<TimeSpan>();
@@ -490,6 +491,8 @@ public class RateLimitingHttpHandlerTests
             clock.Advance(delay);
             return Task.CompletedTask;
         }
+
+        var client2Logger = Substitute.For<ILogger>();
 
         using var sharedLimiter = new ClientHttpRateLimiter(
             new HttpRateLimiterOptions { MaxServerCooldown = TimeSpan.FromMinutes(15) },
@@ -512,7 +515,7 @@ public class RateLimitingHttpHandlerTests
         using var handler2 = new RateLimitingHttpHandler(
             inner2, sharedLimiter, ownsLimiter: false,
             options: new RateLimitingHttpHandlerOptions { MaxRetryAfterDelay = TimeSpan.FromSeconds(30) },
-            timeProvider: clock, delayAsync: FakeDelay);
+            timeProvider: clock, delayAsync: FakeDelay, logger: client2Logger);
 
         using var client1 = new HttpClient(handler1, disposeHandler: false);
         using var client2 = new HttpClient(handler2, disposeHandler: false);
@@ -522,10 +525,256 @@ public class RateLimitingHttpHandlerTests
             because: "Retry-After (120s) exceeds MaxRetryAfterDelay (30s) so client1 must return immediately without retrying early");
         client2Delays.Should().BeEmpty();
 
+        // At t=0 (120s remaining > 30s MaxRetryAfterDelay), client2 must fail fast instead of silently hanging for 2 minutes.
+        var failFastAct = () => client2.GetAsync("https://graph.microsoft.com/v1.0/servicePrincipals");
+        var ex = (await failFastAct.Should().ThrowAsync<RateLimitExceededException>(
+            because: "remaining host cooldown (120s) exceeding MaxRetryAfterDelay (30s) must fail fast with an actionable error instead of hanging silently")).Which;
+        ex.Host.Should().Be("graph.microsoft.com",
+            because: "the fail-fast exception must identify the rate-limited host");
+        ex.RetryAfter.Should().Be(TimeSpan.FromSeconds(120),
+            because: "the full 120s server Retry-After cooldown must be preserved rather than clamped to 30s");
+        ex.IssueDescription.Should().Contain("graph.microsoft.com").And.Contain("120s",
+            because: "the user-facing message must name the host and remaining cooldown seconds");
+        client2Delays.Should().BeEmpty(
+            because: "failing fast must not sleep before throwing");
+
+        // Advance clock to t=100s (20s remaining <= 30s MaxRetryAfterDelay): client2 must log the wait, sleep 20s, and succeed at t=120s.
+        clock.Advance(TimeSpan.FromSeconds(100));
         using var resp2 = await client2.GetAsync("https://graph.microsoft.com/v1.0/servicePrincipals");
         resp2.StatusCode.Should().Be(HttpStatusCode.OK);
-        client2Delays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(120),
-            because: "returning early must still record the full 120s server Retry-After cooldown so subsequent requests do not dispatch at 30s or 60s");
+        client2Delays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(20),
+            because: "once remaining cooldown drops within MaxRetryAfterDelay, subsequent requests must wait the exact remaining window");
+        client2Logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o =>
+                o.ToString()!.Contains("graph.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                && o.ToString()!.Contains("20.0s", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    [Fact]
+    public async Task ClientHttpRateLimiter_ShortCooldownWithinBound_LogsHostAndWaitDurationBeforeSleeping()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var delays = new List<TimeSpan>();
+        Task FakeDelay(TimeSpan delay, CancellationToken ct)
+        {
+            delays.Add(delay);
+            clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
+        var logger = Substitute.For<ILogger>();
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MaxCooldownWait = TimeSpan.FromSeconds(60) },
+            timeProvider: clock,
+            delayAsync: FakeDelay,
+            logger: logger);
+
+        limiter.RecordServerCooldown("api.contoso.com", TimeSpan.FromSeconds(12));
+
+        using var lease = await limiter.AcquireAsync("api.contoso.com", isWriteRequest: false);
+
+        delays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(12),
+            because: "a server cooldown within MaxCooldownWait must pause for the remaining cooldown duration");
+        logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o =>
+                o.ToString()!.Contains("api.contoso.com", StringComparison.OrdinalIgnoreCase)
+                && o.ToString()!.Contains("12.0s", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    [Fact]
+    public async Task SendAsync_When429BodyStalls_StillRecordsRetryAfterCooldownFromHeaders()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var secondDelays = new List<TimeSpan>();
+        Task FakeDelay(TimeSpan delay, CancellationToken ct)
+        {
+            secondDelays.Add(delay);
+            clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
+        using var stallingContent = new StallingStreamContent();
+        using var inner1 = new DelegateHttpMessageHandler((_, _) =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = stallingContent };
+            resp.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(30));
+            return Task.FromResult(resp);
+        });
+        using var inner2 = new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+
+        using var sharedLimiter = new ClientHttpRateLimiter(timeProvider: clock, delayAsync: FakeDelay);
+        using var handler1 = new RateLimitingHttpHandler(
+            inner1, sharedLimiter, ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 0,
+                PerAttemptTimeout = TimeSpan.FromMilliseconds(80),
+                MaxRetryAfterDelay = TimeSpan.FromSeconds(60)
+            },
+            timeProvider: clock,
+            delayAsync: FakeDelay);
+        using var handler2 = new RateLimitingHttpHandler(
+            inner2, sharedLimiter, ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 0,
+                MaxRetryAfterDelay = TimeSpan.FromSeconds(60)
+            },
+            timeProvider: clock,
+            delayAsync: FakeDelay);
+
+        using var client1 = new HttpClient(handler1, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        using var client2 = new HttpClient(handler2, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+
+        var firstAct = () => client1.GetAsync("https://graph.microsoft.com/v1.0/applications");
+        var timeoutEx = (await firstAct.Should().ThrowAsync<TaskCanceledException>(
+            because: "the stalling 429 response body must still time out within PerAttemptTimeout")).Which;
+        timeoutEx.InnerException.Should().BeOfType<TimeoutException>();
+        stallingContent.IsDisposed.Should().BeTrue(
+            because: "timed-out 429 responses must still be disposed");
+
+        using var resp2 = await client2.GetAsync("https://graph.microsoft.com/v1.0/me");
+        resp2.StatusCode.Should().Be(HttpStatusCode.OK);
+        secondDelays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(30),
+            because: "Retry-After headers on 429/503 responses must be recorded before body buffering so a stalled body cannot drop the host cooldown");
+    }
+
+    [Fact]
+    public async Task SendAsync_StalledRequestBodyStream_TimesOutWithinPerAttemptTimeout()
+    {
+        var innerCalled = false;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            innerCalled = true;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        using var limiter = new ClientHttpRateLimiter();
+        using var handler = new RateLimitingHttpHandler(
+            inner,
+            limiter,
+            ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 2,
+                PerAttemptTimeout = TimeSpan.FromMilliseconds(80)
+            });
+        using var client = new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+
+        using var stallingBody = new StallingStreamContent();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://graph.microsoft.com/v1.0/applications")
+        {
+            Content = stallingBody
+        };
+
+        var act = () => client.SendAsync(request);
+        var ex = (await act.Should().ThrowAsync<TaskCanceledException>(
+            because: "initial request-body buffering must be bounded by PerAttemptTimeout when HttpClient.Timeout is infinite")).Which;
+        ex.InnerException.Should().BeOfType<TimeoutException>(
+            because: "request-body buffering timeouts must surface TimeoutException rather than hanging indefinitely");
+        innerCalled.Should().BeFalse(
+            because: "a request whose body stalls during buffering must abort before dispatching downstream");
+    }
+
+    [Fact]
+    public async Task SendAsync_WithInfinitePerAttemptTimeout_StillEnforcesMaxResponseContentBufferSize()
+    {
+        using var largeContent = new TrackingDisposableContent(new string('x', 4096));
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = largeContent }));
+
+        using var limiter = new ClientHttpRateLimiter();
+        using var handler = new RateLimitingHttpHandler(
+            inner,
+            limiter,
+            ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 0,
+                PerAttemptTimeout = Timeout.InfiniteTimeSpan,
+                MaxResponseContentBufferSize = 1024
+            });
+        using var client = new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://mcp.contoso.com/tools");
+        var act = () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+        await act.Should().ThrowAsync<HttpRequestException>(
+            because: "disabling PerAttemptTimeout with InfiniteTimeSpan must still enforce MaxResponseContentBufferSize even under ResponseHeadersRead");
+        largeContent.IsDisposed.Should().BeTrue(
+            because: "oversized responses rejected under infinite timeout must be disposed before throwing");
+    }
+
+    [Fact]
+    public async Task InteractiveGraphAuthService_SwitchingTenants_RetainsBothClientsUsableUntilServiceDispose()
+    {
+        var tokenCalls = 0;
+        var credential = Substitute.For<TokenCredential>();
+        credential.GetTokenAsync(Arg.Any<TokenRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                Interlocked.Increment(ref tokenCalls);
+                return new ValueTask<AccessToken>(new AccessToken("fake-token", DateTimeOffset.UtcNow.AddHours(1)));
+            });
+
+        const string tenantA = "22222222-2222-2222-2222-222222222222";
+        const string tenantB = "33333333-3333-3333-3333-333333333333";
+
+        var httpClientField = typeof(Microsoft.Kiota.Http.HttpClientLibrary.HttpClientRequestAdapter)
+            .GetField("client", BindingFlags.Instance | BindingFlags.NonPublic);
+        httpClientField.Should().NotBeNull();
+
+        HttpClient underlyingA;
+        HttpClient underlyingB;
+        using (var authService = new InteractiveGraphAuthService(
+            NullLogger.Instance,
+            "11111111-1111-1111-1111-111111111111",
+            credentialFactory: (_, _) => credential,
+            loginHintResolver: () => Task.FromResult<string?>(null)))
+        {
+            var clientA = await authService.GetAuthenticatedGraphClientAsync(tenantA);
+            var clientB = await authService.GetAuthenticatedGraphClientAsync(tenantB);
+
+            clientA.Should().NotBeSameAs(clientB);
+            tokenCalls.Should().Be(2);
+
+            underlyingA = (HttpClient)httpClientField!.GetValue(clientA.RequestAdapter)!;
+            underlyingB = (HttpClient)httpClientField.GetValue(clientB.RequestAdapter)!;
+
+            // Accessing Timeout after requesting tenant B verifies tenant A's HttpClient was NOT disposed.
+            underlyingA.Timeout.Should().Be(Timeout.InfiniteTimeSpan,
+                because: "switching to tenant B must never dispose tenant A's GraphServiceClient while another caller may still hold it");
+            underlyingB.Timeout.Should().Be(Timeout.InfiniteTimeSpan);
+
+            // Re-requesting tenant A reuses the retained cached client without re-authenticating.
+            var clientA2 = await authService.GetAuthenticatedGraphClientAsync(tenantA);
+            clientA2.Should().BeSameAs(clientA,
+                because: "per-tenant cached GraphServiceClients must remain cached until InteractiveGraphAuthService is disposed");
+            tokenCalls.Should().Be(2);
+        }
+
+        // Disposing InteractiveGraphAuthService must dispose both retained per-tenant HttpClients.
+        var sendA = () => underlyingA.GetAsync("https://graph.microsoft.com/v1.0/me");
+        var sendB = () => underlyingB.GetAsync("https://graph.microsoft.com/v1.0/me");
+        await sendA.Should().ThrowAsync<ObjectDisposedException>(
+            because: "disposing InteractiveGraphAuthService must dispose tenant A's owned HttpClient");
+        await sendB.Should().ThrowAsync<ObjectDisposedException>(
+            because: "disposing InteractiveGraphAuthService must dispose tenant B's owned HttpClient");
     }
 
     [Fact]
@@ -678,6 +927,8 @@ public class RateLimitingHttpHandlerTests
     [InlineData(HttpStatusCode.ServiceUnavailable, "Service Unavailable")]
     [InlineData(HttpStatusCode.InternalServerError, "Server Error")]
     [InlineData(HttpStatusCode.BadRequest, """{"error":"invalid_scope"}""")]
+    [InlineData(HttpStatusCode.BadRequest, """{"error":"invalid_client","error_description":"AADSTS700025: Client is public so neither 'client_assertion' nor 'client_secret' should be presented."}""")]
+    [InlineData(HttpStatusCode.BadRequest, """{"error":"invalid_client"}""")]
     public async Task ValidateClientSecretAsync_OnThrottlingOrNonCredentialError_ReturnsInconclusive(
         HttpStatusCode statusCode,
         string responseBody)
@@ -699,12 +950,13 @@ public class RateLimitingHttpHandlerTests
             handler: handler);
 
         result.Should().Be(BlueprintSubcommand.ClientSecretValidationResult.Inconclusive,
-            because: "throttling, server errors, or non-credential errors must never cause the CLI to overwrite a valid client secret");
+            because: "throttling, server errors, generic invalid_client, and public-client configuration errors like AADSTS700025 must never trigger unnecessary secret rotation");
     }
 
     [Theory]
     [InlineData(HttpStatusCode.BadRequest, """{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret provided."}""")]
     [InlineData(HttpStatusCode.Unauthorized, """{"error":"invalid_client","error_description":"AADSTS7000222: The provided client secret keys are expired."}""")]
+    [InlineData(HttpStatusCode.BadRequest, """{"error":"invalid_client","error_codes":[7000215]}""")]
     public async Task ValidateClientSecretAsync_OnDefinitiveEntraInvalidClient_ReturnsInvalid(
         HttpStatusCode statusCode,
         string responseBody)
@@ -726,7 +978,7 @@ public class RateLimitingHttpHandlerTests
             handler: handler);
 
         result.Should().Be(BlueprintSubcommand.ClientSecretValidationResult.Invalid,
-            because: "explicit Entra invalid_client / AADSTS7000215 / AADSTS7000222 responses definitively indicate the secret must be replaced");
+            because: "only explicit Entra invalid/expired secret codes (AADSTS7000215 / AADSTS7000222) definitively indicate the secret must be replaced");
     }
 
     [Fact]
@@ -873,7 +1125,7 @@ public class RateLimitingHttpHandlerTests
     [Theory]
     [InlineData("0")]
     [InlineData("Wed, 21 Oct 2020 07:28:00 GMT")]
-    public async Task SendAsync_WithZeroOrPastRetryAfter_DoesNotWaitNegativelyAndRetries(string retryAfterValue)
+    public async Task SendAsync_WithZeroOrPastRetryAfter_AppliesMinimumBackoffFloorAndRetries(string retryAfterValue)
     {
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
         var recordedDelays = new List<TimeSpan>();
@@ -911,8 +1163,219 @@ public class RateLimitingHttpHandlerTests
 
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         attempt.Should().Be(2);
-        recordedDelays.Should().BeEmpty(
-            because: "zero or past Retry-After values must clamp to zero without throwing or stalling");
+        recordedDelays.Should().ContainSingle(d => d == TimeSpan.FromMilliseconds(250),
+            because: "zero or past Retry-After headers must apply the minimum backoff floor (default 250ms) so retries never tight-spin at 0ms");
+    }
+
+    [Fact]
+    public async Task SendAsync_IdempotentPut503WithoutRetryAfter_RetriesWithBackoff()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var recordedDelays = new List<TimeSpan>();
+        Task FakeDelay(TimeSpan delay, CancellationToken ct)
+        {
+            recordedDelays.Add(delay);
+            clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
+        var attempts = 0;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            return Task.FromResult(attempts == 1
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                : new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MinWriteInterval = TimeSpan.Zero },
+            timeProvider: clock,
+            delayAsync: FakeDelay);
+        using var handler = new RateLimitingHttpHandler(
+            inner,
+            limiter,
+            ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 2,
+                BaseBackoffDelay = TimeSpan.FromSeconds(1),
+                MaxJitter = TimeSpan.Zero
+            },
+            timeProvider: clock,
+            delayAsync: FakeDelay,
+            jitterProvider: () => 0.0);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var body = new StringContent("""{"name":"test"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PutAsync("https://graph.microsoft.com/v1.0/applications/1", body);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK,
+            because: "idempotent PUT requests receiving 503 without Retry-After remain safe to retry with exponential backoff");
+        attempts.Should().Be(2);
+        recordedDelays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(1));
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    public async Task SendAsync_NonIdempotent503WithoutRetryAfter_DoesNotRetry(string httpMethod)
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var attempts = 0;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        });
+
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MinWriteInterval = TimeSpan.Zero },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+        using var handler = new RateLimitingHttpHandler(
+            inner, limiter, ownsLimiter: false,
+            timeProvider: clock, delayAsync: (_, _) => Task.CompletedTask);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var content = new StringContent("""{"name":"test"}""", Encoding.UTF8, "application/json");
+        using var request = new HttpRequestMessage(new HttpMethod(httpMethod), "https://graph.microsoft.com/v1.0/applications")
+        {
+            Content = content
+        };
+
+        using var response = await client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        attempts.Should().Be(1,
+            because: "a 503 without Retry-After on POST/PATCH/DELETE may occur after the write was applied and must not be retried blindly");
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    public async Task SendAsync_NonIdempotent503WithRetryAfter_RetriesAfterHonoringDelay(string httpMethod)
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var recordedDelays = new List<TimeSpan>();
+        Task FakeDelay(TimeSpan delay, CancellationToken ct)
+        {
+            recordedDelays.Add(delay);
+            clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
+        var attempts = 0;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                resp.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(4));
+                return Task.FromResult(resp);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created));
+        });
+
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MinWriteInterval = TimeSpan.Zero },
+            timeProvider: clock,
+            delayAsync: FakeDelay);
+        using var handler = new RateLimitingHttpHandler(
+            inner, limiter, ownsLimiter: false,
+            timeProvider: clock, delayAsync: FakeDelay);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var content = new StringContent("""{"name":"test"}""", Encoding.UTF8, "application/json");
+        using var request = new HttpRequestMessage(new HttpMethod(httpMethod), "https://graph.microsoft.com/v1.0/applications")
+        {
+            Content = content
+        };
+
+        using var response = await client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        attempts.Should().Be(2,
+            because: "non-idempotent requests receiving 503 with an explicit Retry-After header may safely retry after the server backoff");
+        recordedDelays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(4));
+    }
+
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("HEAD")]
+    public async Task SendAsync_IdempotentGetOrHeadOn504_RetriesWithBoundedBackoff(string httpMethod)
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var recordedDelays = new List<TimeSpan>();
+        Task FakeDelay(TimeSpan delay, CancellationToken ct)
+        {
+            recordedDelays.Add(delay);
+            clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
+        var attempts = 0;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            return Task.FromResult(attempts == 1
+                ? new HttpResponseMessage(HttpStatusCode.GatewayTimeout)
+                : new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        using var limiter = new ClientHttpRateLimiter(timeProvider: clock, delayAsync: FakeDelay);
+        using var handler = new RateLimitingHttpHandler(
+            inner,
+            limiter,
+            ownsLimiter: false,
+            options: new RateLimitingHttpHandlerOptions
+            {
+                MaxRetries = 2,
+                BaseBackoffDelay = TimeSpan.FromSeconds(1),
+                MaxJitter = TimeSpan.Zero
+            },
+            timeProvider: clock,
+            delayAsync: FakeDelay,
+            jitterProvider: () => 0.0);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var request = new HttpRequestMessage(new HttpMethod(httpMethod), "https://graph.microsoft.com/v1.0/me");
+
+        using var response = await client.SendAsync(request);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK,
+            because: "transient HTTP 504 gateway timeouts on idempotent GET/HEAD requests must be retried to maintain Kiota RetryHandler parity");
+        attempts.Should().Be(2);
+        recordedDelays.Should().ContainSingle(d => d == TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
+    public async Task SendAsync_PostOn504_DoesNotRetry()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 10, 21, 7, 0, 0, TimeSpan.Zero));
+        var attempts = 0;
+        using var inner = new DelegateHttpMessageHandler((_, _) =>
+        {
+            attempts++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
+        });
+
+        using var limiter = new ClientHttpRateLimiter(
+            new HttpRateLimiterOptions { MinWriteInterval = TimeSpan.Zero },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+        using var handler = new RateLimitingHttpHandler(
+            inner, limiter, ownsLimiter: false,
+            timeProvider: clock, delayAsync: (_, _) => Task.CompletedTask);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var body = new StringContent("""{"name":"test"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("https://graph.microsoft.com/v1.0/applications", body);
+
+        response.StatusCode.Should().Be(HttpStatusCode.GatewayTimeout);
+        attempts.Should().Be(1,
+            because: "HTTP 504 on POST may occur after server-side creation succeeded and must not be retried automatically");
     }
 
     [Theory]

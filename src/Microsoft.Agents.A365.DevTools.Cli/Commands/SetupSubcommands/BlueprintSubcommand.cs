@@ -2541,6 +2541,8 @@ internal static class BlueprintSubcommand
         if (string.IsNullOrWhiteSpace(errorContent))
             return false;
 
+        // Only explicit invalid/expired-secret Entra codes justify secret rotation;
+        // generic invalid_client responses (such as AADSTS700025 public-client errors) are inconclusive.
         if (errorContent.Contains("AADSTS7000215", StringComparison.OrdinalIgnoreCase)
             || errorContent.Contains("AADSTS7000222", StringComparison.OrdinalIgnoreCase))
         {
@@ -2551,11 +2553,18 @@ internal static class BlueprintSubcommand
         {
             using var doc = JsonDocument.Parse(errorContent);
             if (doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("error", out var errorProp)
-                && errorProp.ValueKind == JsonValueKind.String
-                && string.Equals(errorProp.GetString(), "invalid_client", StringComparison.OrdinalIgnoreCase))
+                && doc.RootElement.TryGetProperty("error_codes", out var errorCodesProp)
+                && errorCodesProp.ValueKind == JsonValueKind.Array)
             {
-                return true;
+                foreach (var code in errorCodesProp.EnumerateArray())
+                {
+                    if (code.ValueKind == JsonValueKind.Number
+                        && code.TryGetInt32(out var numericCode)
+                        && numericCode is 7000215 or 7000222)
+                    {
+                        return true;
+                    }
+                }
             }
         }
         catch (JsonException)

@@ -18,7 +18,8 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
 {
     internal const string StateFileName = "auth-throttle-state.json";
     internal const string LockFileName = "auth-throttle-state.lock";
-    private const int MaxPersistedEntriesPerKey = 200;
+    private const int DefaultMaxPersistedEntriesPerKey = 200;
+    private const int MaxAllowedAttemptsPerWindow = 10_000;
     private const int DefaultMaxCrossProcessLockAttempts = 25;
     private static readonly TimeSpan MaxAllowedFutureSkew = TimeSpan.FromMinutes(1);
     private static readonly Regex SafeDomainTenantRegex = new(@"^[a-zA-Z0-9.-]{1,128}$", RegexOptions.Compiled);
@@ -130,6 +131,7 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
             AuthSecurityEvent? eventToEmit = null;
             AuthSecurityEvent? anomalyToEmit = null;
             RateLimitExceededException? rateLimitEx = null;
+            var lockContentionTimedOut = false;
             TimeSpan cooldownWait = TimeSpan.Zero;
             var admitted = false;
 
@@ -145,23 +147,8 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
                 if (lockOutcome == CrossProcessLockOutcome.ContentionTimeout)
                 {
                     var retryAfter = TimeSpan.FromSeconds(2);
-                    eventToEmit = new AuthSecurityEvent(
-                        operation,
-                        AuthSecurityEventKind.RateLimitExceeded,
-                        action,
-                        tenantScope,
-                        policy.MaxAttemptsPerWindow,
-                        policy.MaxAttemptsPerWindow,
-                        policy.Window,
-                        retryAfter,
-                        now);
-
-                    rateLimitEx = new RateLimitExceededException(
-                        operation,
-                        policy.MaxAttemptsPerWindow,
-                        policy.MaxAttemptsPerWindow,
-                        policy.Window,
-                        retryAfter);
+                    lockContentionTimedOut = true;
+                    rateLimitEx = RateLimitExceededException.ForLockContention(operation, retryAfter);
                 }
                 else
                 {
@@ -218,9 +205,10 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
                         cancellationToken.ThrowIfCancellationRequested();
 
                         timestamps.Add(now);
-                        if (timestamps.Count > MaxPersistedEntriesPerKey)
+                        var maxRetained = GetMaxRetainedEntries(operation);
+                        if (timestamps.Count > maxRetained)
                         {
-                            timestamps.RemoveRange(0, timestamps.Count - MaxPersistedEntriesPerKey);
+                            timestamps.RemoveRange(0, timestamps.Count - maxRetained);
                         }
 
                         _inMemoryHistory[historyKey] = timestamps;
@@ -268,6 +256,15 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
             }
 
             // Emit logs and external monitoring callbacks strictly OUTSIDE _gate and file lock to prevent reentrancy deadlocks.
+            if (lockContentionTimedOut)
+            {
+                _logger.LogWarning(
+                    "Another 'a365' CLI process currently holds the local authentication state lock; skipping {Operation} for action {Action}. Retry in {RetryAfterSeconds}s.",
+                    operation,
+                    action,
+                    (int)Math.Ceiling(rateLimitEx!.RetryAfter.TotalSeconds));
+            }
+
             if (eventToEmit is not null)
             {
                 EmitSecurityEvent(eventToEmit);
@@ -321,6 +318,9 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         operation == AuthThrottleOperation.DeviceCodeSignIn
             ? _options.DeviceCodePolicy
             : _options.BootstrapQueryPolicy;
+
+    private int GetMaxRetainedEntries(AuthThrottleOperation operation) =>
+        Math.Max(DefaultMaxPersistedEntriesPerKey, GetPolicy(operation).MaxAttemptsPerWindow + 10);
 
     private void EmitSecurityEvent(AuthSecurityEvent securityEvent)
     {
@@ -451,9 +451,10 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
             }
         }
 
-        if (merged.Count > MaxPersistedEntriesPerKey)
+        var maxRetained = GetMaxRetainedEntries(key.Operation);
+        if (merged.Count > maxRetained)
         {
-            merged.RemoveRange(0, merged.Count - MaxPersistedEntriesPerKey);
+            merged.RemoveRange(0, merged.Count - maxRetained);
         }
 
         _inMemoryHistory[key] = merged;
@@ -501,8 +502,7 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         try
         {
             var stateDir = _options.StateDirectory;
-            EnsureOwnerOnlyDirectory(stateDir);
-            if (IsSymlinkDirectory(stateDir))
+            if (!TryEnsureOwnerOnlyDirectory(stateDir))
                 return (CrossProcessLockOutcome.FilesystemUnavailable, null);
 
             lockPath = Path.Combine(stateDir, LockFileName);
@@ -526,7 +526,7 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
             {
                 if (attempt >= _maxCrossProcessLockAttempts - 1)
                 {
-                    _logger.LogWarning("Timed out waiting for cross-process auth throttle lock; denying admission to protect shared state.");
+                    _logger.LogDebug("Timed out waiting for cross-process auth throttle lock held by another 'a365' CLI process.");
                     return (CrossProcessLockOutcome.ContentionTimeout, null);
                 }
 
@@ -565,7 +565,7 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         try
         {
             var stateDir = _options.StateDirectory;
-            if (!Directory.Exists(stateDir) || IsSymlinkDirectory(stateDir))
+            if (!Directory.Exists(stateDir) || HasSymlinkOrReparsePointInDirectoryPath(stateDir))
                 return null;
 
             var statePath = Path.Combine(stateDir, StateFileName);
@@ -591,8 +591,7 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         try
         {
             var stateDir = _options.StateDirectory;
-            EnsureOwnerOnlyDirectory(stateDir);
-            if (IsSymlinkDirectory(stateDir))
+            if (!TryEnsureOwnerOnlyDirectory(stateDir))
             {
                 _logger.LogDebug("Skipping auth throttle state persistence because state directory is a symbolic link.");
                 return;
@@ -689,13 +688,23 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         return new FileStream(lockPath, options);
     }
 
-    private static void EnsureOwnerOnlyDirectory(string directoryPath)
+    internal static bool TryEnsureOwnerOnlyDirectory(string directoryPath)
     {
+        // Reject symbolic links and junctions before creating directories or modifying Unix permissions.
+        if (HasSymlinkOrReparsePointInDirectoryPath(directoryPath))
+            return false;
+
         Directory.CreateDirectory(directoryPath);
+
+        if (IsSymlinkDirectory(directoryPath))
+            return false;
+
         if (!OperatingSystem.IsWindows())
         {
             SetUnixOwnerOnlyDirectoryMode(directoryPath);
         }
+
+        return true;
     }
 
     [UnsupportedOSPlatform("windows")]
@@ -735,11 +744,65 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
         stream.Flush(flushToDisk: true);
     }
 
-    private static bool IsSymlinkDirectory(string path) =>
-        new DirectoryInfo(path).LinkTarget is not null;
+    private static bool HasSymlinkOrReparsePointInDirectoryPath(string directoryPath)
+    {
+        var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        if (IsSymlinkDirectory(normalized))
+            return true;
 
-    private static bool IsSymlinkFile(string path) =>
-        new FileInfo(path).LinkTarget is not null;
+        // Inspect missing ancestors up to the deepest existing directory so CreateDirectory cannot traverse a link.
+        var current = normalized;
+        while (!Directory.Exists(current))
+        {
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                break;
+
+            current = Path.TrimEndingDirectorySeparator(parent);
+            if (IsSymlinkDirectory(current))
+                return true;
+        }
+
+        // Also inspect the immediate parent when the directory exists.
+        if (Directory.Exists(normalized))
+        {
+            var parent = Path.GetDirectoryName(normalized);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                var trimmedParent = Path.TrimEndingDirectorySeparator(parent);
+                if (!string.Equals(trimmedParent, normalized, StringComparison.Ordinal)
+                    && IsSymlinkDirectory(trimmedParent))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSymlinkDirectory(string path) => IsSymlinkOrReparsePoint(path, isDirectory: true);
+
+    private static bool IsSymlinkFile(string path) => IsSymlinkOrReparsePoint(path, isDirectory: false);
+
+    private static bool IsSymlinkOrReparsePoint(string path, bool isDirectory)
+    {
+        try
+        {
+            FileSystemInfo info = isDirectory ? new DirectoryInfo(path) : new FileInfo(path);
+            if (info.LinkTarget is not null)
+                return true;
+
+            if (!Path.Exists(path))
+                return false;
+
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
 
     private static void ValidatePolicy(AuthThrottlePolicy policy, string paramName)
     {
@@ -748,8 +811,8 @@ public sealed class AuthThrottleAndMonitorService : IAuthThrottleAndMonitorServi
             throw new ArgumentOutOfRangeException(paramName, "Window must be positive.");
         if (policy.MinCooldown < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(paramName, "MinCooldown cannot be negative.");
-        if (policy.MaxAttemptsPerWindow < 1)
-            throw new ArgumentOutOfRangeException(paramName, "MaxAttemptsPerWindow must be at least 1.");
+        if (policy.MaxAttemptsPerWindow < 1 || policy.MaxAttemptsPerWindow > MaxAllowedAttemptsPerWindow)
+            throw new ArgumentOutOfRangeException(paramName, $"MaxAttemptsPerWindow must be between 1 and {MaxAllowedAttemptsPerWindow}.");
         if (policy.AnomalyThreshold < 1)
             throw new ArgumentOutOfRangeException(paramName, "AnomalyThreshold must be at least 1.");
     }

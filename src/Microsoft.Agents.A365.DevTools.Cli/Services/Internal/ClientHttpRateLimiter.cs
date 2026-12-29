@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 using System.Collections.Concurrent;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 
@@ -16,6 +19,7 @@ public sealed record HttpRateLimiterOptions
     public double TokensPerSecond { get; init; } = 5.0;
     public TimeSpan MinWriteInterval { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan MaxServerCooldown { get; init; } = TimeSpan.FromMinutes(15);
+    public TimeSpan MaxCooldownWait { get; init; } = TimeSpan.FromSeconds(60);
 }
 
 /// <summary>
@@ -27,6 +31,7 @@ public sealed class ClientHttpRateLimiter : IDisposable
     private readonly HttpRateLimiterOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly ILogger _logger;
     private readonly SemaphoreSlim _concurrencyGate;
     private readonly SemaphoreSlim _writeGate;
     private readonly object _bucketLock = new();
@@ -40,13 +45,15 @@ public sealed class ClientHttpRateLimiter : IDisposable
     public ClientHttpRateLimiter(
         HttpRateLimiterOptions? options = null,
         TimeProvider? timeProvider = null,
-        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null,
+        ILogger? logger = null)
     {
         _options = options ?? new HttpRateLimiterOptions();
         ValidateOptions(_options);
 
         _timeProvider = timeProvider ?? TimeProvider.System;
         _delayAsync = delayAsync ?? ((delay, ct) => Task.Delay(delay, _timeProvider, ct));
+        _logger = logger ?? NullLogger.Instance;
 
         _concurrencyGate = new SemaphoreSlim(_options.MaxConcurrentRequests, _options.MaxConcurrentRequests);
         _writeGate = new SemaphoreSlim(1, 1);
@@ -75,13 +82,22 @@ public sealed class ClientHttpRateLimiter : IDisposable
     /// <summary>
     /// Acquires rate-limit and concurrency permits for an outgoing HTTP attempt.
     /// Loops until host cooldown, write spacing, and token availability are all satisfied atomically.
+    /// Fails fast with <see cref="RateLimitExceededException"/> when remaining host cooldown exceeds
+    /// <paramref name="maxCooldownWait"/> (or <see cref="HttpRateLimiterOptions.MaxCooldownWait"/>).
     /// </summary>
     public async Task<IDisposable> AcquireAsync(
         string? host,
         bool isWriteRequest,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? maxCooldownWait = null,
+        ILogger? logger = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (maxCooldownWait.HasValue && maxCooldownWait.Value <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(maxCooldownWait), "maxCooldownWait must be positive.");
+
+        var effectiveMaxCooldownWait = maxCooldownWait ?? _options.MaxCooldownWait;
+        var effectiveLogger = logger ?? _logger;
 
         while (true)
         {
@@ -89,6 +105,15 @@ public sealed class ClientHttpRateLimiter : IDisposable
 
             if (TryGetRemainingHostCooldown(host, out var preGateCooldown))
             {
+                if (preGateCooldown > effectiveMaxCooldownWait)
+                {
+                    throw RateLimitExceededException.ForHostCooldown(host!, preGateCooldown, effectiveMaxCooldownWait);
+                }
+
+                effectiveLogger.LogWarning(
+                    "Host {Host} is in server-requested cooldown; waiting {WaitSeconds:F1}s before sending request.",
+                    host,
+                    preGateCooldown.TotalSeconds);
                 await _delayAsync(preGateCooldown, cancellationToken).ConfigureAwait(false);
                 continue;
             }
@@ -96,6 +121,7 @@ public sealed class ClientHttpRateLimiter : IDisposable
             var acquiredWriteGate = false;
             var acquiredConcurrencyGate = false;
             var waitBeforeRetry = TimeSpan.Zero;
+            var waitIsHostCooldown = false;
             try
             {
                 if (isWriteRequest && _options.SerializeWriteRequests)
@@ -110,7 +136,13 @@ public sealed class ClientHttpRateLimiter : IDisposable
                 // Revalidate host cooldown, write spacing, and token availability atomically before admission.
                 if (TryGetRemainingHostCooldown(host, out var postGateCooldown))
                 {
+                    if (postGateCooldown > effectiveMaxCooldownWait)
+                    {
+                        throw RateLimitExceededException.ForHostCooldown(host!, postGateCooldown, effectiveMaxCooldownWait);
+                    }
+
                     waitBeforeRetry = postGateCooldown;
+                    waitIsHostCooldown = true;
                 }
                 else
                 {
@@ -159,11 +191,19 @@ public sealed class ClientHttpRateLimiter : IDisposable
                 throw;
             }
 
-            // Release all gates before sleeping so unrelated callers are never blocked during waits.
+            // Release all gates before logging or sleeping so unrelated callers are never blocked during waits.
             if (acquiredConcurrencyGate)
                 _concurrencyGate.Release();
             if (acquiredWriteGate)
                 _writeGate.Release();
+
+            if (waitIsHostCooldown)
+            {
+                effectiveLogger.LogWarning(
+                    "Host {Host} is in server-requested cooldown; waiting {WaitSeconds:F1}s before sending request.",
+                    host,
+                    waitBeforeRetry.TotalSeconds);
+            }
 
             await _delayAsync(waitBeforeRetry, cancellationToken).ConfigureAwait(false);
         }
@@ -230,6 +270,8 @@ public sealed class ClientHttpRateLimiter : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MinWriteInterval cannot be negative.");
         if (options.MaxServerCooldown <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "MaxServerCooldown must be positive.");
+        if (options.MaxCooldownWait <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxCooldownWait must be positive.");
     }
 
     private sealed class Lease(ClientHttpRateLimiter owner, bool releaseWriteGate) : IDisposable

@@ -15,6 +15,7 @@ public sealed record RateLimitingHttpHandlerOptions
 {
     public int MaxRetries { get; init; } = 4;
     public TimeSpan BaseBackoffDelay { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan MinRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan MaxRetryAfterDelay { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan MaxJitter { get; init; } = TimeSpan.FromMilliseconds(500);
     public TimeSpan PerAttemptTimeout { get; init; } = TimeSpan.FromMinutes(2);
@@ -23,7 +24,7 @@ public sealed record RateLimitingHttpHandlerOptions
 
 /// <summary>
 /// DelegatingHandler that applies client-side rate limiting via <see cref="ClientHttpRateLimiter"/>,
-/// enforces per-attempt timeouts, and honors HTTP 429 and 503 Retry-After headers without retrying early.
+/// enforces per-attempt timeouts, and performs bounded retries for HTTP 429, 503, and idempotent 504 responses.
 /// </summary>
 public sealed class RateLimitingHttpHandler : DelegatingHandler
 {
@@ -79,12 +80,12 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
         var host = request.RequestUri?.Host;
         var isWriteRequest = IsWriteMethod(request.Method);
 
-        // Buffer content once up front so 429/503 retries can safely replay non-GET bodies.
+        // Buffer content once up front under PerAttemptTimeout so 429/503 retries can replay bodies safely.
         byte[]? bufferedBody = null;
         List<KeyValuePair<string, IEnumerable<string>>>? contentHeaders = null;
         if (_options.MaxRetries > 0 && request.Content is not null)
         {
-            bufferedBody = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            bufferedBody = await BufferRequestBodyWithTimeoutAsync(request.Content, cancellationToken).ConfigureAwait(false);
             contentHeaders = SnapshotContentHeaders(request.Content);
         }
 
@@ -102,25 +103,38 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
             try
             {
                 var attemptRequest = clonedRequest ?? request;
-                using (await _rateLimiter.AcquireAsync(host, isWriteRequest, cancellationToken).ConfigureAwait(false))
+                using (await _rateLimiter.AcquireAsync(
+                    host,
+                    isWriteRequest,
+                    cancellationToken,
+                    maxCooldownWait: _options.MaxRetryAfterDelay,
+                    logger: _logger).ConfigureAwait(false))
                 {
-                    response = await SendAttemptWithTimeoutAsync(attemptRequest, cancellationToken).ConfigureAwait(false);
-
-                    // Publish full server Retry-After cooldown BEFORE releasing the lease so queued callers respect it even when returning early.
-                    if (IsRetryableThrottleStatus(response.StatusCode))
-                    {
-                        throttleDecision = ResolveRetryDelay(response, attempt);
-                        if (!string.IsNullOrWhiteSpace(host))
+                    response = await SendAttemptWithTimeoutAsync(
+                        attemptRequest,
+                        headersResponse =>
                         {
-                            var cooldownToRecord = throttleDecision.FromRetryAfter
-                                ? throttleDecision.RawDelay
-                                : throttleDecision.Delay;
-                            if (cooldownToRecord > TimeSpan.Zero)
+                            // Publish server Retry-After cooldown immediately from headers before body buffering can stall or fail.
+                            var isThrottle = IsThrottleStatus(headersResponse.StatusCode);
+                            var isRetryableGatewayTimeout = headersResponse.StatusCode == HttpStatusCode.GatewayTimeout
+                                && IsRetryableResponse(request.Method, headersResponse.StatusCode, hasRetryAfter: false);
+
+                            if (!isThrottle && !isRetryableGatewayTimeout)
+                                return;
+
+                            throttleDecision = ResolveRetryDelay(headersResponse, attempt);
+                            if (!string.IsNullOrWhiteSpace(host) && (isThrottle || throttleDecision.FromRetryAfter))
                             {
-                                _rateLimiter.RecordServerCooldown(host, cooldownToRecord);
+                                var cooldownToRecord = throttleDecision.FromRetryAfter
+                                    ? throttleDecision.RawDelay
+                                    : throttleDecision.Delay;
+                                if (cooldownToRecord > TimeSpan.Zero)
+                                {
+                                    _rateLimiter.RecordServerCooldown(host, cooldownToRecord);
+                                }
                             }
-                        }
-                    }
+                        },
+                        cancellationToken).ConfigureAwait(false);
                 }
 
                 // Reattach caller's original request reference so cloned request can always be disposed.
@@ -129,7 +143,7 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
                     response.RequestMessage = request;
                 }
 
-                if (!IsRetryableThrottleStatus(response.StatusCode))
+                if (!IsRetryableResponse(request.Method, response.StatusCode, throttleDecision.FromRetryAfter))
                 {
                     ownershipTransferred = true;
                     return response;
@@ -209,8 +223,32 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
         || method == HttpMethod.Patch
         || method == HttpMethod.Delete;
 
-    internal static bool IsRetryableThrottleStatus(HttpStatusCode statusCode) =>
-        statusCode == HttpStatusCode.TooManyRequests || statusCode == HttpStatusCode.ServiceUnavailable;
+    internal static bool IsNonIdempotentMethod(HttpMethod method) =>
+        method == HttpMethod.Post
+        || method == HttpMethod.Patch
+        || method == HttpMethod.Delete;
+
+    internal static bool IsThrottleStatus(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable;
+
+    internal static bool IsRetryableResponse(
+        HttpMethod method,
+        HttpStatusCode statusCode,
+        bool hasRetryAfter)
+    {
+        if (statusCode == HttpStatusCode.TooManyRequests)
+            return true;
+
+        // Avoid duplicating applied writes: retry non-idempotent 503 only when Retry-After is explicit.
+        if (statusCode == HttpStatusCode.ServiceUnavailable)
+            return !IsNonIdempotentMethod(method) || hasRetryAfter;
+
+        // Preserve bounded 504 retry parity for safe read requests when replacing Kiota's RetryHandler.
+        if (statusCode == HttpStatusCode.GatewayTimeout)
+            return method == HttpMethod.Get || method == HttpMethod.Head;
+
+        return false;
+    }
 
     internal (TimeSpan Delay, bool FromRetryAfter, bool ExceedsMaxBound, TimeSpan RawDelay) ResolveRetryDelay(
         HttpResponseMessage response,
@@ -218,13 +256,12 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
     {
         if (TryParseRetryAfter(response, _timeProvider.GetUtcNow(), out var parsedDelay))
         {
-            if (parsedDelay < TimeSpan.Zero)
-                return (TimeSpan.Zero, true, false, parsedDelay);
-
             if (parsedDelay > _options.MaxRetryAfterDelay)
                 return (_options.MaxRetryAfterDelay, true, true, parsedDelay);
 
-            return (parsedDelay, true, false, parsedDelay);
+            // Apply a small floor so Retry-After: 0 or past HTTP-dates never tight-spin retries at 0ms.
+            var effectiveDelay = parsedDelay < _options.MinRetryDelay ? _options.MinRetryDelay : parsedDelay;
+            return (effectiveDelay, true, false, effectiveDelay);
         }
 
         var backoff = CalculateExponentialBackoff(attempt);
@@ -296,24 +333,48 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
         return false;
     }
 
-    private async Task<HttpResponseMessage> SendAttemptWithTimeoutAsync(
-        HttpRequestMessage attemptRequest,
+    private async Task<byte[]> BufferRequestBodyWithTimeoutAsync(
+        HttpContent content,
         CancellationToken cancellationToken)
     {
         if (_options.PerAttemptTimeout == Timeout.InfiniteTimeSpan)
         {
-            return await base.SendAsync(attemptRequest, cancellationToken).ConfigureAwait(false);
+            return await content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         }
 
         using var timeoutCts = new CancellationTokenSource(_options.PerAttemptTimeout, _timeProvider);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        try
+        {
+            return await content.ReadAsByteArrayAsync(linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TaskCanceledException(
+                $"Buffering the HTTP request body timed out after {_options.PerAttemptTimeout.TotalSeconds:F1} seconds.",
+                new TimeoutException("HTTP request-body buffering timeout elapsed.", ex),
+                timeoutCts.Token);
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendAttemptWithTimeoutAsync(
+        HttpRequestMessage attemptRequest,
+        Action<HttpResponseMessage>? onHeadersReceived,
+        CancellationToken cancellationToken)
+    {
+        var hasFiniteTimeout = _options.PerAttemptTimeout != Timeout.InfiniteTimeSpan;
+        using var timeoutCts = hasFiniteTimeout
+            ? new CancellationTokenSource(_options.PerAttemptTimeout, _timeProvider)
+            : new CancellationTokenSource();
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         HttpResponseMessage? response = null;
         try
         {
             response = await base.SendAsync(attemptRequest, linkedCts.Token).ConfigureAwait(false);
+            onHeadersReceived?.Invoke(response);
             if (response.Content is not null)
             {
-                // Keep the per-attempt timeout active through body buffering and honor the configured buffer ceiling.
+                // Keep buffer ceiling enforcement active even when PerAttemptTimeout is infinite.
                 await response.Content.LoadIntoBufferAsync(_options.MaxResponseContentBufferSize, linkedCts.Token).ConfigureAwait(false);
             }
 
@@ -321,7 +382,7 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
             response = null;
             return completed;
         }
-        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (hasFiniteTimeout && !cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
         {
             response?.Dispose();
             throw new TaskCanceledException(
@@ -413,8 +474,12 @@ public sealed class RateLimitingHttpHandler : DelegatingHandler
             throw new ArgumentOutOfRangeException(nameof(options), "MaxRetries cannot be negative.");
         if (options.BaseBackoffDelay < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "BaseBackoffDelay cannot be negative.");
+        if (options.MinRetryDelay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "MinRetryDelay cannot be negative.");
         if (options.MaxRetryAfterDelay <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "MaxRetryAfterDelay must be positive.");
+        if (options.MinRetryDelay > options.MaxRetryAfterDelay)
+            throw new ArgumentOutOfRangeException(nameof(options), "MinRetryDelay cannot exceed MaxRetryAfterDelay.");
         if (options.MaxJitter < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "MaxJitter cannot be negative.");
         if (options.PerAttemptTimeout != Timeout.InfiniteTimeSpan && options.PerAttemptTimeout <= TimeSpan.Zero)

@@ -69,11 +69,38 @@ public class AuthenticationService : IAuthenticationService
     // acquires subsequent audience tokens silently via refresh token without re-prompting.
     private readonly ConcurrentDictionary<string, CachedDeviceCodeCredential> _deviceCodeCredentials = new(StringComparer.OrdinalIgnoreCase);
     private readonly AsyncLocal<bool> _deviceCodePreAuthorizedThisCall = new();
+    private readonly AsyncLocal<HashSet<string>?> _deviceCodeBatchResetKeys = new();
 
     private sealed class CachedDeviceCodeCredential(TokenCredential credential)
     {
         public TokenCredential Credential { get; } = credential;
         public bool HasAuthenticated { get; set; }
+    }
+
+    private sealed class DeviceCodeBatchScope(
+        AsyncLocal<HashSet<string>?> slot,
+        HashSet<string>? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                slot.Value = previous;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Scopes a multi-audience token acquisition batch so <c>forceRefresh</c> resets the interactive
+    /// device-code session at most once per (authority, tenant, client) instead of once per audience.
+    /// </summary>
+    internal IDisposable BeginDeviceCodeBatchScope()
+    {
+        var previous = _deviceCodeBatchResetKeys.Value;
+        _deviceCodeBatchResetKeys.Value = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return new DeviceCodeBatchScope(_deviceCodeBatchResetKeys, previous);
     }
     // Stored so cache-clearing helpers can compute the MSAL cache path (and the legacy
     // auth-token.json path for migration cleanup) without a cross-class dependency on
@@ -317,10 +344,10 @@ public class AuthenticationService : IAuthenticationService
             else
             {
                 // Reuse an authenticated DeviceCodeCredential across audiences so subsequent audiences
-                // acquire silently; charge before calling Entra on initial sign-in or forceRefresh.
+                // acquire silently; charge once when a new unauthenticated session is created.
                 cachedDeviceCode = GetOrCreateDeviceCodeCredential(
                     effectiveClientId, effectiveTenantId, authorityHost, forceRefresh);
-                if (!cachedDeviceCode.HasAuthenticated || forceRefresh)
+                if (!cachedDeviceCode.HasAuthenticated)
                 {
                     await _authThrottle.EnforceDeviceCodeSignInAsync(
                         effectiveTenantId, "auth-service-device-code", ct);
@@ -347,7 +374,7 @@ public class AuthenticationService : IAuthenticationService
                 var fallbackCached = GetOrCreateDeviceCodeCredential(
                     effectiveClientId, effectiveTenantId, authorityHost, forceRefresh);
                 var fallbackPreAuthorized = false;
-                if (!fallbackCached.HasAuthenticated || forceRefresh)
+                if (!fallbackCached.HasAuthenticated)
                 {
                     await _authThrottle.EnforceDeviceCodeSignInAsync(
                         effectiveTenantId, "auth-service-device-code-fallback", ct);
@@ -661,7 +688,10 @@ public class AuthenticationService : IAuthenticationService
     {
         var host = ConfigConstants.NormalizeAuthorityHost(authorityHost);
         var key = $"{host}|{tenantId}|{clientId}";
-        if (forceRefresh)
+        var batchResetKeys = _deviceCodeBatchResetKeys.Value;
+        // Inside a multi-audience batch, reset the interactive session once per key so subsequent audiences reuse it.
+        var shouldResetSession = forceRefresh && (batchResetKeys is null || batchResetKeys.Add(key));
+        if (shouldResetSession)
         {
             var fresh = new CachedDeviceCodeCredential(CreateDeviceCodeCredentialForAuthority(clientId, tenantId, host));
             _deviceCodeCredentials[key] = fresh;

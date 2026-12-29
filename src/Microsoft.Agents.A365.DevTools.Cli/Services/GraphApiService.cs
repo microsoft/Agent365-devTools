@@ -1356,6 +1356,9 @@ public class GraphApiService
         string tenantId, string appId, CancellationToken ct = default, IEnumerable<string>? scopes = null,
         bool logWarningOnCreateFailure = true)
     {
+        // Ensuring a resource or app SP during setup is steady-state provisioning, not bootstrap enumeration.
+        using var steadyStateScope = BeginSteadyStateLookupScope();
+
         // Try existing
         var spId = await LookupServicePrincipalByAppIdAsync(tenantId, appId, ct, scopes);
         if (!string.IsNullOrWhiteSpace(spId)) return spId;

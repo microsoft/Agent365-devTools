@@ -75,6 +75,9 @@ public static class ErrorMessages
     public const string BootstrapQueryRateLimitExceeded =
         "Bootstrap directory query rate limit exceeded. Too many service principal or application lookups were triggered in a short window.";
 
+    public const string AuthThrottleLockContention =
+        "Another 'a365' CLI process currently holds the local authentication state lock.";
+
     #endregion
 
 }

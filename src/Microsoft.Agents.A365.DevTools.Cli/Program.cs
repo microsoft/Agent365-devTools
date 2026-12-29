@@ -250,7 +250,10 @@ class Program
             {
                 try
                 {
-                    await configService.TryResolveClientAppIdAsync(graphApiService);
+                    using (graphApiService.BeginSteadyStateLookupScope())
+                    {
+                        await configService.TryResolveClientAppIdAsync(graphApiService);
+                    }
                 }
                 catch (RateLimitExceededException ex)
                 {

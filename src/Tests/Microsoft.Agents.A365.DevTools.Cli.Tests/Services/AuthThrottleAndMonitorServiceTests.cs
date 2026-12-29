@@ -14,6 +14,7 @@ using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -580,6 +581,64 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task AuthenticationService_DeviceCodeBatchScopeWithForceRefresh_ResetsPriorSessionOnceAndReusesAcrossAudiences()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var recordedAttempts = 0;
+        using var throttle = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = false,
+                DeviceCodePolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 3,
+                    MaxAttemptsPerWindow = 5
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask,
+            onSecurityEvent: evt =>
+            {
+                if (evt.Operation == AuthThrottleOperation.DeviceCodeSignIn && evt.Kind == AuthSecurityEventKind.AttemptRecorded)
+                    recordedAttempts++;
+            });
+
+        var fakeCredential = new FakeTokenCredential("eyJhbGciOiJub25lIn0.e30.");
+        var authService = new TestAuthenticationService(
+            NullLogger<AuthenticationService>.Instance,
+            throttle,
+            fakeCredential);
+
+        // Warm an initial session first.
+        await authService.GetAccessTokenAsync("00000000-0000-0000-0000-000000000001", tenantId: ValidTenantId, useInteractiveBrowser: false);
+        authService.DeviceCodeCredentialCreations.Should().Be(1);
+        recordedAttempts.Should().Be(1);
+
+        // Now run a 7-audience forced refresh batch: it must reset the prior session ONCE and reuse the fresh session for all 7 audiences.
+        using (authService.BeginDeviceCodeBatchScope())
+        {
+            for (int i = 1; i <= 7; i++)
+            {
+                await authService.GetAccessTokenAsync(
+                    $"00000000-0000-0000-0000-{i:D12}",
+                    tenantId: ValidTenantId,
+                    forceRefresh: true,
+                    useInteractiveBrowser: false);
+            }
+        }
+
+        authService.DeviceCodeCredentialCreations.Should().Be(2,
+            because: "forceRefresh inside a multi-audience batch must reset the cached DeviceCodeCredential once rather than once per audience");
+        recordedAttempts.Should().Be(2,
+            because: "all 7 audiences in the forced-refresh batch must share one interactive device-code quota charge");
+        fakeCredential.Calls.Should().Be(8,
+            because: "1 initial call plus 7 audience token acquisitions must all execute against the credential");
+    }
+
+    [Fact]
     public async Task EnforceAsync_WithPreCanceledToken_ThrowsOperationCanceledWithoutConsumingQuota()
     {
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
@@ -623,7 +682,7 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task EnforceAsync_WhenCrossProcessLockHeldByAnotherProcess_FailsClosedWithoutTouchingStateFile()
+    public async Task EnforceAsync_WhenCrossProcessLockHeldByAnotherProcess_FailsClosedWithBenignMessageWithoutTouchingStateFile()
     {
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
         var statePath = Path.Combine(_tempStateDir, AuthThrottleAndMonitorService.StateFileName);
@@ -634,8 +693,10 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
         // Hold the cross-process lock exclusively to simulate another process inside the critical section.
         using var heldLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
+        var logger = new RecordingLogger();
+        var emittedEvents = new List<AuthSecurityEvent>();
         using var throttle = new AuthThrottleAndMonitorService(
-            NullLogger.Instance,
+            logger,
             new AuthThrottleOptions
             {
                 PersistToDisk = true,
@@ -650,15 +711,145 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
             },
             timeProvider: clock,
             delayAsync: (_, _) => Task.CompletedTask,
-            onSecurityEvent: null,
+            onSecurityEvent: emittedEvents.Add,
             maxCrossProcessLockAttempts: 2);
 
         var act = () => throttle.EnforceBootstrapQueryAsync(ValidTenantId, "contended-lookup");
 
-        await act.Should().ThrowAsync<RateLimitExceededException>(
-            because: "when cross-process lock acquisition times out under contention the service must fail closed rather than touching shared state unlocked");
+        var ex = (await act.Should().ThrowAsync<RateLimitExceededException>(
+            because: "when cross-process lock acquisition times out under contention the service must fail closed rather than touching shared state unlocked")).Which;
+        ex.IsLockContention.Should().BeTrue(
+            because: "lock contention must be distinguished from a quota violation");
+        ex.IssueDescription.Should().Contain("Another 'a365' CLI process",
+            because: "lock contention from a concurrent CLI invocation must report a benign contention message");
+        ex.IssueDescription.Should().NotContain("rate limit exceeded",
+            because: "lock contention is not a rate-limit abuse event");
+        emittedEvents.Should().BeEmpty(
+            because: "benign lock contention must not emit a RateLimitExceeded security alert");
+        logger.Entries.Should().NotContain(e => e.Message.Contains("Security alert", StringComparison.OrdinalIgnoreCase),
+            because: "concurrent CLI lock contention must not log a Security alert");
         (await File.ReadAllTextAsync(statePath)).Should().Be(sentinelJson,
             because: "the persisted state file must never be overwritten without holding the cross-process lock");
+    }
+
+    [Fact]
+    public async Task EnforceAsync_WithSymlinkOrJunctionStateDirectory_RejectsBeforeCreatingOrChangingTargetPermissions()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var targetDir = Path.Combine(_tempStateDir, "real-target");
+        Directory.CreateDirectory(targetDir);
+
+        UnixFileMode? originalUnixMode = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            originalUnixMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            File.SetUnixFileMode(targetDir, originalUnixMode.Value);
+        }
+
+        var linkDir = Path.Combine(_tempStateDir, "linked-state");
+        Directory.CreateDirectory(linkDir);
+        FileSystemLinks.ReplaceWithDirectoryLink(linkDir, targetDir);
+
+        // Direct symlink/junction state directory must be rejected before creating files or running chmod.
+        AuthThrottleAndMonitorService.TryEnsureOwnerOnlyDirectory(linkDir).Should().BeFalse(
+            because: "TryEnsureOwnerOnlyDirectory must reject a symbolic link or junction before creating or changing permissions");
+
+        // Nested child below a symlink/junction parent must also be rejected before Directory.CreateDirectory traverses it.
+        var nestedUnderLink = Path.Combine(linkDir, "nested", "state");
+        AuthThrottleAndMonitorService.TryEnsureOwnerOnlyDirectory(nestedUnderLink).Should().BeFalse(
+            because: "creating directories beneath a symlinked parent would write into the link target");
+        Directory.Exists(Path.Combine(targetDir, "nested")).Should().BeFalse(
+            because: "no directory may be created inside the symlink target");
+
+        using var service = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = true,
+                StateDirectory = linkDir,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 5,
+                    MaxAttemptsPerWindow = 2
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        await service.EnforceBootstrapQueryAsync(ValidTenantId, "symlink-test-1");
+        await service.EnforceBootstrapQueryAsync(ValidTenantId, "symlink-test-2");
+
+        Directory.GetFileSystemEntries(targetDir).Should().BeEmpty(
+            because: "neither lock files nor throttle state files may be created through a symlinked state directory");
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.GetUnixFileMode(targetDir).Should().Be(originalUnixMode!.Value,
+                because: "rejecting a symlinked state directory must happen before SetUnixFileMode so the target directory's permissions remain untouched");
+        }
+
+        // In-memory quota tracking must still enforce the cap even when disk persistence is rejected.
+        var third = () => service.EnforceBootstrapQueryAsync(ValidTenantId, "symlink-test-3");
+        await third.Should().ThrowAsync<RateLimitExceededException>(
+            because: "rejecting a symlinked state directory must degrade cleanly to in-memory quota enforcement");
+    }
+
+    [Fact]
+    public async Task EnforceAsync_WithMaxAttemptsAboveDefaultHistoryTrim_EnforcesConfiguredCapAt205()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        using var service = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = true,
+                StateDirectory = _tempStateDir,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 200,
+                    MaxAttemptsPerWindow = 205
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        for (int i = 0; i < 205; i++)
+        {
+            await service.EnforceBootstrapQueryAsync(ValidTenantId, $"cap-{i}");
+        }
+
+        var act = () => service.EnforceBootstrapQueryAsync(ValidTenantId, "cap-206");
+        var ex = (await act.Should().ThrowAsync<RateLimitExceededException>(
+            because: "retained timestamp history must scale with MaxAttemptsPerWindow so policies above 200 still enforce their configured cap")).Which;
+        ex.AttemptCount.Should().Be(205);
+        ex.MaxAttempts.Should().Be(205);
+    }
+
+    [Fact]
+    public void Constructor_WithMaxAttemptsExceedingUpperBound_ThrowsArgumentOutOfRangeException()
+    {
+        var act = () => new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = false,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 100,
+                    MaxAttemptsPerWindow = 10_001
+                }
+            });
+
+        act.Should().Throw<ArgumentOutOfRangeException>(
+            because: "unreasonably large MaxAttemptsPerWindow ceilings must be rejected by ValidatePolicy");
     }
 
     [Fact]
@@ -1027,27 +1218,42 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
 
         try
         {
+            using var startBarrier = new Barrier(instances.Length);
             var admitted = 0;
             var blocked = 0;
-            var tasks = instances.Select(async (svc, idx) =>
+            var lockContentionFailures = 0;
+
+            // Spawn dedicated OS threads gated behind a Barrier so all 8 instances truly race on the lock file.
+            var tasks = instances.Select((svc, idx) => Task.Factory.StartNew(async () =>
             {
+                startBarrier.SignalAndWait(TimeSpan.FromSeconds(10)).Should().BeTrue(
+                    because: "all 8 concurrent workers must release together to create real cross-process lock contention");
                 try
                 {
                     await svc.EnforceBootstrapQueryAsync(ValidTenantId, $"proc-{idx}");
                     Interlocked.Increment(ref admitted);
                 }
-                catch (RateLimitExceededException)
+                catch (RateLimitExceededException ex)
                 {
-                    Interlocked.Increment(ref blocked);
+                    if (ex.IsLockContention)
+                    {
+                        Interlocked.Increment(ref lockContentionFailures);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref blocked);
+                    }
                 }
-            });
+            }, TaskCreationOptions.LongRunning).Unwrap()).ToArray();
 
             await Task.WhenAll(tasks);
 
+            lockContentionFailures.Should().Be(0,
+                because: "serialized cross-process lock acquisition should complete cleanly without timing out under 8-way contention");
             admitted.Should().Be(3,
                 because: "the cross-process lock file must serialize read-check-reserve-write across concurrent instances so exact quota is never exceeded");
             blocked.Should().Be(5,
-                because: "all attempts beyond MaxAttemptsPerWindow = 3 must be rejected");
+                because: "all attempts beyond MaxAttemptsPerWindow = 3 must be rejected by the quota cap");
             File.Exists(Path.Combine(_tempStateDir, AuthThrottleAndMonitorService.LockFileName)).Should().BeTrue(
                 because: "cross-process synchronization must use the dedicated lock file");
         }
@@ -1460,6 +1666,142 @@ public class AuthThrottleAndMonitorServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SetupHelpers_EnsureResourcePermissionsAsync_SpPropagationRetryLoopDoesNotConsumeBootstrapQuota()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var bootstrapAttempts = 0;
+        using var throttle = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = false,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 1,
+                    MaxAttemptsPerWindow = 1
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask,
+            onSecurityEvent: evt =>
+            {
+                if (evt.Operation == AuthThrottleOperation.BootstrapQuery && evt.Kind == AuthSecurityEventKind.AttemptRecorded)
+                    bootstrapAttempts++;
+            });
+
+        var bpSpLookupAttempts = 0;
+        const string blueprintAppId = "33333333-3333-3333-3333-333333333333";
+        const string resourceAppId = "44444444-4444-4444-4444-444444444444";
+
+        using var handler = new StaticResponseHandler(req =>
+        {
+            var pathAndQuery = req.RequestUri!.PathAndQuery;
+            if (pathAndQuery.Contains("/v1.0/me", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"user-1"}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (pathAndQuery.Contains(blueprintAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                bpSpLookupAttempts++;
+                // Simulate Azure AD SP propagation lag: first 4 attempts return empty, 5th succeeds.
+                var json = bpSpLookupAttempts < 5
+                    ? """{"value":[]}"""
+                    : """{"value":[{"id":"bp-sp-obj-1"}]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (pathAndQuery.Contains(resourceAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"value":[{"id":"res-sp-obj-1"}]}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (pathAndQuery.Contains("/oauth2PermissionGrants", StringComparison.OrdinalIgnoreCase))
+            {
+                if (req.Method == HttpMethod.Get)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"value":[]}""", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent("""{"id":"grant-1"}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"value":[]}""", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var auth = Substitute.For<IAuthenticationService>();
+        auth.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("fake-token"));
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(Task.FromResult<string?>("fake-token"));
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+
+        var graph = new GraphApiService(
+            NullLogger<GraphApiService>.Instance,
+            executor,
+            auth,
+            handler,
+            tokenProvider: tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null),
+            graphBaseUrl: null,
+            retryHelper: new RetryHelper(NullLogger.Instance, maxRetries: 1, baseDelaySeconds: 0),
+            agentRegistryRetryDelay: TimeSpan.Zero,
+            authThrottle: throttle);
+        var blueprintService = new AgentBlueprintService(NullLogger<AgentBlueprintService>.Instance, graph);
+        var config = new Agent365Config
+        {
+            TenantId = ValidTenantId,
+            ClientAppId = ValidClientAppId,
+            AgentBlueprintId = blueprintAppId
+        };
+
+        await SetupHelpers.EnsureResourcePermissionsAsync(
+            graph,
+            blueprintService,
+            config,
+            resourceAppId,
+            "TestResource",
+            ["User.Read"],
+            NullLogger.Instance,
+            addToRequiredResourceAccess: false,
+            setInheritablePermissions: false,
+            setupResults: null,
+            ct: CancellationToken.None,
+            spPropagationBaseDelaySeconds: 0);
+
+        bpSpLookupAttempts.Should().Be(5,
+            because: "all 5 attempts of the SP propagation retry loop must execute until the blueprint SP appears");
+        bootstrapAttempts.Should().Be(0,
+            because: "steady-state SP propagation retries and resource SP resolution during setup must not burn the 30/5min bootstrap quota");
+    }
+
+    [Fact]
     public void ProgramConfigureServices_ResolvesSharedAuthThrottleIntoAllCoreServices()
     {
         var services = new ServiceCollection();
@@ -1532,8 +1874,13 @@ public class AuthThrottleCommandInvocationTests : IDisposable
         TokenCredential deviceCodeCredential)
         : AuthenticationService(logger, authThrottle)
     {
-        protected override TokenCredential CreateDeviceCodeCredential(string clientId, string tenantId) =>
-            deviceCodeCredential;
+        public int DeviceCodeCredentialCreations { get; private set; }
+
+        protected override TokenCredential CreateDeviceCodeCredential(string clientId, string tenantId)
+        {
+            DeviceCodeCredentialCreations++;
+            return deviceCodeCredential;
+        }
     }
 
     private sealed class ScriptedTokenCredential(Func<int, AccessToken> factory) : TokenCredential
@@ -1673,6 +2020,162 @@ public class AuthThrottleCommandInvocationTests : IDisposable
             because: "all 7 per-server manifest audiences (plus the shared ATG seed audience) must acquire tokens");
         recordedAttempts.Should().Be(1,
             because: "a successful multi-audience device-code run must be charged once per command");
+    }
+
+    [Fact]
+    public async Task GetTokenSubcommand_MultiAudienceDeviceCodeWithForceRefresh_SucceedsAcrossSevenAudiencesChargingOnce()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var recordedAttempts = 0;
+        using var throttle = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = false,
+                DeviceCodePolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 3,
+                    MaxAttemptsPerWindow = 5
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask,
+            onSecurityEvent: evt =>
+            {
+                if (evt.Operation == AuthThrottleOperation.DeviceCodeSignIn && evt.Kind == AuthSecurityEventKind.AttemptRecorded)
+                    recordedAttempts++;
+            });
+
+        var servers = Enumerable.Range(1, 7).Select(i => new
+        {
+            mcpServerName = $"mcp_ForceServer{i}",
+            mcpServerUniqueName = $"mcp_ForceServer{i}",
+            audience = $"00000000-0000-0000-0000-{i:D12}",
+            scope = "McpServers.Read.All"
+        }).ToArray();
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(new { mcpServers = servers }));
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "a365.config.json"), "{}");
+
+        var fakeCredential = new ScriptedTokenCredential(n =>
+            new AccessToken($"eyJhbGciOiJub25lIn0.e30.force{n}", DateTimeOffset.UtcNow.AddHours(1)));
+        var authService = new TestAuthenticationService(
+            NullLogger<AuthenticationService>.Instance,
+            throttle,
+            fakeCredential);
+
+        var configService = Substitute.For<IConfigService>();
+        configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+        {
+            TenantId = ValidTenantId,
+            ClientAppId = ValidClientAppId,
+            Environment = "prod"
+        });
+
+        Environment.CurrentDirectory = _tempDir;
+        var command = GetTokenSubcommand.CreateCommand(
+            NullLogger.Instance,
+            configService,
+            authService);
+
+        var exitCode = await command.InvokeAsync(
+            ["--manifest", manifestPath, "--device-code", "--force-refresh", "--output", "json"]);
+
+        exitCode.Should().Be(0,
+            because: "get-token --manifest --device-code --force-refresh with 7 audiences must not exhaust the 5-attempt device-code quota");
+        authService.DeviceCodeCredentialCreations.Should().Be(1,
+            because: "--force-refresh must reset the interactive device-code session once per batch, not once per audience");
+        fakeCredential.Calls.Should().BeGreaterThanOrEqualTo(7,
+            because: "all 7 per-server manifest audiences (plus the shared ATG seed audience) must acquire fresh tokens");
+        recordedAttempts.Should().Be(1,
+            because: "a forced-refresh multi-audience device-code batch must charge the interactive sign-in quota only once");
+    }
+
+    [Fact]
+    public async Task ConfigService_StartupClientAppPreResolution_DoesNotConsumeBootstrapQueryQuota()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero));
+        var bootstrapAttempts = 0;
+        using var throttle = new AuthThrottleAndMonitorService(
+            NullLogger.Instance,
+            new AuthThrottleOptions
+            {
+                PersistToDisk = false,
+                BootstrapQueryPolicy = new AuthThrottlePolicy
+                {
+                    Window = TimeSpan.FromMinutes(5),
+                    MinCooldown = TimeSpan.Zero,
+                    AnomalyThreshold = 1,
+                    MaxAttemptsPerWindow = 1
+                }
+            },
+            timeProvider: clock,
+            delayAsync: (_, _) => Task.CompletedTask,
+            onSecurityEvent: evt =>
+            {
+                if (evt.Operation == AuthThrottleOperation.BootstrapQuery && evt.Kind == AuthSecurityEventKind.AttemptRecorded)
+                    bootstrapAttempts++;
+            });
+
+        // Exhaust the bootstrap quota beforehand to verify startup pre-resolution is exempt and never warns/fails.
+        await throttle.EnforceBootstrapQueryAsync(ValidTenantId, "prior-bootstrap");
+        bootstrapAttempts.Should().Be(1);
+
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
+        {
+            tenantId = ValidTenantId,
+            clientAppId = AuthenticationConstants.WellKnownClientAppId,
+            environment = "prod"
+        }));
+
+        using var handler = new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"value":[{"id":"fp-sp-1"}]}""", Encoding.UTF8, "application/json")
+            }));
+
+        var auth = Substitute.For<IAuthenticationService>();
+        auth.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("fake-token"));
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+
+        var graph = new GraphApiService(
+            NullLogger<GraphApiService>.Instance,
+            executor,
+            auth,
+            handler,
+            tokenProvider: null,
+            loginHintResolver: () => Task.FromResult<string?>(null),
+            graphBaseUrl: null,
+            retryHelper: new RetryHelper(NullLogger.Instance, maxRetries: 1, baseDelaySeconds: 0),
+            agentRegistryRetryDelay: TimeSpan.Zero,
+            authThrottle: throttle);
+
+        Environment.CurrentDirectory = _tempDir;
+        var configService = new ConfigService(NullLogger<ConfigService>.Instance);
+
+        for (int i = 0; i < 5; i++)
+        {
+            await configService.TryResolveClientAppIdAsync(graph);
+        }
+
+        bootstrapAttempts.Should().Be(1,
+            because: "startup client-app pre-resolution must run inside steady-state lookup scope so repeated CLI commands do not burn bootstrap quota");
+    }
+
+    private sealed class DelegateHttpMessageHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            handler(request, cancellationToken);
     }
 
     [Fact]

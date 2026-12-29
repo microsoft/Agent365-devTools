@@ -36,8 +36,7 @@ public sealed class InteractiveGraphAuthService : IDisposable
     private readonly string[] _requiredScopes;
     private readonly IAuthThrottleAndMonitorService? _authThrottle;
     private readonly SemaphoreSlim _clientLock = new(1, 1);
-    private GraphServiceClient? _cachedClient;
-    private string? _cachedTenantId;
+    private readonly Dictionary<string, GraphServiceClient> _cachedClients = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
 
     private static readonly string[] RequiredScopes = AuthenticationConstants.BlueprintInteractiveAuthScopes;
@@ -101,10 +100,10 @@ public sealed class InteractiveGraphAuthService : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (_cachedClient != null && _cachedTenantId == tenantId)
+            if (_cachedClients.TryGetValue(tenantId, out var cachedClient))
             {
                 _logger.LogDebug("Reusing cached Graph client for tenant {TenantId}", tenantId);
-                return _cachedClient;
+                return cachedClient;
             }
 
             _logger.LogInformation("Authenticating to Microsoft Graph...");
@@ -168,7 +167,7 @@ public sealed class InteractiveGraphAuthService : IDisposable
 
             _logger.LogInformation("Successfully authenticated to Microsoft Graph!");
 
-            // Remove Kiota's RetryHandler so RateLimitingHttpHandler is the single owner of bounded 429/503 retries and timeouts.
+            // Remove Kiota's RetryHandler so RateLimitingHttpHandler is the single owner of bounded 429/503/504 retries and timeouts.
             var graphHandlers = GraphClientFactory.CreateDefaultHandlers();
             for (int i = graphHandlers.Count - 1; i >= 0; i--)
             {
@@ -203,10 +202,8 @@ public sealed class InteractiveGraphAuthService : IDisposable
                 throw;
             }
 
-            var previousClient = _cachedClient;
-            _cachedClient = graphClient;
-            _cachedTenantId = tenantId;
-            previousClient?.Dispose();
+            // Retain per-tenant clients until service disposal so switching tenants never disposes an active caller's client.
+            _cachedClients[tenantId] = graphClient;
 
             return graphClient;
         }
@@ -225,9 +222,11 @@ public sealed class InteractiveGraphAuthService : IDisposable
             return;
 
         _disposed = true;
-        _cachedClient?.Dispose();
-        _cachedClient = null;
-        _cachedTenantId = null;
+        foreach (var client in _cachedClients.Values)
+        {
+            client.Dispose();
+        }
+        _cachedClients.Clear();
         _clientLock.Dispose();
     }
 
