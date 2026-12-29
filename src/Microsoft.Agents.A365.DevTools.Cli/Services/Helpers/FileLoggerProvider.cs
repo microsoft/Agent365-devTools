@@ -27,6 +27,25 @@ public sealed class FileLoggerProvider : ILoggerProvider
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly HashSet<string> SecretPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Secret",
+        "ClientSecret",
+        "AgentBlueprintClientSecret",
+        "IdpClientSecret",
+        "SecretText",
+        "Password",
+        "Token",
+        "AccessToken",
+        "RefreshToken",
+        "IdToken",
+        "AuthToken",
+        "BearerToken",
+        "ApiKey",
+        "PrivateKey",
+        "ClientKey"
+    };
+
     private static readonly HashSet<string> TenantPropertyNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "TenantId",
@@ -295,7 +314,8 @@ public sealed class FileLoggerProvider : ILoggerProvider
         }
 
         private static bool IsSensitivePropertyKey(string key) =>
-            TenantPropertyNames.Contains(key)
+            SecretPropertyNames.Contains(key)
+            || TenantPropertyNames.Contains(key)
             || UserPropertyNames.Contains(key)
             || AgentNamePropertyNames.Contains(key)
             || ObjectIdPropertyNames.Contains(key)
@@ -316,6 +336,9 @@ public sealed class FileLoggerProvider : ILoggerProvider
             var stringValue = Convert.ToString(value, CultureInfo.InvariantCulture);
             if (string.IsNullOrWhiteSpace(stringValue))
                 return value;
+
+            if (SecretPropertyNames.Contains(key))
+                return "<REDACTED>";
 
             if (string.Equals(key, "CommandLine", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "Args", StringComparison.OrdinalIgnoreCase))

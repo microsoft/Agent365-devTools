@@ -3,6 +3,7 @@
 
 using System.CommandLine;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
@@ -853,6 +854,26 @@ public class CleanupCommand
                 if (!string.IsNullOrWhiteSpace(config.ClientAppId))
                     agentBlueprintService.CustomClientAppId = config.ClientAppId;
 
+                // Delete agent user before its parent agent identity service principal via Graph.
+                if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
+                {
+                    var agentUserId = CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId));
+                    logger.LogInformation("Deleting agent user...");
+                    var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(config.TenantId, agentUserId, ct);
+                    if (userDeleted)
+                    {
+                        logger.LogInformation(
+                            agentBlueprintService.LastUserDeleteOutcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent
+                                ? "Agent user was already absent in Entra ID"
+                                : "Agent user deleted");
+                    }
+                    else
+                    {
+                        logger.LogWarning("Failed to delete agent user {UserId}", agentUserId);
+                        instanceHasFailures = true;
+                    }
+                }
+
                 // Delete agent identity service principal via Graph (handles SP object ID and 404 retries).
                 if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
                 {
@@ -869,26 +890,6 @@ public class CleanupCommand
                     else
                     {
                         logger.LogWarning("Failed to delete agent identity service principal {SpId}", identitySpId);
-                        instanceHasFailures = true;
-                    }
-                }
-
-                // Delete agent user via Graph (handles agent user endpoint and 404 retries).
-                if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
-                {
-                    var agentUserId = CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId));
-                    logger.LogInformation("Deleting agent user...");
-                    var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(config.TenantId, agentUserId, ct);
-                    if (userDeleted)
-                    {
-                        logger.LogInformation(
-                            agentBlueprintService.LastUserDeleteOutcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent
-                                ? "Agent user was already absent in Entra ID"
-                                : "Agent user deleted");
-                    }
-                    else
-                    {
-                        logger.LogWarning("Failed to delete agent user {UserId}", agentUserId);
                         instanceHasFailures = true;
                     }
                 }
@@ -1152,15 +1153,36 @@ public class CleanupCommand
                 else
                 {
                     logger.LogWarning("Failed to delete agent blueprint application (will continue with other resources)");
-                    logger.LogWarning("Local configuration will still be cleared at the end");
                     hasFailures = true;
                 }
             }
 
-            // 3. Delete agent identity service principal(s).
+            // 3. Delete agent user before its parent agent identity service principal(s).
+            var deletedUserIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
+            {
+                var agentUserId = CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId));
+                logger.LogInformation("Deleting agent user...");
+                var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(config.TenantId, agentUserId, ct);
+                if (userDeleted)
+                {
+                    deletedUserIds.Add(agentUserId);
+                    logger.LogInformation(
+                        agentBlueprintService.LastUserDeleteOutcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent
+                            ? "Agent user was already absent in Entra ID"
+                            : "Agent user deleted");
+                }
+                else
+                {
+                    logger.LogWarning("Failed to delete agent user {UserId}", agentUserId);
+                    hasFailures = true;
+                }
+            }
+
+            // 4. Delete agent identity service principal(s).
             // First delete the one recorded in config (fast path, no extra Graph query).
             // Then query Entra for any additional identities linked to the blueprint that
-            // may not be in config — mirrors what 'cleanup blueprint' does, and handles the
+            // may not be in config -- mirrors what 'cleanup blueprint' does, and handles the
             // case where AgenticAppId is missing (e.g. bootstrap cleanup without --agent-name).
             var deletedIdentityIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var confirmedDeletedIdentitySps = 0;
@@ -1191,7 +1213,6 @@ public class CleanupCommand
                 else
                 {
                     logger.LogWarning("Failed to delete agent identity service principal (will continue with other resources)");
-                    logger.LogWarning("Local configuration will still be cleared at the end");
                     hasFailures = true;
                 }
             }
@@ -1206,6 +1227,29 @@ public class CleanupCommand
 
                     foreach (var instance in linkedInstances)
                     {
+                        if (!string.IsNullOrWhiteSpace(instance.AgentUserId) &&
+                            !deletedUserIds.Contains(instance.AgentUserId))
+                        {
+                            logger.LogInformation("Deleting linked agent user {UserId} for instance {DisplayName}...",
+                                instance.AgentUserId, instance.DisplayName ?? "(unnamed)");
+
+                            var linkedUserDeleted = await agentBlueprintService.DeleteAgentUserAsync(
+                                config.TenantId, instance.AgentUserId, ct);
+                            if (linkedUserDeleted)
+                            {
+                                deletedUserIds.Add(instance.AgentUserId);
+                                logger.LogInformation(
+                                    agentBlueprintService.LastUserDeleteOutcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent
+                                        ? "Linked agent user was already absent in Entra ID"
+                                        : "Linked agent user deleted");
+                            }
+                            else
+                            {
+                                logger.LogWarning("Failed to delete linked agent user {UserId}", instance.AgentUserId);
+                                hasFailures = true;
+                            }
+                        }
+
                         if (string.IsNullOrWhiteSpace(instance.IdentitySpId) ||
                             deletedIdentityIds.Contains(instance.IdentitySpId))
                             continue;
@@ -1234,30 +1278,7 @@ public class CleanupCommand
                 }
                 catch (Exception ex)
                 {
-                    logger.LogWarning("Could not query linked agent identities from Entra (non-fatal): {Message}", ex.Message);
-                }
-            }
-
-            // 4. Delete agent user (treat Azure CLI 404/ResourceNotFound as already-absent so retries succeed).
-            if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
-            {
-                logger.LogInformation("Deleting agent user...");
-                var userDeleteResult = await executor.ExecuteAsync("az", $"ad user delete --id {CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId))}", null, true, false, ct);
-                if (userDeleteResult.Success)
-                {
-                    logger.LogInformation("Agent user deleted");
-                }
-                else if (IsAzureResourceNotFound(userDeleteResult))
-                {
-                    logger.LogDebug(
-                        "Agent user cleanup outcome via az CLI (tenant: {TenantId}, agentUserId: {AgentUserId}, outcome: already-absent).",
-                        LogRedactionService.RedactTenantId(config.TenantId),
-                        LogRedactionService.RedactObjectId(config.AgenticUserId));
-                    logger.LogInformation("Agent user was already absent in Entra ID");
-                }
-                else
-                {
-                    logger.LogWarning("Failed to delete agent user (exit code {ExitCode})", userDeleteResult.ExitCode);
+                    logger.LogWarning("Could not query linked agent identities from Entra: {Message}", ex.Message);
                     hasFailures = true;
                 }
             }
@@ -1452,18 +1473,25 @@ public class CleanupCommand
         logger.LogInformation("");
     }
 
+    private static readonly Regex AzureResourceNotFoundPattern = new(
+        @"\b(?:Request_ResourceNotFound|ResourceNotFound|Directory_ObjectNotFound|HTTP\s+404|Status(?:\s*Code)?\s*[:=]\s*404|404\s+Not\s*Found|NotFound)\b|\(404\)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
     /// <summary>
-    /// Returns true when an Azure CLI delete failed solely because the target Entra object no longer exists.
+    /// Returns true only when an Azure CLI delete failed with an explicit resource-not-found code,
+    /// excluding Entra authentication errors (AADSTS*) that also contain "does not exist".
     /// </summary>
-    private static bool IsAzureResourceNotFound(CommandResult result)
+    internal static bool IsAzureResourceNotFound(CommandResult result)
     {
         var error = result.StandardError;
         if (string.IsNullOrWhiteSpace(error))
             return false;
 
-        return error.Contains("ResourceNotFound", StringComparison.OrdinalIgnoreCase)
-            || error.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
-            || error.Contains("could not be found", StringComparison.OrdinalIgnoreCase);
+        if (error.Contains("AADSTS", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return AzureResourceNotFoundPattern.IsMatch(error);
     }
 
     /// <summary>

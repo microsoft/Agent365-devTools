@@ -211,10 +211,24 @@ public static class CommandStringHelper
         if (string.IsNullOrEmpty(arg) || !arg.Any(char.IsWhiteSpace))
             return arg;
 
-        return arg.Contains('\'', StringComparison.Ordinal)
-            ? $"\"{arg}\""
-            : $"'{arg}'";
+        // Keep inline option prefixes and delimiters outside quotes so CLI option redactors still match.
+        if (arg[0] == '-')
+        {
+            var delimiterIndex = arg.IndexOfAny(['=', ':']);
+            if (delimiterIndex > 1 && !arg[..delimiterIndex].Any(char.IsWhiteSpace))
+                return arg[..(delimiterIndex + 1)] + QuoteValue(arg[(delimiterIndex + 1)..]);
+
+            if (TrySplitBundledAttachedAgentName(arg, out var shortPrefix, out var attachedValue))
+                return shortPrefix + QuoteValue(attachedValue);
+        }
+
+        return QuoteValue(arg);
     }
+
+    private static string QuoteValue(string value) =>
+        value.Contains('\'', StringComparison.Ordinal)
+            ? $"\"{value}\""
+            : $"'{value}'";
 
     private static bool IsBundledShortAgentNameOption(string token)
     {

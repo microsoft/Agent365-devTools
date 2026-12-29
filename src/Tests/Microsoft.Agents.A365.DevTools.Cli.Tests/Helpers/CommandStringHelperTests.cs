@@ -316,4 +316,39 @@ public class CommandStringHelperTests
         result.Should().Be("a365 setup all --agent-name 'Demo Agent' --tenant-id example.org --auth-token <redacted>",
             because: "interactive console banners should stay copyable for operators while masking secret options");
     }
+
+    [Fact]
+    public void FormatForConsole_InlineAndAttachedOptionsWithSpaces_QuotesOnlyValueAndPreservesWindowsPaths()
+    {
+        var result = CommandStringHelper.FormatForConsole(
+            "a365",
+            [
+                "setup", "all",
+                "--agent-name=Demo Agent",
+                "--agent-name:Second Agent",
+                "--agent-name=O'Brien Agent",
+                "-n=Short Equals",
+                "-vn:Bundled Colon",
+                "-nAttached Agent",
+                "-vnBundled Attached",
+                @"C:\Users\Example User\a365.config.json"
+            ]);
+
+        result.Should().Contain("--agent-name='Demo Agent'",
+            because: "quoting only the value keeps whitespace before --agent-name so downstream log redactors match");
+        result.Should().Contain("--agent-name:'Second Agent'",
+            because: "colon-delimited inline options must keep the option prefix and ':' outside quotes");
+        result.Should().Contain("--agent-name=\"O'Brien Agent\"",
+            because: "values containing single quotes must use double quotes around only the value");
+        result.Should().Contain("-n='Short Equals'",
+            because: "inline short options must keep -n= outside quotes");
+        result.Should().Contain("-vn:'Bundled Colon'",
+            because: "bundled short options with ':' must keep -vn: outside quotes");
+        result.Should().Contain("-n'Attached Agent'",
+            because: "attached short options must keep -n outside quotes");
+        result.Should().Contain("-vn'Bundled Attached'",
+            because: "bundled attached short options must keep -vn outside quotes");
+        result.Should().Contain(@"'C:\Users\Example User\a365.config.json'",
+            because: "Windows paths containing a drive colon do not start with '-' and must be quoted as a single argument");
+    }
 }

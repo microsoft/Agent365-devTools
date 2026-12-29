@@ -170,6 +170,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 return null;
             }
 
+            var acquiredViaPowerShell = false;
             if (string.IsNullOrWhiteSpace(token))
             {
                 if (!string.Equals(resolvedAuthorityHost, ConfigConstants.DefaultAuthorityHost, StringComparison.OrdinalIgnoreCase)
@@ -209,6 +210,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                         LogResultFailure(result);
                     }
                 }
+
+                acquiredViaPowerShell = !string.IsNullOrWhiteSpace(token);
             }
 
             if (string.IsNullOrWhiteSpace(token))
@@ -264,7 +267,10 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                         forceRefresh: true, useDeviceCode: useDeviceCode);
 
                 if (!string.IsNullOrWhiteSpace(retryToken))
+                {
                     token = retryToken;
+                    acquiredViaPowerShell = false;
+                }
 
                 // Fail fast if the retry also returned the wrong tenant — caching and returning
                 // a known-bad token would produce the same misleading 403s the fix is meant to prevent.
@@ -291,7 +297,12 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 ?? JwtHelper.TryDecodeClaim(token, "preferred_username")
                 ?? JwtHelper.TryDecodeClaim(token, "unique_name");
             var observedTenant = JwtHelper.TryDecodeClaim(token, "tid");
-            var effectiveClientAppId = ResolveMsalClientAppId(clientAppId, useDeviceCode);
+            var observedClientAppId = JwtHelper.TryDecodeClaim(token, "appid")
+                ?? JwtHelper.TryDecodeClaim(token, "azp");
+            var effectiveClientAppId = !string.IsNullOrWhiteSpace(observedClientAppId)
+                ? observedClientAppId
+                : ResolveMsalClientAppId(clientAppId, useDeviceCode)
+                    ?? (acquiredViaPowerShell ? AuthenticationConstants.GraphPowershellClientId : null);
             _logger.LogDebug(
                 "Graph token issued (requestedTenant: {RequestedTenant}, observedTenant: {TenantId}, requestedLoginHint: {LoginHint}, observedUser: {User}, clientApp: {ClientAppId}, scopes: {Scopes}, expirySource: {ExpirySource}, expiresOn: {Exp:O}).",
                 LogRedactionService.RedactTenantId(tenantId),

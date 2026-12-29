@@ -1024,8 +1024,15 @@ public sealed class A365CreateInstanceRunner
         }
 
         instance[name] = value;
-        _logger.LogInformation("Added/Updated field {Name} = {Value}", name, value);
+        var loggedValue = IsSecretFieldName(name) ? "<REDACTED>" : value;
+        _logger.LogInformation("Added/Updated field {Name} = {Value}", name, loggedValue);
     }
+
+    private static bool IsSecretFieldName(string name) =>
+        name.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("token", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("key", StringComparison.OrdinalIgnoreCase);
 
     private async Task SaveInstanceAsync(string path, JsonObject instance, CancellationToken cancellationToken)
     {

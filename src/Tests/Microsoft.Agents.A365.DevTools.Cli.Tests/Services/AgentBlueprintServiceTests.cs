@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
@@ -869,14 +870,59 @@ public class AgentBlueprintServiceTests
         var (service, handler) = CreateServiceWithFakeHandler();
         using (handler)
         {
-            // Queue HTTP response for DELETE /beta/agentUsers/{userId}
+            const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+            const string userId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42";
+
             handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
 
             // Act
-            var result = await service.DeleteAgentUserAsync("tenant-id", "user-obj-1");
+            var result = await service.DeleteAgentUserAsync(tenantId, userId);
 
-            // Assert
+            // Assert -- Microsoft Graph Delete agentUser HTTP and scope contract.
             result.Should().BeTrue();
+            service.LastUserDeleteOutcome.Should().Be(GraphApiService.GraphDeleteOutcome.Deleted,
+                because: "HTTP 204 NoContent indicates a confirmed agent user deletion");
+            var deleteReq = handler.SentRequests.Should().ContainSingle(r => r.Method == HttpMethod.Delete,
+                because: "DeleteAgentUserAsync must issue exactly one HTTP DELETE request").Subject;
+            deleteReq.Url.Should().EndWith($"/beta/users/microsoft.graph.agentUser/{userId}",
+                because: "Microsoft Graph Delete agentUser requires DELETE /beta/users/microsoft.graph.agentUser/{{id}}");
+            await _mockTokenProvider.Received(1).GetMgGraphAccessTokenAsync(
+                tenantId,
+                Arg.Is<IEnumerable<string>>(s =>
+                    s.SequenceEqual(new[] { AuthenticationConstants.AgentIdUserReadWriteAllScope })),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>());
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NoContent, GraphApiService.GraphDeleteOutcome.Deleted, true)]
+    [InlineData(HttpStatusCode.NotFound, GraphApiService.GraphDeleteOutcome.AlreadyAbsent, true)]
+    [InlineData(HttpStatusCode.Forbidden, GraphApiService.GraphDeleteOutcome.Failed, false)]
+    public async Task DeleteAgentUserAsync_DistinguishesDeletedAlreadyAbsentAndFailed(
+        HttpStatusCode statusCode,
+        GraphApiService.GraphDeleteOutcome expectedOutcome,
+        bool expectedResult)
+    {
+        var (service, handler) = CreateServiceWithFakeHandler();
+        using (handler)
+        {
+            const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+            const string userId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42";
+
+            handler.QueueResponse(new HttpResponseMessage(statusCode));
+
+            var result = await service.DeleteAgentUserAsync(tenantId, userId);
+
+            result.Should().Be(expectedResult,
+                because: "HTTP 204 and 404 are idempotent success outcomes while HTTP 403 must fail");
+            service.LastUserDeleteOutcome.Should().Be(expectedOutcome,
+                because: "callers distinguish confirmed deletions from already-absent 404 responses and real failures");
         }
     }
 

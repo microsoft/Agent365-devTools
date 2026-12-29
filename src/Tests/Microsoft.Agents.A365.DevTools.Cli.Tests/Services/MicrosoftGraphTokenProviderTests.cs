@@ -813,4 +813,54 @@ public class MicrosoftGraphTokenProviderTests
                 && m.Contains("expirySource: cache-fallback", StringComparison.Ordinal),
             because: "when token claims cannot be decoded, audit logs must not conflate requested hints with observed token claims, must report cache-fallback expiry, and must log the effective resolved client app ID");
     }
+
+    [Fact]
+    public async Task GetMgGraphAccessTokenAsync_PowerShellDefaultPathWithoutClientAppId_LogsJwtAppIdOrWellKnownPowerShellClientId()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string customAzp = "99999999-8888-7777-6666-555555555555";
+        var jwtWithAzp = BuildJwt(new { tid = tenantId, azp = customAzp, exp = 4070908800L });
+        var jwtWithoutAppId = BuildJwt(new { tid = tenantId, exp = 4070908800L });
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<MicrosoftGraphTokenProvider>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        // Case 1: PowerShell returns a JWT carrying an azp claim.
+        _executor.ExecuteWithStreamingAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string>(),
+                Arg.Any<bool>(), Arg.Any<Func<string, string?>?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(new CommandResult { ExitCode = 0, StandardOutput = jwtWithAzp, StandardError = string.Empty });
+
+        using var provider = new MicrosoftGraphTokenProvider(_executor, logger);
+        await provider.GetMgGraphAccessTokenAsync(tenantId, ["User.Read"], useDeviceCode: false, clientAppId: null);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Graph token issued", StringComparison.Ordinal)
+                && m.Contains($"clientApp: {LogRedactionService.RedactObjectId(customAzp)}", StringComparison.Ordinal),
+            because: "effective clientApp must prefer the issued JWT's appid/azp claim over null when PowerShell acquires the token");
+        loggedMessages.Should().NotContain(m => m.Contains("clientApp: (none)", StringComparison.Ordinal),
+            because: "successful PowerShell token issuance must never log clientApp: (none)");
+
+        // Case 2: PowerShell returns a JWT without appid/azp; fall back to the Graph PowerShell client ID.
+        loggedMessages.Clear();
+        provider.ClearTokenCache();
+        _executor.ExecuteWithStreamingAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string>(),
+                Arg.Any<bool>(), Arg.Any<Func<string, string?>?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(new CommandResult { ExitCode = 0, StandardOutput = jwtWithoutAppId, StandardError = string.Empty });
+
+        await provider.GetMgGraphAccessTokenAsync(tenantId, ["User.Read"], useDeviceCode: false, clientAppId: null);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Graph token issued", StringComparison.Ordinal)
+                && m.Contains($"clientApp: {AuthenticationConstants.GraphPowershellClientId}", StringComparison.Ordinal),
+            because: "when PowerShell Connect-MgGraph runs without an explicit clientAppId and the token omits appid/azp, audit logs must attribute issuance to the well-known Graph PowerShell client ID");
+    }
 }

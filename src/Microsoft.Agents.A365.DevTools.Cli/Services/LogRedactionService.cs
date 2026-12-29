@@ -38,27 +38,34 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Email addresses and Entra UPNs, including B2B guest #EXT# and internal apostrophes (e.g. o'brien@contoso.com)
+    // Email addresses and Entra UPNs, including B2B guest #EXT# and internal apostrophes (e.g. o'brien@contoso.com).
+    // Local part is atomic and domain label repetition is RFC-bounded to stay linear-time on pathological inputs.
     private static readonly Regex EmailPattern = new(
-        @"[a-zA-Z0-9._%+\-]+(?:[#'][a-zA-Z0-9._%+\-]+)*#?@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}",
+        @"(?<![a-zA-Z0-9._%+\-])(?>[a-zA-Z0-9._%+\-]{1,128})(?>(?:[#'](?>[a-zA-Z0-9._%+\-]{1,64})){0,4})#?@(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // URL-encoded email addresses / UPNs (%40, %23EXT%23, %27)
+    // URL-encoded email addresses / UPNs (%40, %23EXT%23, %27) with bounded domain repetition.
     private static readonly Regex UrlEncodedEmailPattern = new(
-        @"[a-zA-Z0-9._+\-]+(?:(?:%27|%23|%2B|'|#)[a-zA-Z0-9._+\-]+)*(?:%23|#)?%40[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}",
+        @"(?<![a-zA-Z0-9._+\-])(?>[a-zA-Z0-9._+\-]{1,128})(?>(?:(?:%27|%23|%2B|'|#)(?>[a-zA-Z0-9._+\-]{1,64})){0,4})(?:%23|#)?%40(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Standalone Entra tenant domain names (commercial, US Gov, China)
+    // Standalone Entra tenant domain names (commercial, US Gov, China) with bounded domain labels.
     private static readonly Regex TenantDomainPattern = new(
-        @"\b[a-zA-Z0-9.-]+\.(?:onmicrosoft\.(?:com|us)|partner\.onmschina\.cn)\b",
+        @"(?<![a-zA-Z0-9.\-])(?>[A-Za-z0-9\-]{1,63}\.){1,16}(?:onmicrosoft\.(?:com|us)|partner\.onmschina\.cn)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     // GUIDs in 8-4-4-4-12 format (case-insensitive)
     private static readonly Regex GuidPattern = new(
         @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Whitespace-delimited token splitter used to isolate single-token regex timeouts without dropping whole lines.
+    private static readonly Regex TokenBoundaryPattern = new(
+        @"\S+",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -76,19 +83,31 @@ public sealed class LogRedactionService : ILogRedactionService
 
     // Custom verified tenant domains appearing directly after a tenant label (e.g. "TenantId: example.org", "in tenant 'example.org'")
     private static readonly Regex TenantContextDomainPattern = new(
-        @"\b(tenant(?:\s*id)?(?:\s*[:=('""]\s*['""]?|\s+))([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,})(?![a-zA-Z0-9.\-])",
+        @"\b(tenant(?:\s*id)?(?:\s*[:=('""]\s*['""]?|\s+))((?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24})(?![a-zA-Z0-9.\-])",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // OS path usernames supporting spaces, apostrophes, and punctuation in profile names
-    // (e.g. C:\Users\Example O'Brien\..., /home/o'brien/..., /Users/Jane (Contractor)/...)
+    private const string PathTerminalWord =
+        @"[^/\\\s""'<>|:;?*,()\[\]{}]+(?:'[^/\\\s""'<>|:;?*,()\[\]{}]+)*";
+
+    private const string PathTerminalStopwords =
+        @"and|or|in|on|at|to|of|for|is|are|was|were|with|from|by|as|not|does|has|have|had|can|could|will|would|should|may|might|the|a|an";
+
+    private const string PathTerminalSpacedProfile =
+        $"(?<user>{PathTerminalWord}(?: +(?!(?i:{PathTerminalStopwords})\\b)(?:{PathTerminalWord}|\\([^/\\\\\\r\\n\"<>|:;?*()]+\\))){{1,2}})(?<!\\.)(?=$|\\r|\\n|[\"',;\\)\\]\\}}]|\\.(?:\\s|$))";
+
+    private const string PathSingleWordProfile =
+        $"(?<user>{PathTerminalWord})(?<!\\.)";
+
+    // OS path usernames supporting spaces, apostrophes, and punctuation in profile names,
+    // including terminal profile paths without a trailing separator.
     private static readonly Regex WindowsPathUsernamePattern = new(
-        @"([A-Za-z]:\\Users\\)(?!user:[0-9a-f]{8}\b|<username-\d+>)(?:([^/\\\s""<>|:;?*]+(?: +[^/\\\s""<>|:;?*]+)*)(?=\\)|([^/\\\s""'<>|:;?*]+(?:'[^/\\\s""'<>|:;?*]+)*))",
+        $@"([A-Za-z]:\\Users\\)(?!user:[0-9a-f]{{8}}\b|<username-\d+>)(?:(?<user>[^/\\\s""<>|:;?*]+(?: +[^/\\\s""<>|:;?*]+){{0,4}})(?=\\)|{PathTerminalSpacedProfile}|{PathSingleWordProfile})",
         RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex UnixPathUsernamePattern = new(
-        @"(/(?:Users|home)/)(?!user:[0-9a-f]{8}\b|<username-\d+>)(?:([^/\\\s""<>|:;?*]+(?: +[^/\\\s""<>|:;?*]+)*)(?=/)|([^/\\\s""'<>|:;?*]+(?:'[^/\\\s""'<>|:;?*]+)*))",
+        $@"(/(?:Users|home)/)(?!user:[0-9a-f]{{8}}\b|<username-\d+>)(?:(?<user>[^/\\\s""<>|:;?*]+(?: +[^/\\\s""<>|:;?*]+){{0,4}})(?=/)|{PathTerminalSpacedProfile}|{PathSingleWordProfile})",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -106,15 +125,22 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // Documentation placeholders like <name> or <tenant-id> must not be hashed in guidance lines
+    // Documentation and timeout placeholders like <name> or <redaction-timeout:email> must not be hashed
     private static readonly Regex AnglePlaceholderPattern = new(
-        @"^<[a-zA-Z0-9_-]+>$",
+        @"^<[a-zA-Z0-9_:-]+>$",
         RegexOptions.Compiled,
         RegexTimeout);
 
     // JSON secret fields in raw subprocess/HTTP diagnostic output
     private static readonly Regex JsonSecretFieldPattern = new(
         @"(""(?:clientSecret|secretText|access_token|refresh_token|id_token|password|agentBlueprintClientSecret)""\s*:\s*"")([^""\\]*(?:\\.[^""\\]*)*)("")",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Generic key/value secrets in form/query bodies, field assignments, and diagnostic text
+    // (e.g. client_secret=...&grant_type=..., clientSecret: value, field agentBlueprintClientSecret = value).
+    private static readonly Regex GenericSecretKeyValuePattern = new(
+        @"(?<![-\w""'])(?<!\b(?:decrypt|create\s+client)\s+)\b((?:client_secret|agentBlueprintClientSecret|[A-Za-z0-9_]*(?:secret|password))\s*[:=]\s*)(?:""([^""\\]*(?:\\.[^""\\]*)*)""|'([^']*)'|([^\s&""',}]+))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -184,9 +210,9 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Quoted display-name phrases in duplicate-blueprint errors and summaries
+    // Quoted display-name phrases in duplicate-blueprint errors and summaries (allows internal apostrophes)
     private static readonly Regex DisplayNameQuotedPhrasePattern = new(
-        @"(with display name ')([^'\r\n]+)(')",
+        @"(with display name ')([^\r\n]+?)('(?=\.|,\s*but\b|\r|\n|$))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -212,7 +238,18 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexTimeout);
 
     private static readonly Regex CleanupBlueprintNotFoundPattern = new(
-        @"(Blueprint ')([^'\r\n]+)(' not found in Entra)",
+        @"(Blueprint ')([^\r\n]+?)(' not found in Entra)",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex BlueprintCreatedPattern = new(
+        @"(Blueprint created:\s*)([^\r\n]+?)(?=\s*\(Object ID:|\r|\n|$)",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Historical setup summary rows from SetupHelpers.DisplaySetupSummary (numbered and registration-only).
+    private static readonly Regex SetupSummaryRowPattern = new(
+        @"((?:\d+\.\s+)?(?:Blueprint|Agent identity|Agent Registration)\s+(?:created|reused|registered)(?:\s+\(service principal failed[^)]*\))?\s+')([^\r\n]+?)('(?=\s*\(ID:|\s*$|\r|\n))",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -382,84 +419,231 @@ public sealed class LogRedactionService : ILogRedactionService
     /// tenant IDs, agent names in URLs/JSON/CLI flags, object GUIDs, and OS usernames are replaced
     /// with deterministic pseudonyms while preserving diagnostic and well-known public IDs.
     /// </summary>
-    public static string SanitizeRuntimeLogLine(string input)
+    public static string SanitizeRuntimeLogLine(string input) =>
+        SanitizeRuntimeLogLineCore(input, stepHook: null);
+
+    // Test seam for deterministic per-step timeout isolation tests.
+    internal static string SanitizeRuntimeLogLineCore(string input, Action<string, string>? stepHook)
     {
         if (string.IsNullOrEmpty(input))
             return input;
 
-        try
+        var preserveGuids = CollectPreservedDiagnosticGuids(input);
+        if (!input.Contains('\n', StringComparison.Ordinal))
+            return SanitizeSingleRuntimeLine(input, preserveGuids, stepHook);
+
+        var sb = new StringBuilder(input.Length);
+        foreach (var (line, lineEnding) in SplitLinesPreservingEndings(input))
         {
-            var preserveGuids = new HashSet<string>(WellKnownPublicAppIds, StringComparer.OrdinalIgnoreCase);
-            foreach (Match m in DiagnosticIdPattern.Matches(input))
-                preserveGuids.Add(m.Groups[1].Value);
+            sb.Append(SanitizeSingleRuntimeLine(line, preserveGuids, stepHook));
+            sb.Append(lineEnding);
+        }
+        return sb.ToString();
+    }
 
-            // 1. Tokens first so embedded dots/characters cannot interact with later patterns.
-            var output = JwtPattern.Replace(input, "<JWT-TOKEN>");
-            output = BearerTokenPattern.Replace(output, "Bearer <REDACTED>");
+    private static string SanitizeSingleRuntimeLine(
+        string input,
+        HashSet<string> preserveGuids,
+        Action<string, string>? stepHook)
+    {
+        if (string.IsNullOrEmpty(input))
+            return input;
 
-            // 2. JSON secret fields.
-            output = JsonSecretFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}<REDACTED>{m.Groups[3].Value}");
+        int timedOutTokens = 0;
+        int timedOutLines = 0;
+        var output = input;
 
-            // 3. CLI option values in logged command lines (banners, space, '=', ':', and bundled/attached -n/-vn).
-            output = BannerMultiwordAgentNamePattern.Replace(output, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
-            output = CliSecretOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, _ => "<redacted>"));
-            output = CliTenantOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, RedactTenantId));
-            output = CliAgentNameOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, RedactAgentName));
-            output = CliShortAgentNameOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, RedactAgentName));
-            output = CliAttachedShortAgentNamePattern.Replace(output, m => ReplaceCliOptionValue(m, RedactAgentName));
-            output = CliObjectIdOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, RedactObjectId));
+        // 1. Tokens and secrets first so embedded punctuation cannot interact with later patterns.
+        output = RunTokenStep(output, "jwt", s => JwtPattern.Replace(s, "<JWT-TOKEN>"), ref timedOutTokens, stepHook);
+        if (!TryRunLineStep(ref output, "bearer", s => BearerTokenPattern.Replace(s, "Bearer <REDACTED>"), ref timedOutLines, stepHook))
+            return output;
+        if (!TryRunLineStep(ref output, "json-secret", s => JsonSecretFieldPattern.Replace(s, m =>
+                string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}<REDACTED>{m.Groups[3].Value}"), ref timedOutLines, stepHook))
+            return output;
+        if (!TryRunLineStep(ref output, "generic-secret", s => ReplaceGenericSecrets(s), ref timedOutLines, stepHook))
+            return output;
 
-            // 4. Structured JSON identifier fields (e.g. az account show trace, Graph bodies).
-            output = JsonTenantFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactTenantId(m.Groups[2].Value)}{m.Groups[3].Value}");
-            output = JsonUserFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactUserIdentifier(m.Groups[2].Value)}{m.Groups[3].Value}");
-            output = JsonAgentFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+        // 2. CLI option values in logged command lines (banners, space, '=', ':', and bundled/attached -n/-vn).
+        if (!TryRunLineStep(ref output, "cli-options", s =>
+            {
+                var r = BannerMultiwordAgentNamePattern.Replace(s, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
+                r = CliSecretOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, _ => "<redacted>"));
+                r = CliTenantOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, RedactTenantId));
+                r = CliAgentNameOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, RedactAgentName));
+                r = CliShortAgentNameOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, RedactAgentName));
+                r = CliAttachedShortAgentNamePattern.Replace(r, m => ReplaceCliOptionValue(m, RedactAgentName));
+                return CliObjectIdOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, RedactObjectId));
+            }, ref timedOutLines, stepHook))
+            return output;
 
-            // 5. OData displayName filter clauses and duplicate-blueprint display-name phrases.
-            output = ReplaceODataDisplayNames(output, RedactAgentName);
-            output = DisplayNameQuotedPhrasePattern.Replace(output, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+        // 3. Structured JSON identifier fields (e.g. az account show trace, Graph bodies).
+        if (!TryRunLineStep(ref output, "json-fields", s =>
+            {
+                var r = JsonTenantFieldPattern.Replace(s, m =>
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactTenantId(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = JsonUserFieldPattern.Replace(r, m =>
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactUserIdentifier(m.Groups[2].Value)}{m.Groups[3].Value}");
+                return JsonAgentFieldPattern.Replace(r, m =>
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+            }, ref timedOutLines, stepHook))
+            return output;
 
-            // 6. Emails / UPNs (raw, B2B #EXT#, apostrophes, and URL-encoded %40) before tenant domains.
-            output = EmailPattern.Replace(output, m => RedactUserIdentifier(m.Value));
-            output = UrlEncodedEmailPattern.Replace(output, m => RedactUserIdentifier(SafeUnescapeDataString(m.Value)));
+        // 4. OData displayName filter clauses, quoted display-name phrases, and setup/blueprint lines.
+        if (!TryRunLineStep(ref output, "display-name", s =>
+            {
+                var r = ReplaceODataDisplayNames(s, RedactAgentName);
+                r = DisplayNameQuotedPhrasePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = CleanupBlueprintNotFoundPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = BlueprintCreatedPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
+                return SetupSummaryRowPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+            }, ref timedOutLines, stepHook))
+            return output;
 
-            // 7. Supported Entra authority URL tenant segments (GUIDs and custom verified domains).
-            output = AuthorityTenantSegmentPattern.Replace(output, m =>
+        // 5. Emails / UPNs (raw, B2B #EXT#, apostrophes, and URL-encoded %40) before tenant domains.
+        output = RunTokenStep(output, "email", s => EmailPattern.Replace(s, m => RedactUserIdentifier(m.Value)), ref timedOutTokens, stepHook);
+        output = RunTokenStep(output, "url-email", s => UrlEncodedEmailPattern.Replace(s, m => RedactUserIdentifier(SafeUnescapeDataString(m.Value))), ref timedOutTokens, stepHook);
+
+        // 6. Supported Entra authority URL tenant segments (GUIDs and custom verified domains).
+        if (!TryRunLineStep(ref output, "authority-tenant", s => AuthorityTenantSegmentPattern.Replace(s, m =>
             {
                 var segment = m.Groups[2].Value;
                 if (IsPreservedAuthoritySegment(segment, preserveGuids))
                     return m.Value;
                 return m.Groups[1].Value + RedactTenantId(segment);
-            });
-
-            // 8. Standalone *.onmicrosoft.* tenant domains and tenant-labeled GUIDs/custom domains.
-            output = TenantDomainPattern.Replace(output, m => RedactTenantId(m.Value));
-            output = TenantContextGuidPattern.Replace(output, m =>
-                preserveGuids.Contains(m.Groups[2].Value)
-                    ? m.Value
-                    : m.Groups[1].Value + RedactTenantId(m.Groups[2].Value));
-            output = TenantContextDomainPattern.Replace(output, m =>
-                ShouldRedactTenantContextDomain(m.Groups[2].Value)
-                    ? m.Groups[1].Value + RedactTenantId(m.Groups[2].Value)
-                    : m.Value);
-
-            // 9. Remaining GUIDs (preserve diagnostic IDs and well-known public app IDs).
-            output = GuidPattern.Replace(output, m =>
-                preserveGuids.Contains(m.Value) ? m.Value : HashIdentifier("obj", m.Value));
-
-            // 10. OS path usernames (including spaced profile directory names).
-            output = ReplacePathUsernames(output, username => HashIdentifier("user", username));
-
+            }), ref timedOutLines, stepHook))
             return output;
+
+        // 7. Standalone *.onmicrosoft.* tenant domains and tenant-labeled GUIDs/custom domains.
+        output = RunTokenStep(output, "tenant-domain", s => TenantDomainPattern.Replace(s, m => RedactTenantId(m.Value)), ref timedOutTokens, stepHook);
+        if (!TryRunLineStep(ref output, "tenant-context", s =>
+            {
+                var r = TenantContextGuidPattern.Replace(s, m =>
+                    preserveGuids.Contains(m.Groups[2].Value)
+                        ? m.Value
+                        : m.Groups[1].Value + RedactTenantId(m.Groups[2].Value));
+                return TenantContextDomainPattern.Replace(r, m =>
+                    ShouldRedactTenantContextDomain(m.Groups[2].Value)
+                        ? m.Groups[1].Value + RedactTenantId(m.Groups[2].Value)
+                        : m.Value);
+            }, ref timedOutLines, stepHook))
+            return output;
+
+        // 8. Remaining GUIDs (preserve diagnostic IDs and well-known public app IDs).
+        output = RunTokenStep(output, "guid", s => GuidPattern.Replace(s, m =>
+            preserveGuids.Contains(m.Value) ? m.Value : HashIdentifier("obj", m.Value)), ref timedOutTokens, stepHook);
+
+        // 9. OS path usernames (including spaced and terminal profile directory names).
+        if (!TryRunLineStep(ref output, "path-username", s => ReplacePathUsernames(s, username => HashIdentifier("user", username)), ref timedOutLines, stepHook))
+            return output;
+
+        return output;
+    }
+
+    private static HashSet<string> CollectPreservedDiagnosticGuids(string text)
+    {
+        var preserveGuids = new HashSet<string>(WellKnownPublicAppIds, StringComparer.OrdinalIgnoreCase);
+        foreach (var (line, _) in SplitLinesPreservingEndings(text))
+        {
+            try
+            {
+                foreach (Match m in DiagnosticIdPattern.Matches(line))
+                    preserveGuids.Add(m.Groups[1].Value);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Ignore timeout during diagnostic scan; the redaction pass isolates this line.
+            }
+        }
+        return preserveGuids;
+    }
+
+    private static string RunTokenStep(
+        string input,
+        string stepName,
+        Func<string, string> step,
+        ref int timedOutTokens,
+        Action<string, string>? stepHook)
+    {
+        try
+        {
+            stepHook?.Invoke(stepName, input);
+            return step(input);
         }
         catch (RegexMatchTimeoutException)
         {
-            return RedactionTimeoutPlaceholder;
+            // Isolate per whitespace-delimited token so only the pathological token is replaced
+            // with a fail-closed pattern-specific placeholder while surrounding tokens still redact.
+            var localTimedOut = timedOutTokens;
+            var placeholder = $"<redaction-timeout:{stepName}>";
+            var isolated = TokenBoundaryPattern.Replace(input, tokenMatch =>
+            {
+                try
+                {
+                    stepHook?.Invoke(stepName, tokenMatch.Value);
+                    return step(tokenMatch.Value);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    localTimedOut++;
+                    return placeholder;
+                }
+            });
+            timedOutTokens = localTimedOut;
+            return isolated;
         }
     }
+
+    private static bool TryRunLineStep(
+        ref string output,
+        string stepName,
+        Func<string, string> step,
+        ref int timedOutLines,
+        Action<string, string>? stepHook)
+    {
+        try
+        {
+            stepHook?.Invoke(stepName, output);
+            output = step(output);
+            return true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            timedOutLines++;
+            output = $"<redaction-timeout:{stepName}>";
+            return false;
+        }
+    }
+
+    private static string ReplaceGenericSecrets(string input, Action? onReplaced = null) =>
+        GenericSecretKeyValuePattern.Replace(input, m =>
+        {
+            var prefix = m.Groups[1].Value;
+            var raw = m.Groups[2].Success
+                ? m.Groups[2].Value
+                : m.Groups[3].Success
+                    ? m.Groups[3].Value
+                    : m.Groups[4].Value;
+
+            if (string.IsNullOrWhiteSpace(raw)
+                || raw.Equals("<REDACTED>", StringComparison.OrdinalIgnoreCase)
+                || raw.Equals("<JWT-TOKEN>", StringComparison.OrdinalIgnoreCase)
+                || AnglePlaceholderPattern.IsMatch(raw)
+                || raw.StartsWith("[displayed", StringComparison.OrdinalIgnoreCase)
+                || (prefix.Contains(':', StringComparison.Ordinal)
+                    && (raw.Equals("null", StringComparison.OrdinalIgnoreCase)
+                        || raw.Equals("true", StringComparison.OrdinalIgnoreCase)
+                        || raw.Equals("false", StringComparison.OrdinalIgnoreCase))))
+            {
+                return m.Value;
+            }
+
+            onReplaced?.Invoke();
+            if (m.Groups[2].Success)
+                return $"{prefix}\"<REDACTED>\"";
+            if (m.Groups[3].Success)
+                return $"{prefix}'<REDACTED>'";
+            return $"{prefix}<REDACTED>";
+        });
 
     private static string ReplaceCliOptionValue(Match m, Func<string, string> transform)
     {
@@ -496,7 +680,7 @@ public sealed class LogRedactionService : ILogRedactionService
         var output = WindowsPathUsernamePattern.Replace(input, m =>
         {
             var prefix = m.Groups[1].Value;
-            var username = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+            var username = m.Groups["user"].Value;
             if (PseudonymPattern.IsMatch(username) || AnglePlaceholderPattern.IsMatch(username))
                 return m.Value;
             return prefix + transform(username);
@@ -505,7 +689,7 @@ public sealed class LogRedactionService : ILogRedactionService
         output = UnixPathUsernamePattern.Replace(output, m =>
         {
             var prefix = m.Groups[1].Value;
-            var username = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+            var username = m.Groups["user"].Value;
             if (PseudonymPattern.IsMatch(username) || AnglePlaceholderPattern.IsMatch(username))
                 return m.Value;
             return prefix + transform(username);
@@ -552,10 +736,14 @@ public sealed class LogRedactionService : ILogRedactionService
     }
 
     public LogRedactionResult Redact(string logContent, string sourceFilePath) =>
-        RedactCore(logContent, sourceFilePath, lineHook: null);
+        RedactCore(logContent, sourceFilePath, lineHook: null, stepHook: null);
 
-    // Test seam for deterministic line-by-line timeout isolation tests.
-    internal LogRedactionResult RedactCore(string logContent, string sourceFilePath, Action<string>? lineHook)
+    // Test seam for deterministic line-by-line and per-step timeout isolation tests.
+    internal LogRedactionResult RedactCore(
+        string logContent,
+        string sourceFilePath,
+        Action<string>? lineHook,
+        Action<string, string>? stepHook = null)
     {
         ArgumentNullException.ThrowIfNull(logContent);
 
@@ -566,39 +754,30 @@ public sealed class LogRedactionService : ILogRedactionService
         var usernameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int tokenCount = 0;
         int timedOutLines = 0;
+        int timedOutTokens = 0;
 
         // Build the preserve-GUID set line-by-line so one pathological line cannot lose diagnostic IDs on other lines.
-        var preserveGuids = new HashSet<string>(WellKnownPublicAppIds, StringComparer.OrdinalIgnoreCase);
-        foreach (var (line, _) in SplitLinesPreservingEndings(logContent))
-        {
-            try
-            {
-                foreach (Match m in DiagnosticIdPattern.Matches(line))
-                    preserveGuids.Add(m.Groups[1].Value);
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                // Ignore timeout during diagnostic scan; the redaction pass below isolates this line.
-            }
-        }
+        var preserveGuids = CollectPreservedDiagnosticGuids(logContent);
 
-        // Process body line-by-line so a single RegexMatchTimeoutException replaces only that line
+        // Process body line-by-line so a single RegexMatchTimeoutException replaces only that line or token
         // instead of discarding the entire exported diagnostic log.
         var bodyBuilder = new StringBuilder(logContent.Length);
         foreach (var (line, lineEnding) in SplitLinesPreservingEndings(logContent))
         {
             var redactedLine = RedactSingleUnit(
-                line, emailMap, guidMap, agentMap, usernameMap, preserveGuids, ref tokenCount, ref timedOutLines, lineHook);
+                line, emailMap, guidMap, agentMap, usernameMap, preserveGuids,
+                ref tokenCount, ref timedOutLines, ref timedOutTokens, lineHook, stepHook);
             bodyBuilder.Append(redactedLine);
             bodyBuilder.Append(lineEnding);
         }
 
         // The header line runs through the same redaction pipeline so usernames/emails/GUIDs in the source path don't leak.
         var redactedSourcePath = RedactSingleUnit(
-            sourceFilePath, emailMap, guidMap, agentMap, usernameMap, preserveGuids, ref tokenCount, ref timedOutLines, lineHook: null);
+            sourceFilePath, emailMap, guidMap, agentMap, usernameMap, preserveGuids,
+            ref tokenCount, ref timedOutLines, ref timedOutTokens, lineHook: null, stepHook: null);
 
         var totalIdsRedacted = guidMap.Count + agentMap.Count;
-        var header = BuildHeader(redactedSourcePath, emailMap.Count, totalIdsRedacted, tokenCount, usernameMap.Count, timedOutLines);
+        var header = BuildHeader(redactedSourcePath, emailMap.Count, totalIdsRedacted, tokenCount, usernameMap.Count, timedOutLines, timedOutTokens);
         return new LogRedactionResult(
             RedactedContent: header + bodyBuilder,
             EmailsRedacted: emailMap.Count,
@@ -640,7 +819,9 @@ public sealed class LogRedactionService : ILogRedactionService
         HashSet<string> preserveGuids,
         ref int tokenCount,
         ref int timedOutLines,
-        Action<string>? lineHook)
+        ref int timedOutTokens,
+        Action<string>? lineHook,
+        Action<string, string>? stepHook)
     {
         if (string.IsNullOrEmpty(input))
             return input;
@@ -651,113 +832,138 @@ public sealed class LogRedactionService : ILogRedactionService
         {
             lineHook?.Invoke(input);
 
-            // 1. JWT tokens, Bearer tokens, and JSON secrets first.
-            var output = JwtPattern.Replace(input, _ =>
+            var output = input;
+
+            // 1. JWT tokens, Bearer tokens, JSON secrets, and generic key/value secrets first.
+            output = RunTokenStep(output, "jwt", s => JwtPattern.Replace(s, _ =>
             {
                 localTokenCount++;
                 return "<JWT-TOKEN>";
-            });
-            output = BearerTokenPattern.Replace(output, _ =>
-            {
-                localTokenCount++;
-                return "Bearer <REDACTED>";
-            });
-            output = JsonSecretFieldPattern.Replace(output, m =>
-            {
-                if (string.IsNullOrWhiteSpace(m.Groups[2].Value))
-                    return m.Value;
-                localTokenCount++;
-                return $"{m.Groups[1].Value}<REDACTED>{m.Groups[3].Value}";
-            });
+            }), ref timedOutTokens, stepHook);
+            if (!TryRunLineStep(ref output, "bearer", s => BearerTokenPattern.Replace(s, _ =>
+                {
+                    localTokenCount++;
+                    return "Bearer <REDACTED>";
+                }), ref timedOutLines, stepHook))
+                return output;
+            if (!TryRunLineStep(ref output, "json-secret", s => JsonSecretFieldPattern.Replace(s, m =>
+                {
+                    if (string.IsNullOrWhiteSpace(m.Groups[2].Value))
+                        return m.Value;
+                    localTokenCount++;
+                    return $"{m.Groups[1].Value}<REDACTED>{m.Groups[3].Value}";
+                }), ref timedOutLines, stepHook))
+                return output;
+            if (!TryRunLineStep(ref output, "generic-secret", s => ReplaceGenericSecrets(s, () => localTokenCount++), ref timedOutLines, stepHook))
+                return output;
 
             // 2. CLI command banners (handles historical pre-upgrade multiword values as well as runtime logs).
-            output = BannerMultiwordAgentNamePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
-            output = CliSecretOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-            {
-                if (AnglePlaceholderPattern.IsMatch(val))
-                    return val;
-                localTokenCount++;
-                return "<redacted>";
-            }));
-            output = CliTenantOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-                GetOrAddTenantAlias(val, guidMap, preserveGuids)));
-            output = CliAgentNameOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-                GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
-            output = CliShortAgentNameOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-                GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
-            output = CliAttachedShortAgentNamePattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-                GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
-            output = CliObjectIdOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, val =>
-                GetOrAddGuidAlias(val, guidMap, preserveGuids)));
+            if (!TryRunLineStep(ref output, "cli-options", s =>
+                {
+                    var r = BannerMultiwordAgentNamePattern.Replace(s, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+                    r = CliSecretOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                    {
+                        if (AnglePlaceholderPattern.IsMatch(val))
+                            return val;
+                        localTokenCount++;
+                        return "<redacted>";
+                    }));
+                    r = CliTenantOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                        GetOrAddTenantAlias(val, guidMap, preserveGuids)));
+                    r = CliAgentNameOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                        GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
+                    r = CliShortAgentNameOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                        GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
+                    r = CliAttachedShortAgentNamePattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                        GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids)));
+                    return CliObjectIdOptionPattern.Replace(r, m => ReplaceCliOptionValue(m, val =>
+                        GetOrAddGuidAlias(val, guidMap, preserveGuids)));
+                }, ref timedOutLines, stepHook))
+                return output;
 
             // 3. Structured JSON identifier fields (e.g. az account show / Graph bodies).
-            output = JsonTenantFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value)
-                    ? m.Value
-                    : $"{m.Groups[1].Value}{GetOrAddTenantAlias(m.Groups[2].Value, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = JsonUserFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value)
-                    ? m.Value
-                    : $"{m.Groups[1].Value}{GetOrAddEmailAlias(m.Groups[2].Value, emailMap)}{m.Groups[3].Value}");
-            output = JsonAgentFieldPattern.Replace(output, m =>
-                string.IsNullOrWhiteSpace(m.Groups[2].Value)
-                    ? m.Value
-                    : $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+            if (!TryRunLineStep(ref output, "json-fields", s =>
+                {
+                    var r = JsonTenantFieldPattern.Replace(s, m =>
+                        string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                            ? m.Value
+                            : $"{m.Groups[1].Value}{GetOrAddTenantAlias(m.Groups[2].Value, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = JsonUserFieldPattern.Replace(r, m =>
+                        string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                            ? m.Value
+                            : $"{m.Groups[1].Value}{GetOrAddEmailAlias(m.Groups[2].Value, emailMap)}{m.Groups[3].Value}");
+                    return JsonAgentFieldPattern.Replace(r, m =>
+                        string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                            ? m.Value
+                            : $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                }, ref timedOutLines, stepHook))
+                return output;
 
-            // 4. OData displayName clauses, duplicate-blueprint errors, and historical cleanup/bootstrap display-name lines.
-            output = ReplaceODataDisplayNames(output, val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
-            output = DisplayNameQuotedPhrasePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = CleanupPreviewBlueprintNamePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = CleanupInstanceLinePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = CleanupForInstancePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = CleanupLinkedIdentitySpPattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = CleanupBlueprintNotFoundPattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
-            output = FoundBlueprintOrSpPattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
-            output = CleanupNamedLabelLinePattern.Replace(output, m =>
-                $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+            // 4. OData displayName clauses, duplicate-blueprint errors, and historical cleanup/bootstrap/setup summary lines.
+            if (!TryRunLineStep(ref output, "display-name", s =>
+                {
+                    var r = ReplaceODataDisplayNames(s, val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
+                    r = DisplayNameQuotedPhrasePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = CleanupPreviewBlueprintNamePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = CleanupInstanceLinePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = CleanupForInstancePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = CleanupLinkedIdentitySpPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = CleanupBlueprintNotFoundPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = BlueprintCreatedPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+                    r = SetupSummaryRowPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = FoundBlueprintOrSpPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+                    return CleanupNamedLabelLinePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+                }, ref timedOutLines, stepHook))
+                return output;
 
             // 5. Emails / UPNs (raw, B2B #EXT#, apostrophes, and URL-encoded %40).
-            output = EmailPattern.Replace(output, m => GetOrAddEmailAlias(m.Value, emailMap));
-            output = UrlEncodedEmailPattern.Replace(output, m => GetOrAddEmailAlias(SafeUnescapeDataString(m.Value), emailMap));
+            output = RunTokenStep(output, "email", s => EmailPattern.Replace(s, m => GetOrAddEmailAlias(m.Value, emailMap)), ref timedOutTokens, stepHook);
+            output = RunTokenStep(output, "url-email", s => UrlEncodedEmailPattern.Replace(s, m => GetOrAddEmailAlias(SafeUnescapeDataString(m.Value), emailMap)), ref timedOutTokens, stepHook);
 
             // 6. Supported Entra authority URL tenant segments (GUIDs and custom verified domains).
-            output = AuthorityTenantSegmentPattern.Replace(output, m =>
-            {
-                var segment = m.Groups[2].Value;
-                if (IsPreservedAuthoritySegment(segment, preserveGuids))
-                    return m.Value;
-                return m.Groups[1].Value + GetOrAddTenantAlias(segment, guidMap, preserveGuids);
-            });
+            if (!TryRunLineStep(ref output, "authority-tenant", s => AuthorityTenantSegmentPattern.Replace(s, m =>
+                {
+                    var segment = m.Groups[2].Value;
+                    if (IsPreservedAuthoritySegment(segment, preserveGuids))
+                        return m.Value;
+                    return m.Groups[1].Value + GetOrAddTenantAlias(segment, guidMap, preserveGuids);
+                }), ref timedOutLines, stepHook))
+                return output;
 
             // 7. Standalone *.onmicrosoft.* tenant domains and tenant-labeled custom domains.
-            output = TenantDomainPattern.Replace(output, m => GetOrAddTenantAlias(m.Value, guidMap, preserveGuids));
-            output = TenantContextDomainPattern.Replace(output, m =>
+            output = RunTokenStep(output, "tenant-domain", s => TenantDomainPattern.Replace(s, m => GetOrAddTenantAlias(m.Value, guidMap, preserveGuids)), ref timedOutTokens, stepHook);
+            if (!TryRunLineStep(ref output, "tenant-context", s => TenantContextDomainPattern.Replace(s, m =>
                 ShouldRedactTenantContextDomain(m.Groups[2].Value)
                     ? m.Groups[1].Value + GetOrAddTenantAlias(m.Groups[2].Value, guidMap, preserveGuids)
-                    : m.Value);
+                    : m.Value), ref timedOutLines, stepHook))
+                return output;
 
             // 8. GUIDs with consistent aliases (preserving diagnostic IDs and well-known public appIds).
-            output = GuidPattern.Replace(output, m => GetOrAddGuidAlias(m.Value, guidMap, preserveGuids));
+            output = RunTokenStep(output, "guid", s => GuidPattern.Replace(s, m => GetOrAddGuidAlias(m.Value, guidMap, preserveGuids)), ref timedOutTokens, stepHook);
 
-            // 9. OS path usernames (including spaced and apostrophe profile names).
-            output = ReplacePathUsernames(output, rawUsername =>
-            {
-                var key = rawUsername.ToLowerInvariant();
-                if (!usernameMap.TryGetValue(key, out var alias))
+            // 9. OS path usernames (including spaced, apostrophe, and terminal profile names).
+            if (!TryRunLineStep(ref output, "path-username", s => ReplacePathUsernames(s, rawUsername =>
                 {
-                    alias = $"<username-{usernameMap.Count + 1}>";
-                    usernameMap[key] = alias;
-                }
-                return alias;
-            });
+                    var key = rawUsername.ToLowerInvariant();
+                    if (!usernameMap.TryGetValue(key, out var alias))
+                    {
+                        alias = $"<username-{usernameMap.Count + 1}>";
+                        usernameMap[key] = alias;
+                    }
+                    return alias;
+                }), ref timedOutLines, stepHook))
+                return output;
 
             return output;
         }
@@ -863,13 +1069,22 @@ public sealed class LogRedactionService : ILogRedactionService
         return alias;
     }
 
-    private static string BuildHeader(string sourceFilePath, int emails, int ids, int tokens, int usernames, int timedOutLines = 0)
+    private static string BuildHeader(
+        string sourceFilePath,
+        int emails,
+        int ids,
+        int tokens,
+        int usernames,
+        int timedOutLines = 0,
+        int timedOutTokens = 0)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"# Redacted by a365 logs export - {DateTime.UtcNow:yyyy-MM-ddTHH:mm:ssZ}");
         sb.AppendLine($"# {emails} email(s), {ids} id(s), {tokens} JWT token(s), {usernames} username(s) replaced");
         if (timedOutLines > 0)
             sb.AppendLine($"# WARNING: {timedOutLines} line(s) replaced with {RedactionTimeoutPlaceholder} due to redaction timeout");
+        if (timedOutTokens > 0)
+            sb.AppendLine($"# WARNING: {timedOutTokens} token(s) replaced with <redaction-timeout:*> due to redaction timeout");
         sb.AppendLine($"# Original: {sourceFilePath}");
         sb.AppendLine("#");
         return sb.ToString();

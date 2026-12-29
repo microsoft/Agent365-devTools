@@ -393,4 +393,94 @@ public class FileLoggerProviderTests : IDisposable
         content.Should().Contain(LogRedactionService.RedactAgentName($"{agentBaseName} Name"),
             because: "FileLoggerProvider must produce a single deterministic pseudonym for multiword --agent-name banners without double-hashing");
     }
+
+    [Fact]
+    public void FileLogger_RedactsSecretPasswordAndTokenStructuredPropertiesCompletely()
+    {
+        const string clientSecret = "MyPlaintextClientSecret!42";
+        const string password = "MyPlaintextPassword#99";
+        const string opaqueToken = "opaque-access-token-value-xyz";
+        const string apiKey = "sk-live-secret-api-key-123";
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("SecretPropsTest");
+            logger.LogInformation("Blueprint secret: {AgentBlueprintClientSecret}", clientSecret);
+            logger.LogInformation("OAuth secret: {ClientSecret}, password: {Password}", clientSecret, password);
+            logger.LogInformation("Token: {Token}, access: {AccessToken}, key: {ApiKey}", opaqueToken, opaqueToken, apiKey);
+        }
+
+        var content = File.ReadAllText(_logPath);
+        content.Should().NotContain(clientSecret,
+            because: "secret structured log properties must never be written to disk");
+        content.Should().NotContain(password,
+            because: "password structured log properties must never be written to disk");
+        content.Should().NotContain(opaqueToken,
+            because: "token structured log properties must be redacted even when not in JWT format");
+        content.Should().NotContain(apiKey,
+            because: "API key structured log properties must never be written to disk");
+        content.Should().Contain("Blueprint secret: <REDACTED>",
+            because: "secret structured properties must use full <REDACTED> masking rather than reversible hashes");
+        content.Should().Contain("Token: <REDACTED>, access: <REDACTED>, key: <REDACTED>",
+            because: "all secret, password, token, and API key property names must redact to <REDACTED>");
+    }
+
+    [Fact]
+    public void FormatForConsole_ThroughFileLoggerAndLogsExport_PseudonymizesInlineAndAttachedQuotedAgentNames()
+    {
+        const string equalsName = "Demo Agent";
+        const string colonName = "Colon Agent";
+        const string apostropheName = "O'Brien Agent";
+        const string attachedName = "Attached Agent";
+        const string bundledName = "Bundled Agent";
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("InlineBannerTest");
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={equalsName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name:{colonName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={apostropheName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-n{attachedName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledName}"]));
+        }
+
+        var runtimeContent = File.ReadAllText(_logPath);
+        var exported = new LogRedactionService().Redact(runtimeContent, _logPath);
+
+        foreach (var rawName in new[] { equalsName, colonName, apostropheName, attachedName, bundledName })
+        {
+            var expectedPseudonym = LogRedactionService.RedactAgentName(rawName);
+            runtimeContent.Should().NotContain(rawName,
+                because: "inline quoted options from FormatForConsole must be matched and pseudonymized by FileLoggerProvider");
+            runtimeContent.Should().Contain(expectedPseudonym,
+                because: "each inline/attached agent name must produce its deterministic agent:<8-hex> pseudonym in the local file log");
+            exported.RedactedContent.Should().NotContain(rawName,
+                because: "logs export must not leak inline/attached quoted agent names");
+            exported.RedactedContent.Should().Contain(expectedPseudonym,
+                because: "already-pseudonymized runtime log lines must remain idempotent through logs export");
+        }
+
+        // Also verify raw unredacted console output (pre-upgrade log) is scrubbed by logs export.
+        var rawExportLog =
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={equalsName}"])}\"...\n" +
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name:{colonName}"])}\"...\n" +
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledName}"])}\"...\n";
+        var rawExported = new LogRedactionService().Redact(rawExportLog, _logPath);
+        rawExported.RedactedContent.Should().NotContain("Demo Agent",
+            because: "logs export must scrub inline --agent-name='Demo Agent' values from raw logs");
+        rawExported.RedactedContent.Should().NotContain("Colon Agent",
+            because: "logs export must scrub inline --agent-name:'Colon Agent' values from raw logs");
+        rawExported.RedactedContent.Should().NotContain("Bundled Agent",
+            because: "logs export must scrub inline -vn'Bundled Agent' values from raw logs");
+    }
 }

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -718,7 +720,7 @@ public class LogRedactionServiceTests
         var result = _sut.Redact(mixedLog, Source);
 
         result.RedactedContent.Should().NotContain("LegacyFinanceBot",
-            because: "a365 logs export must scrub pre-C4 historical cleanup agent names across banners and preview lines");
+            because: "a365 logs export must scrub pre-upgrade historical cleanup agent names across banners and preview lines");
         result.RedactedContent.Should().NotContain("example.org",
             because: "a365 logs export must scrub custom verified tenant domains in historical command banners");
         result.RedactedContent.Should().NotContain("legacy-finance-bot",
@@ -873,5 +875,235 @@ public class LogRedactionServiceTests
             because: "lines after a timed-out line must still be redacted and preserved instead of discarding the whole file");
         result.RedactedContent.Should().NotContain("bob@contoso.com",
             because: "raw sensitive data from the timed-out line must never leak into exported output");
+    }
+
+    [Fact]
+    public void PathUsernames_TerminalSpacedProfilePathsWithoutTrailingSeparator_RedactedWithoutSwallowingProse()
+    {
+        var log =
+            "[INF] WinEOL: C:\\Users\\Example User\n" +
+            "[INF] MacEOL: /Users/John Doe\n" +
+            "[INF] LinuxEOL: /home/John Doe\n" +
+            "[INF] Quoted: \"C:\\Users\\Example User\" and '/Users/John Doe'\n" +
+            "[INF] Delimited: (C:\\Users\\Example User), dir=/home/John Doe, ok\n" +
+            "[INF] Apostrophe: C:\\Users\\Example O'Brien\n" +
+            "[INF] Prose: Directory C:\\Users\\alice does not exist\n" +
+            "[INF] Pair: /Users/alice and /Users/bob/project";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, @"C:\Users\Example User");
+
+        runtime.Should().NotContain("Example",
+            because: "terminal Windows profile paths without trailing backslash must redact the entire spaced name");
+        runtime.Should().NotContain(" User",
+            because: "the trailing word of a terminal spaced Windows profile path must not leak");
+        runtime.Should().NotContain("John",
+            because: "terminal macOS and Linux profile paths without trailing slash must redact the entire spaced name");
+        runtime.Should().NotContain(" Doe",
+            because: "the trailing word of a terminal spaced Unix profile path must not leak");
+        runtime.Should().NotContain("O'Brien",
+            because: "terminal spaced profile names with apostrophes must be redacted completely");
+        runtime.Should().Contain(" does not exist",
+            because: "terminal path redaction must not swallow surrounding log prose after a single-word profile path");
+        runtime.Should().Contain(" and /Users/",
+            because: "prose between two user paths on the same line must remain intact");
+        runtime.Should().Contain($@"WinEOL: C:\Users\{LogRedactionService.HashIdentifier("user", "Example User")}",
+            because: "terminal spaced Windows profile paths must hash to the same deterministic pseudonym as paths with trailing separators");
+        runtime.Should().Contain($"/home/{LogRedactionService.HashIdentifier("user", "John Doe")}",
+            because: "terminal /home/John Doe must produce the deterministic user pseudonym for John Doe");
+
+        exported.RedactedContent.Should().NotContain("Example",
+            because: "logs export must redact terminal spaced Windows profile names in both header and body");
+        exported.RedactedContent.Should().NotContain(" User",
+            because: "logs export must not leak trailing words of terminal spaced Windows profile names");
+        exported.RedactedContent.Should().NotContain("John",
+            because: "logs export must redact terminal spaced /Users/ and /home/ profile names completely");
+        exported.RedactedContent.Should().NotContain(" Doe",
+            because: "logs export must not leak trailing words of terminal spaced Unix profile names");
+        exported.RedactedContent.Should().NotContain("O'Brien",
+            because: "logs export must redact terminal spaced apostrophe profile names completely");
+        exported.RedactedContent.Should().Contain(" does not exist",
+            because: "logs export must preserve surrounding log prose after terminal profile paths");
+    }
+
+    [Fact]
+    public void DisplayNames_WithInternalApostrophes_RedactedCompletelyInRuntimeAndExport()
+    {
+        const string name = "O'Brien Payroll Blueprint";
+        var expectedPseudonym = LogRedactionService.RedactAgentName(name);
+        var log =
+            $"[WRN] Multiple blueprints were found with display name '{name}'.\n" +
+            $"[WRN] Multiple blueprints were found with display name '{name}', but none matched the stored object ID '48e7c63c-15f8-42ff-9df9-7adb43889e34'.\n" +
+            $"[WRN] Blueprint '{name}' not found in Entra.\n";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        runtime.Should().NotContain("O'Brien",
+            because: "internal apostrophes must not truncate quoted display-name redaction in runtime logs");
+        runtime.Should().NotContain("Brien",
+            because: "no portion of an apostrophe display name may leak in runtime logs");
+        runtime.Should().NotContain("Payroll",
+            because: "the remainder of an apostrophe display name must not survive after the apostrophe");
+        runtime.Should().Contain($"with display name '{expectedPseudonym}'.",
+            because: "the entire apostrophe display name must hash to one deterministic pseudonym");
+        runtime.Should().Contain($"with display name '{expectedPseudonym}', but none matched",
+            because: "the duplicate-blueprint error with stored object ID must redact the full apostrophe name");
+        runtime.Should().Contain($"Blueprint '{expectedPseudonym}' not found in Entra.",
+            because: "Blueprint '...' not found in Entra must redact the full apostrophe name in runtime logs");
+
+        exported.RedactedContent.Should().NotContain("O'Brien",
+            because: "logs export must redact quoted display names containing internal apostrophes");
+        exported.RedactedContent.Should().NotContain("Brien",
+            because: "no portion of an apostrophe display name may leak in exported logs");
+        exported.RedactedContent.Should().NotContain("Payroll",
+            because: "logs export must not truncate display names at internal apostrophes");
+        exported.RedactedContent.Should().Contain("with display name '<agent-1>'.",
+            because: "all three occurrences of the same apostrophe display name must map to one consistent export alias");
+        exported.RedactedContent.Should().Contain("Blueprint '<agent-1>' not found in Entra.",
+            because: "Blueprint not-found lines must share the same alias as display-name phrases on export");
+    }
+
+    [Fact]
+    public void Redact_HistoricalBlueprintCreatedAndSetupSummaryRows_ScrubsAllRenderedFormats()
+    {
+        var historicalLog =
+            "[2026-10-01 10:00:00.000] [DBG] Blueprint created: ConfidentialBoardBot Blueprint (Object ID: 48e7c63c-15f8-42ff-9df9-7adb43889e34, App ID: 11111111-2222-3333-4444-555555555555)\n" +
+            "[2026-10-01 10:00:01.000] [INF]   2. Blueprint                    created   'ConfidentialBoardBot Blueprint' (ID: 48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[2026-10-01 10:00:02.000] [INF]   2. Blueprint                    reused   'ConfidentialBoardBot Blueprint' (ID: 48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[2026-10-01 10:00:03.000] [WRN]   3. Blueprint                    created (service principal failed -- see warnings)   'O'Brien Payroll Blueprint' (ID: 48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[2026-10-01 10:00:04.000] [INF]   5. Agent identity               created    'ConfidentialBoardBot Identity' (ID: 06f722e1-3d94-471e-8758-d965ef268d5d)\n" +
+            "[2026-10-01 10:00:05.000] [INF]   5. Agent identity               reused     'ConfidentialBoardBot Identity' (ID: 06f722e1-3d94-471e-8758-d965ef268d5d)\n" +
+            "[2026-10-01 10:00:06.000] [INF]   6. Agent Registration           registered   'ConfidentialBoardBot Agent' (ID: 77777777-8888-9999-aaaa-bbbbbbbbbbbb)\n" +
+            "[2026-10-01 10:00:07.000] [INF]   6. Agent Registration           reused       'ConfidentialBoardBot Agent' (ID: 77777777-8888-9999-aaaa-bbbbbbbbbbbb)\n" +
+            "[2026-10-01 10:00:08.000] [INF]     Agent Registration            registered  'ConfidentialBoardBot RegOnly'\n" +
+            "[2026-10-01 10:00:09.000] [INF]     Agent Registration            reused      'ConfidentialBoardBot RegOnly'\n";
+
+        var result = _sut.Redact(historicalLog, Source);
+
+        result.RedactedContent.Should().NotContain("ConfidentialBoardBot",
+            because: "historical Blueprint created and DisplaySetupSummary rows (including registration-only) must be scrubbed by logs export");
+        result.RedactedContent.Should().NotContain("O'Brien",
+            because: "setup summary rows with SP-warning text and internal apostrophes must be scrubbed completely");
+        result.RedactedContent.Should().NotContain("Payroll",
+            because: "no portion of a blueprint name in a setup summary row may survive export");
+        result.RedactedContent.Should().NotContain("48e7c63c-15f8-42ff-9df9-7adb43889e34",
+            because: "blueprint GUIDs on historical setup summary rows must remain redacted");
+        result.RedactedContent.Should().Contain("Blueprint created: <agent-1> (Object ID: <id-1>, App ID: <id-2>)",
+            because: "Blueprint created lines must replace the name before (Object ID: with a consistent agent alias");
+        result.RedactedContent.Should().Contain("2. Blueprint                    created   '<agent-1>' (ID: <id-1>)",
+            because: "Blueprint created and setup summary Blueprint rows for the same name must share one alias");
+        result.RedactedContent.Should().Contain("Agent Registration            registered  '<agent-5>'",
+            because: "registration-only summary rows without a step number or (ID: ...) suffix must still be scrubbed");
+    }
+
+    [Fact]
+    public void GenericSecretKeyValue_FormBodiesColonAndFieldAssignments_RedactedInRuntimeAndExport()
+    {
+        const string formSecret = "MyFormSecret!123%2Bxyz";
+        const string colonSecret = "MyColonSecret456";
+        const string passwordValue = "MyPassword789#";
+        const string fieldSecret = "MyFieldSecret999!";
+
+        var log =
+            $"[DBG] Body: grant_type=client_credentials&client_secret={formSecret}&scope=https://graph.microsoft.com/.default\n" +
+            $"[DBG] Config: clientSecret: {colonSecret}, userPassword: {passwordValue}\n" +
+            $"[INF] Added/Updated field agentBlueprintClientSecret = {fieldSecret}\n" +
+            "[DBG]   Blueprint client secret: [displayed to terminal]\n" +
+            "[WRN] Failed to decrypt secret: Keyset does not exist\n";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        foreach (var rawSecret in new[] { formSecret, colonSecret, passwordValue, fieldSecret })
+        {
+            runtime.Should().NotContain(rawSecret,
+                because: "form-encoded secrets, colon key-value secrets/passwords, and SetInstanceField assignments must be redacted in runtime logs");
+            exported.RedactedContent.Should().NotContain(rawSecret,
+                because: "form-encoded secrets, colon key-value secrets/passwords, and SetInstanceField assignments must be redacted in exported logs");
+        }
+
+        runtime.Should().Contain("client_secret=<REDACTED>&scope=",
+            because: "form body redaction must replace only the secret value while preserving adjacent query parameters");
+        runtime.Should().Contain("clientSecret: <REDACTED>, userPassword: <REDACTED>",
+            because: "colon-delimited secret and password fields must be replaced with <REDACTED>");
+        runtime.Should().Contain("Added/Updated field agentBlueprintClientSecret = <REDACTED>",
+            because: "historical or raw SetInstanceField secret lines must be redacted with <REDACTED>");
+        runtime.Should().Contain("Blueprint client secret: [displayed to terminal]",
+            because: "safe terminal display status placeholders must remain readable");
+        runtime.Should().Contain("Failed to decrypt secret: Keyset does not exist",
+            because: "error prose after 'decrypt secret:' must not be falsely redacted");
+        exported.TokensRedacted.Should().Be(4,
+            because: "all four distinct generic secret/password values must be counted as redacted secrets on export");
+    }
+
+    [Theory]
+    [InlineData("@")]
+    [InlineData("%40")]
+    public void Pathological50KbDottedEmailInput_StaysLinearTimeWithoutTimeoutInRuntimeAndExport(string atToken)
+    {
+        const string realEmail = "alice@contoso.com";
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        var pathological = "x" + atToken + string.Concat(Enumerable.Repeat("a.", 25_000)) + "a";
+        var line = $"[INF] User {realEmail} payload={pathological} tenant={tenantId}";
+
+        var swRuntime = Stopwatch.StartNew();
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(line);
+        swRuntime.Stop();
+
+        var swExport = Stopwatch.StartNew();
+        var exported = _sut.Redact(line, Source);
+        swExport.Stop();
+
+        swRuntime.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1.5),
+            because: "bounded email and domain label quantifiers must process a 50KB dotted run in linear time without approaching the 2s regex timeout");
+        swExport.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1.5),
+            because: "logs export must process a 50KB dotted run in linear time without timing out");
+        runtime.Should().NotContain(LogRedactionService.RedactionTimeoutPlaceholder,
+            because: "a 50KB dotted run must not time out and drop the line in runtime sanitization");
+        runtime.Should().NotContain(realEmail,
+            because: "real emails on the same line as a 50KB dotted run must still be redacted");
+        runtime.Should().NotContain(tenantId,
+            because: "GUIDs on the same line as a 50KB dotted run must still be redacted");
+        exported.RedactedContent.Should().NotContain(LogRedactionService.RedactionTimeoutPlaceholder,
+            because: "a 50KB dotted run must not time out and drop the line during logs export");
+        exported.RedactedContent.Should().NotContain(realEmail,
+            because: "real emails on the same line as a 50KB dotted run must still be redacted on export");
+        exported.RedactedContent.Should().NotContain(tenantId,
+            because: "GUIDs on the same line as a 50KB dotted run must still be redacted on export");
+    }
+
+    [Fact]
+    public void PerStepTimeoutIsolation_ReplacesOnlyTimedOutTokenWithPatternPlaceholderAndPreservesLine()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        var line = $"[INF] User alice@contoso.com hit evil-email-token in tenant {tenantId}";
+
+        static void ThrowOnEvilEmailToken(string stepName, string value)
+        {
+            if (stepName == "email" && value.Contains("evil-email-token", StringComparison.Ordinal))
+                throw new RegexMatchTimeoutException(value, "email", TimeSpan.FromMilliseconds(1));
+        }
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLineCore(line, ThrowOnEvilEmailToken);
+        var exported = _sut.RedactCore(line, Source, lineHook: null, stepHook: ThrowOnEvilEmailToken);
+
+        runtime.Should().Contain("<redaction-timeout:email>",
+            because: "a single-token step timeout must replace only the pathological token with a pattern-specific placeholder");
+        runtime.Should().NotContain("evil-email-token",
+            because: "a timed-out token must fail closed and never leak raw text");
+        runtime.Should().NotContain("alice@contoso.com",
+            because: "other emails on the same line must still be redacted when one token times out");
+        runtime.Should().NotContain(tenantId,
+            because: "subsequent redaction steps must still run on the rest of the line");
+        runtime.Should().Contain($"[INF] User {LogRedactionService.RedactUserIdentifier("alice@contoso.com")} hit <redaction-timeout:email> in tenant {LogRedactionService.RedactTenantId(tenantId)}",
+            because: "surrounding log prose and unaffected identifiers on the same line must be preserved");
+
+        exported.RedactedContent.Should().Contain("# WARNING: 1 token(s) replaced with <redaction-timeout:*> due to redaction timeout",
+            because: "export headers must warn operators when any token timed out");
+        exported.RedactedContent.Should().Contain("[INF] User <email-1> hit <redaction-timeout:email> in tenant <id-1>",
+            because: "logs export must isolate single-token regex timeouts without discarding the whole line");
+        exported.RedactedContent.Should().NotContain("evil-email-token",
+            because: "timed-out tokens must fail closed in exported logs");
     }
 }

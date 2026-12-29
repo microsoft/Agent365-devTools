@@ -12,8 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Local CLI logs now pseudonymize tenant IDs, user UPNs and login hints, agent names, and tenant-specific object IDs across cleanup, sign-in, token issuance, bootstrap lookups, and automatic client app updates while preserving correlation and well-known public resource IDs (#548).
-- `a365 cleanup` now exits with a non-zero exit code and preserves local configuration when resource deletion fails, while treating already-deleted resources as idempotent on retries (#548).
+- Local CLI logs now replace tenant IDs, user sign-in identifiers, agent names, and tenant-specific object IDs with deterministic pseudonyms so logs remain correlatable without storing raw identifiers on disk (#548).
+- `a365 logs export` now exports only recognized CLI command log files and skips unrecognized files in the logs directory (#548).
+- `a365 cleanup` now exits with a non-zero code and preserves local configuration when resource deletion or discovery fails, treats already-deleted resources as idempotent on retries, and deletes the agent user during `a365 cleanup instance` (#548).
 
 ## [3.0.0] - 2026-12-08
 

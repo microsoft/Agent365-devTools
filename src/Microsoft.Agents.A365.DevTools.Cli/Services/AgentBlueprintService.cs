@@ -393,7 +393,7 @@ public class AgentBlueprintService
     }
 
     /// <summary>
-    /// Deletes an agentic user from Entra ID using the agentUsers beta endpoint.
+    /// Deletes an agentic user from Entra ID using the Microsoft Graph agentUser beta endpoint.
     /// </summary>
     /// <param name="tenantId">The tenant ID for authentication.</param>
     /// <param name="agentUserId">The object ID of the agentic user to delete.</param>
@@ -408,8 +408,8 @@ public class AgentBlueprintService
         {
             _logger.LogInformation("Deleting agentic user: {AgentUserId}", agentUserId);
 
-            var requiredScopes = new[] { AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope };
-            var deletePath = $"/beta/agentUsers/{agentUserId}";
+            var requiredScopes = new[] { AuthenticationConstants.AgentIdUserReadWriteAllScope };
+            var deletePath = $"/beta/users/microsoft.graph.agentUser/{agentUserId}";
 
             var outcome = await _graphApiService.GraphDeleteWithOutcomeAsync(
                 tenantId,
