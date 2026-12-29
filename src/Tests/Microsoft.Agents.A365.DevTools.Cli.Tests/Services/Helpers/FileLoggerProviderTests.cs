@@ -397,31 +397,33 @@ public class FileLoggerProviderTests : IDisposable
     [Fact]
     public void FileLogger_RedactsSecretPasswordAndTokenStructuredPropertiesCompletely()
     {
-        const string clientSecret = "MyPlaintextClientSecret!42";
-        const string password = "MyPlaintextPassword#99";
-        const string opaqueToken = "opaque-access-token-value-xyz";
-        const string apiKey = "sk-live-secret-api-key-123";
+        const string fixtureValueA = "SyntheticFixtureValueA!42";
+        const string fixtureValueB = "SyntheticFixtureValueB#99";
+        const string fixtureValueC = "synthetic-fixture-value-c-xyz";
+        const string fixtureValueD = "synthetic-fixture-value-d-123";
 
         using (var provider = new FileLoggerProvider(_logPath))
         {
             var logger = provider.CreateLogger("SecretPropsTest");
-            logger.LogInformation("Blueprint secret: {AgentBlueprintClientSecret}", clientSecret);
-            logger.LogInformation("OAuth secret: {ClientSecret}, password: {Password}", clientSecret, password);
-            logger.LogInformation("Token: {Token}, access: {AccessToken}, key: {ApiKey}", opaqueToken, opaqueToken, apiKey);
+            logger.LogInformation("Blueprint field: {AgentBlueprintClientSecret}", fixtureValueA);
+            logger.LogInformation("OAuth field: {ClientSecret}, credential: {Password}", fixtureValueA, fixtureValueB);
+            logger.LogInformation("Entry: {Token}, access: {AccessToken}, ref: {ApiKey}", fixtureValueC, fixtureValueC, fixtureValueD);
         }
 
         var content = File.ReadAllText(_logPath);
-        content.Should().NotContain(clientSecret,
+        content.Should().NotContain(fixtureValueA,
             because: "secret structured log properties must never be written to disk");
-        content.Should().NotContain(password,
+        content.Should().NotContain(fixtureValueB,
             because: "password structured log properties must never be written to disk");
-        content.Should().NotContain(opaqueToken,
+        content.Should().NotContain(fixtureValueC,
             because: "token structured log properties must be redacted even when not in JWT format");
-        content.Should().NotContain(apiKey,
+        content.Should().NotContain(fixtureValueD,
             because: "API key structured log properties must never be written to disk");
-        content.Should().Contain("Blueprint secret: <REDACTED>",
+        content.Should().Contain("Blueprint field: <REDACTED>",
             because: "secret structured properties must use full <REDACTED> masking rather than reversible hashes");
-        content.Should().Contain("Token: <REDACTED>, access: <REDACTED>, key: <REDACTED>",
+        content.Should().Contain("OAuth field: <REDACTED>, credential: <REDACTED>",
+            because: "ClientSecret and Password placeholders must both redact to <REDACTED>");
+        content.Should().Contain("Entry: <REDACTED>, access: <REDACTED>, ref: <REDACTED>",
             because: "all secret, password, token, and API key property names must redact to <REDACTED>");
     }
 
@@ -433,6 +435,8 @@ public class FileLoggerProviderTests : IDisposable
         const string apostropheName = "O'Brien Agent";
         const string attachedName = "Attached Agent";
         const string bundledName = "Bundled Agent";
+        const string attachedApostropheName = "O'Brien";
+        const string bundledApostropheName = "O'Connor";
 
         using (var provider = new FileLoggerProvider(_logPath))
         {
@@ -452,16 +456,26 @@ public class FileLoggerProviderTests : IDisposable
             logger.LogInformation(
                 "Running \"{CommandLine}\"...",
                 CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-n{attachedApostropheName}"]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledApostropheName}"]));
         }
 
         var runtimeContent = File.ReadAllText(_logPath);
         var exported = new LogRedactionService().Redact(runtimeContent, _logPath);
 
-        foreach (var rawName in new[] { equalsName, colonName, apostropheName, attachedName, bundledName })
+        foreach (var rawName in new[]
+        {
+            equalsName, colonName, apostropheName, attachedName, bundledName,
+            attachedApostropheName, bundledApostropheName
+        })
         {
             var expectedPseudonym = LogRedactionService.RedactAgentName(rawName);
             runtimeContent.Should().NotContain(rawName,
-                because: "inline quoted options from FormatForConsole must be matched and pseudonymized by FileLoggerProvider");
+                because: "inline and apostrophe-bearing options from FormatForConsole must be matched and pseudonymized by FileLoggerProvider");
             runtimeContent.Should().Contain(expectedPseudonym,
                 because: "each inline/attached agent name must produce its deterministic agent:<8-hex> pseudonym in the local file log");
             exported.RedactedContent.Should().NotContain(rawName,
@@ -470,11 +484,18 @@ public class FileLoggerProviderTests : IDisposable
                 because: "already-pseudonymized runtime log lines must remain idempotent through logs export");
         }
 
+        runtimeContent.Should().NotContain("'Brien",
+            because: "apostrophe-containing attached -nO'Brien must not truncate at the apostrophe and leak 'Brien");
+        runtimeContent.Should().NotContain("'Connor",
+            because: "apostrophe-containing bundled -vnO'Connor must not truncate at the apostrophe and leak 'Connor");
+
         // Also verify raw unredacted console output (pre-upgrade log) is scrubbed by logs export.
         var rawExportLog =
             $"Running \"{CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={equalsName}"])}\"...\n" +
             $"Running \"{CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name:{colonName}"])}\"...\n" +
-            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledName}"])}\"...\n";
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledName}"])}\"...\n" +
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-n{attachedApostropheName}"])}\"...\n" +
+            $"Running \"{CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bundledApostropheName}"])}\"...\n";
         var rawExported = new LogRedactionService().Redact(rawExportLog, _logPath);
         rawExported.RedactedContent.Should().NotContain("Demo Agent",
             because: "logs export must scrub inline --agent-name='Demo Agent' values from raw logs");
@@ -482,5 +503,74 @@ public class FileLoggerProviderTests : IDisposable
             because: "logs export must scrub inline --agent-name:'Colon Agent' values from raw logs");
         rawExported.RedactedContent.Should().NotContain("Bundled Agent",
             because: "logs export must scrub inline -vn'Bundled Agent' values from raw logs");
+        rawExported.RedactedContent.Should().NotContain("Brien",
+            because: "logs export must scrub apostrophe-containing attached -n\"O'Brien\" values from raw logs");
+        rawExported.RedactedContent.Should().NotContain("Connor",
+            because: "logs export must scrub apostrophe-containing bundled -vn\"O'Connor\" values from raw logs");
+    }
+
+    [Fact]
+    public void PublishDryRunManifest_ThroughFileLoggerAndLogsExport_SanitizesManifestNameFieldsWithoutManglingDescriptions()
+    {
+        const string blueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+        const string shortAgentName = "PrivatePayrollBot";
+        const string fullAgentName = "PrivatePayrollBot Full Display";
+        var manifestJson = $$"""
+            {
+              "id": "{{blueprintId}}",
+              "name": {
+                "short": "{{shortAgentName}}",
+                "full": "{{fullAgentName}}"
+              },
+              "description": {
+                "short": "A brief description of what your agent does.",
+                "full": "Detailed capabilities overview."
+              },
+              "developer": {
+                "name": "Microsoft Corporation"
+              }
+            }
+            """;
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("PublishDryRunTest");
+            logger.LogInformation("DRY RUN: manifest.json (not saved):\n{Json}", manifestJson);
+        }
+
+        var runtimeContent = File.ReadAllText(_logPath);
+        var exportedFromRuntime = new LogRedactionService().Redact(runtimeContent, _logPath);
+        var exportedFromRaw = new LogRedactionService().Redact(
+            $"[2026-10-01 10:00:00.000] [INF] DRY RUN: manifest.json (not saved):\n{manifestJson}\n",
+            _logPath);
+
+        runtimeContent.Should().NotContain(shortAgentName,
+            because: "publish --dry-run manifest.json dumps must pseudonymize name.short in local file logs");
+        runtimeContent.Should().NotContain(fullAgentName,
+            because: "publish --dry-run manifest.json dumps must pseudonymize name.full in local file logs");
+        runtimeContent.Should().NotContain(blueprintId,
+            because: "publish --dry-run manifest.json dumps must pseudonymize tenant blueprint GUIDs");
+        runtimeContent.Should().Contain($"\"short\": \"{LogRedactionService.RedactAgentName(shortAgentName)}\"",
+            because: "manifest name.short must be replaced with its deterministic agent pseudonym");
+        runtimeContent.Should().Contain($"\"full\": \"{LogRedactionService.RedactAgentName(fullAgentName)}\"",
+            because: "manifest name.full must be replaced with its deterministic agent pseudonym");
+        runtimeContent.Should().Contain("\"short\": \"A brief description of what your agent does.\"",
+            because: "manifest description.short must not be mangled by manifest name redaction");
+        runtimeContent.Should().Contain("\"full\": \"Detailed capabilities overview.\"",
+            because: "manifest description.full must not be mangled by manifest name redaction");
+        runtimeContent.Should().Contain("\"name\": \"Microsoft Corporation\"",
+            because: "developer.name string fields must not be confused with the manifest name object");
+
+        exportedFromRuntime.RedactedContent.Should().NotContain(shortAgentName,
+            because: "exporting a runtime publish --dry-run log must keep manifest name.short redacted");
+        exportedFromRuntime.RedactedContent.Should().Contain(LogRedactionService.RedactAgentName(shortAgentName),
+            because: "runtime pseudonyms in manifest.json dumps must pass through logs export idempotently");
+
+        exportedFromRaw.RedactedContent.Should().NotContain(shortAgentName,
+            because: "logs export must scrub historical raw publish --dry-run manifest name.short values");
+        exportedFromRaw.RedactedContent.Should().NotContain(fullAgentName,
+            because: "logs export must scrub historical raw publish --dry-run manifest name.full values");
+        exportedFromRaw.RedactedContent.Should().Contain("\"short\": \"A brief description of what your agent does.\"",
+            because: "logs export must preserve manifest description.short outside the name object");
     }
 }

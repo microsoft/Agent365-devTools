@@ -331,6 +331,9 @@ public class CommandStringHelperTests
                 "-vn:Bundled Colon",
                 "-nAttached Agent",
                 "-vnBundled Attached",
+                "-nO'Brien",
+                "-vnO'Connor",
+                "--agent-name=O'Brien",
                 @"C:\Users\Example User\a365.config.json"
             ]);
 
@@ -348,6 +351,12 @@ public class CommandStringHelperTests
             because: "attached short options must keep -n outside quotes");
         result.Should().Contain("-vn'Bundled Attached'",
             because: "bundled attached short options must keep -vn outside quotes");
+        result.Should().Contain("-n\"O'Brien\"",
+            because: "apostrophe-containing attached options without whitespace must quote only the value in double quotes");
+        result.Should().Contain("-vn\"O'Connor\"",
+            because: "apostrophe-containing bundled attached options without whitespace must quote only the value in double quotes");
+        result.Should().Contain("--agent-name=\"O'Brien\"",
+            because: "apostrophe-containing inline options without whitespace must quote only the value in double quotes");
         result.Should().Contain(@"'C:\Users\Example User\a365.config.json'",
             because: "Windows paths containing a drive colon do not start with '-' and must be quoted as a single argument");
     }

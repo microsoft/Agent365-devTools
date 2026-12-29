@@ -320,7 +320,7 @@ public sealed class A365CreateInstanceRunnerTests : IDisposable
     [Fact]
     public async Task RunAsync_MasksAgentBlueprintClientSecretInLogsWhilePreservingStoredValue()
     {
-        const string rawSecret = "super-secret-blueprint-value-98765!";
+        const string fixtureCredentialValue = "synthetic-fixture-credential-98765!";
         var configPath = Path.Combine(_testDirectory, "a365.config.json");
         var generatedConfigPath = Path.Combine(_testDirectory, "a365.generated.config.json");
         await File.WriteAllTextAsync(
@@ -336,7 +336,7 @@ public sealed class A365CreateInstanceRunnerTests : IDisposable
             $$"""
             {
               "agentBlueprintId": "22222222-2222-2222-2222-222222222222",
-              "agentBlueprintClientSecret": "{{rawSecret}}",
+              "agentBlueprintClientSecret": "{{fixtureCredentialValue}}",
               "AgenticAppId": "33333333-3333-3333-3333-333333333333",
               "AgenticUserId": "44444444-4444-4444-4444-444444444444"
             }
@@ -377,9 +377,9 @@ public sealed class A365CreateInstanceRunnerTests : IDisposable
         succeeded.Should().BeTrue(because: "masking secrets in logs must not affect instance runner execution");
         loggedMessages.Should().Contain(m => m.Contains("Added/Updated field agentBlueprintClientSecret = <REDACTED>", StringComparison.Ordinal),
             because: "SetInstanceField must mask secret field values at source before emitting logs");
-        loggedMessages.Should().NotContain(m => m.Contains(rawSecret, StringComparison.Ordinal),
+        loggedMessages.Should().NotContain(m => m.Contains(fixtureCredentialValue, StringComparison.Ordinal),
             because: "plaintext blueprint client secrets must never be logged to console or file sinks");
-        (await File.ReadAllTextAsync(generatedConfigPath)).Should().Contain(rawSecret,
+        (await File.ReadAllTextAsync(generatedConfigPath)).Should().Contain(fixtureCredentialValue,
             because: "masking the log line must preserve the persisted secret in generated configuration");
     }
 

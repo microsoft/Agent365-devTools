@@ -162,6 +162,27 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    // Teams manifest.json "name": { "short": "...", "full": "..." } object (single-line and multiline).
+    private static readonly Regex JsonManifestNameObjectPattern = new(
+        @"(""name""\s*:\s*\{)([^}\r\n]*)(\})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex JsonManifestNameOpenPattern = new(
+        @"""name""\s*:\s*\{[^}\r\n]*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex JsonManifestShortOrFullFieldPattern = new(
+        @"(""(?:short|full)""\s*:\s*"")([^""\\]*(?:\\.[^""\\]*)*)("")",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex TimestampedLogPrefixPattern = new(
+        @"^\[\d{4}-\d{2}-\d{2}\s",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
     // Unquoted multiword --agent-name / -n / -vn values on Command / Running / Dry run banner lines
     private static readonly Regex BannerMultiwordAgentNamePattern = new(
         @"((?:Command\s*:\s*a365|Running\s+""a365|Dry run:\s*a365)[^\r\n]*?\s(?:--agent-name|-[vy]*n)(?:\s+|[=:]))(?!(?:""|'))([^\r\n""]+?)(?=\s+-|""|\r|\n|$)",
@@ -170,7 +191,7 @@ public sealed class LogRedactionService : ILogRedactionService
 
     // Secret-bearing CLI options in logged command invocations (space, '=', or ':' delimiter)
     private static readonly Regex CliSecretOptionPattern = new(
-        @"((?:^|\s)--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:\s+|[=:]))(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+))",
+        @"((?:^|\s)--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:\s+|[=:]))(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -180,21 +201,21 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Long agent name CLI option (case-insensitive)
+    // Long agent name CLI option (case-insensitive; allows internal apostrophes when unquoted)
     private static readonly Regex CliAgentNameOptionPattern = new(
-        @"((?:^|\s)--agent-name(?:\s+|[=:]))(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+))",
+        @"((?:^|\s)--agent-name(?:\s+|[=:]))(?:\""((?:\\\""|[^\""])*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     // Short / bundled agent name CLI option (-n, -vn, -yn, -vyn; case-sensitive lowercase to avoid PowerShell -Name/-NoProfile)
     private static readonly Regex CliShortAgentNameOptionPattern = new(
-        @"((?:^|\s)-[vy]*n(?:\s+|[=:]))(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+))",
+        @"((?:^|\s)-[vy]*n(?:\s+|[=:]))(?:\""((?:\\\""|[^\""])*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // Bundled/attached short option form -n<value>, -vn<value>, -yn<value> (case-sensitive lowercase)
+    // Bundled/attached short option form -n<value>, -vn<value>, -yn<value> (case-sensitive lowercase; handles quoted and unquoted apostrophes)
     private static readonly Regex CliAttachedShortAgentNamePattern = new(
-        @"((?:^|\s)-[vy]*n)(?![=:\s])(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+))",
+        @"((?:^|\s)-[vy]*n)(?![=:\s])(?:\""((?:\\\""|[^\""])*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -259,7 +280,18 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexTimeout);
 
     private static readonly Regex CleanupNamedLabelLinePattern = new(
-        @"((?:^|\n)(?:\[[^\]]+\]\s*\[[^\]]+\]\s*|\[[^\]]+\]\s*)?[ \t]*(?:(?:Blueprint|Identity)?DisplayName|Display Name|Name|Azure Messaging Endpoint|Deleting federated credential|Federated credential deleted|Failed to delete federated credential):\s*)([^\r\n]+)",
+        @"((?:^|\n)(?:\[[^\]]+\]\s*\[[^\]]+\]\s*|\[[^\]]+\]\s*)?[ \t]*(?:-\s+)?(?:(?:Blueprint|Identity)?DisplayName|Display Name|Name|Azure Messaging Endpoint|Deleting federated credential|Federated credential deleted|Failed to delete federated credential):\s*)([^\r\n]+)",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Historical publish log formats for manifest names (preserving any trailing diagnostic suffix).
+    private static readonly Regex UpdatedManifestNamePattern = new(
+        @"(Updated manifest name to:\s*)([^\r\n]+)",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex PublishManifestShortNamePattern = new(
+        @"(name\.short\s+-[^\r\n]*?\bcurrently:\s*"")([^""\r\n]+)("")",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -429,13 +461,14 @@ public sealed class LogRedactionService : ILogRedactionService
             return input;
 
         var preserveGuids = CollectPreservedDiagnosticGuids(input);
+        var inManifestNameObject = false;
         if (!input.Contains('\n', StringComparison.Ordinal))
-            return SanitizeSingleRuntimeLine(input, preserveGuids, stepHook);
+            return SanitizeSingleRuntimeLine(input, preserveGuids, ref inManifestNameObject, stepHook);
 
         var sb = new StringBuilder(input.Length);
         foreach (var (line, lineEnding) in SplitLinesPreservingEndings(input))
         {
-            sb.Append(SanitizeSingleRuntimeLine(line, preserveGuids, stepHook));
+            sb.Append(SanitizeSingleRuntimeLine(line, preserveGuids, ref inManifestNameObject, stepHook));
             sb.Append(lineEnding);
         }
         return sb.ToString();
@@ -444,6 +477,7 @@ public sealed class LogRedactionService : ILogRedactionService
     private static string SanitizeSingleRuntimeLine(
         string input,
         HashSet<string> preserveGuids,
+        ref bool inManifestNameObject,
         Action<string, string>? stepHook)
     {
         if (string.IsNullOrEmpty(input))
@@ -476,26 +510,34 @@ public sealed class LogRedactionService : ILogRedactionService
             }, ref timedOutLines, stepHook))
             return output;
 
-        // 3. Structured JSON identifier fields (e.g. az account show trace, Graph bodies).
+        // 3. Structured JSON identifier fields (e.g. az account show trace, Graph bodies, Teams manifest.json).
+        var localInManifestName = inManifestNameObject;
         if (!TryRunLineStep(ref output, "json-fields", s =>
             {
                 var r = JsonTenantFieldPattern.Replace(s, m =>
                     string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactTenantId(m.Groups[2].Value)}{m.Groups[3].Value}");
                 r = JsonUserFieldPattern.Replace(r, m =>
                     string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactUserIdentifier(m.Groups[2].Value)}{m.Groups[3].Value}");
-                return JsonAgentFieldPattern.Replace(r, m =>
+                r = JsonAgentFieldPattern.Replace(r, m =>
                     string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                return ReplaceManifestNameFields(r, ref localInManifestName, RedactAgentName);
             }, ref timedOutLines, stepHook))
+        {
+            inManifestNameObject = false;
             return output;
+        }
+        inManifestNameObject = localInManifestName;
 
-        // 4. OData displayName filter clauses, quoted display-name phrases, and setup/blueprint lines.
+        // 4. OData displayName filter clauses, quoted display-name phrases, and setup/publish lines.
         if (!TryRunLineStep(ref output, "display-name", s =>
             {
                 var r = ReplaceODataDisplayNames(s, RedactAgentName);
                 r = DisplayNameQuotedPhrasePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
                 r = CleanupBlueprintNotFoundPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
                 r = BlueprintCreatedPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
-                return SetupSummaryRowPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = SetupSummaryRowPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = UpdatedManifestNamePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
+                return PublishManifestShortNamePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
             }, ref timedOutLines, stepHook))
             return output;
 
@@ -649,7 +691,7 @@ public sealed class LogRedactionService : ILogRedactionService
     {
         var prefix = m.Groups[1].Value;
         if (m.Groups[2].Success)
-            return $"{prefix}\"{transform(m.Groups[2].Value)}\"";
+            return $"{prefix}\"{transform(m.Groups[2].Value.Replace("\\\"", "\"", StringComparison.Ordinal))}\"";
         if (m.Groups[3].Success)
             return $"{prefix}'{transform(m.Groups[3].Value)}'";
 
@@ -761,20 +803,22 @@ public sealed class LogRedactionService : ILogRedactionService
 
         // Process body line-by-line so a single RegexMatchTimeoutException replaces only that line or token
         // instead of discarding the entire exported diagnostic log.
+        var inManifestNameObject = false;
         var bodyBuilder = new StringBuilder(logContent.Length);
         foreach (var (line, lineEnding) in SplitLinesPreservingEndings(logContent))
         {
             var redactedLine = RedactSingleUnit(
                 line, emailMap, guidMap, agentMap, usernameMap, preserveGuids,
-                ref tokenCount, ref timedOutLines, ref timedOutTokens, lineHook, stepHook);
+                ref tokenCount, ref timedOutLines, ref timedOutTokens, ref inManifestNameObject, lineHook, stepHook);
             bodyBuilder.Append(redactedLine);
             bodyBuilder.Append(lineEnding);
         }
 
         // The header line runs through the same redaction pipeline so usernames/emails/GUIDs in the source path don't leak.
+        var headerInManifestName = false;
         var redactedSourcePath = RedactSingleUnit(
             sourceFilePath, emailMap, guidMap, agentMap, usernameMap, preserveGuids,
-            ref tokenCount, ref timedOutLines, ref timedOutTokens, lineHook: null, stepHook: null);
+            ref tokenCount, ref timedOutLines, ref timedOutTokens, ref headerInManifestName, lineHook: null, stepHook: null);
 
         var totalIdsRedacted = guidMap.Count + agentMap.Count;
         var header = BuildHeader(redactedSourcePath, emailMap.Count, totalIdsRedacted, tokenCount, usernameMap.Count, timedOutLines, timedOutTokens);
@@ -810,6 +854,52 @@ public sealed class LogRedactionService : ILogRedactionService
         }
     }
 
+    private static string ReplaceManifestNameFields(
+        string input,
+        ref bool inManifestNameObject,
+        Func<string, string> transform)
+    {
+        // Reset multiline state if a new timestamped log entry starts after a truncated manifest dump.
+        if (inManifestNameObject && TimestampedLogPrefixPattern.IsMatch(input))
+            inManifestNameObject = false;
+
+        var output = input;
+
+        if (inManifestNameObject)
+        {
+            var closeBrace = output.IndexOf('}');
+            if (closeBrace >= 0)
+            {
+                output = ReplaceShortOrFullFields(output[..closeBrace], transform) + output[closeBrace..];
+                inManifestNameObject = false;
+            }
+            else
+            {
+                return ReplaceShortOrFullFields(output, transform);
+            }
+        }
+
+        output = JsonManifestNameObjectPattern.Replace(output, m =>
+            $"{m.Groups[1].Value}{ReplaceShortOrFullFields(m.Groups[2].Value, transform)}{m.Groups[3].Value}");
+
+        var openMatch = JsonManifestNameOpenPattern.Match(output);
+        if (openMatch.Success)
+        {
+            var bodyStart = openMatch.Index + openMatch.Value.IndexOf('{') + 1;
+            if (bodyStart < output.Length)
+                output = output[..bodyStart] + ReplaceShortOrFullFields(output[bodyStart..], transform);
+            inManifestNameObject = true;
+        }
+
+        return output;
+    }
+
+    private static string ReplaceShortOrFullFields(string input, Func<string, string> transform) =>
+        JsonManifestShortOrFullFieldPattern.Replace(input, m =>
+            string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                ? m.Value
+                : $"{m.Groups[1].Value}{transform(m.Groups[2].Value)}{m.Groups[3].Value}");
+
     private static string RedactSingleUnit(
         string input,
         Dictionary<string, string> emailMap,
@@ -820,6 +910,7 @@ public sealed class LogRedactionService : ILogRedactionService
         ref int tokenCount,
         ref int timedOutLines,
         ref int timedOutTokens,
+        ref bool inManifestNameObject,
         Action<string>? lineHook,
         Action<string, string>? stepHook)
     {
@@ -882,7 +973,8 @@ public sealed class LogRedactionService : ILogRedactionService
                 }, ref timedOutLines, stepHook))
                 return output;
 
-            // 3. Structured JSON identifier fields (e.g. az account show / Graph bodies).
+            // 3. Structured JSON identifier fields (e.g. az account show / Graph bodies / Teams manifest.json).
+            var localInManifestName = inManifestNameObject;
             if (!TryRunLineStep(ref output, "json-fields", s =>
                 {
                     var r = JsonTenantFieldPattern.Replace(s, m =>
@@ -893,14 +985,19 @@ public sealed class LogRedactionService : ILogRedactionService
                         string.IsNullOrWhiteSpace(m.Groups[2].Value)
                             ? m.Value
                             : $"{m.Groups[1].Value}{GetOrAddEmailAlias(m.Groups[2].Value, emailMap)}{m.Groups[3].Value}");
-                    return JsonAgentFieldPattern.Replace(r, m =>
+                    r = JsonAgentFieldPattern.Replace(r, m =>
                         string.IsNullOrWhiteSpace(m.Groups[2].Value)
                             ? m.Value
                             : $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    return ReplaceManifestNameFields(r, ref localInManifestName, val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
                 }, ref timedOutLines, stepHook))
+            {
+                inManifestNameObject = false;
                 return output;
+            }
+            inManifestNameObject = localInManifestName;
 
-            // 4. OData displayName clauses, duplicate-blueprint errors, and historical cleanup/bootstrap/setup summary lines.
+            // 4. OData displayName clauses, duplicate-blueprint errors, and historical cleanup/bootstrap/setup/publish lines.
             if (!TryRunLineStep(ref output, "display-name", s =>
                 {
                     var r = ReplaceODataDisplayNames(s, val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
@@ -919,6 +1016,10 @@ public sealed class LogRedactionService : ILogRedactionService
                     r = BlueprintCreatedPattern.Replace(r, m =>
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
                     r = SetupSummaryRowPattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = UpdatedManifestNamePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
+                    r = PublishManifestShortNamePattern.Replace(r, m =>
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
                     r = FoundBlueprintOrSpPattern.Replace(r, m =>
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");

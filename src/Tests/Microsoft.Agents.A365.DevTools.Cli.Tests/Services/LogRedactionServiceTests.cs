@@ -1106,4 +1106,72 @@ public class LogRedactionServiceTests
         exported.RedactedContent.Should().NotContain("evil-email-token",
             because: "timed-out tokens must fail closed in exported logs");
     }
+
+    [Fact]
+    public void AttachedOptionsWithApostrophes_QuotedAndUnquoted_RedactedCompletelyInRuntimeAndExport()
+    {
+        var log =
+            "[INF] a365 cleanup -nO'Brien\n" +
+            "[INF] a365 cleanup -vnO'Brien\n" +
+            "[INF] a365 cleanup -n\"O'Brien\"\n" +
+            "[INF] a365 cleanup --agent-name=O'Brien\n";
+
+        var expectedPseudonym = LogRedactionService.RedactAgentName("O'Brien");
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        runtime.Should().NotContain("O'Brien",
+            because: "both quoted and unquoted apostrophe-containing attached options must redact completely");
+        runtime.Should().NotContain("'Brien",
+            because: "internal apostrophes in unquoted -nO'Brien and -vnO'Brien must not leave a trailing 'Brien suffix");
+        runtime.Should().Contain($"-n{expectedPseudonym}",
+            because: "unquoted -nO'Brien must produce the same deterministic pseudonym as quoted -n\"O'Brien\"");
+        runtime.Should().Contain($"-vn{expectedPseudonym}",
+            because: "unquoted -vnO'Brien must produce the same deterministic pseudonym");
+        runtime.Should().Contain($"-n\"{expectedPseudonym}\"",
+            because: "quoted -n\"O'Brien\" must preserve double quotes around the pseudonym");
+
+        exported.RedactedContent.Should().NotContain("Brien",
+            because: "logs export must scrub both quoted and unquoted apostrophe-containing attached options completely");
+        exported.RedactedContent.Should().Contain("-n<agent-1>",
+            because: "all occurrences of O'Brien across quoted and unquoted option forms must share one alias");
+        exported.RedactedContent.Should().Contain("-vn<agent-1>",
+            because: "bundled -vnO'Brien must map to the same alias");
+        exported.RedactedContent.Should().Contain("-n\"<agent-1>\"",
+            because: "quoted -n\"O'Brien\" must map to the same alias");
+    }
+
+    [Fact]
+    public void Redact_HistoricalBulletDisplayNameAndPublishManifestNameLines_ScrubsNamesWhilePreservingDiagnostics()
+    {
+        var historicalLog =
+            "[2026-10-01 10:00:00.000] [INF]   - Display Name: SecretAgent\n" +
+            "[2026-10-01 10:00:01.000] [INF]     - Display Name: SecretAgent\n" +
+            "[2026-10-01 10:00:02.000] [INF] Updated manifest name to: PrivatePayrollBot\n" +
+            "[2026-10-01 10:00:03.000] [INF]   name.short           - 30 chars max, currently: \"PrivatePayrollBot\"\n" +
+            "[2026-10-01 10:00:04.000] [WRN]   name.short           - EXCEEDS 30 chars (34), currently: \"VeryLongPrivatePayrollBotAgentName\" -- shorten before packaging\n" +
+            "[2026-10-01 10:00:05.000] [DBG] Compact manifest: {\"name\":{\"short\":\"PrivatePayrollBot\",\"full\":\"PrivatePayrollBot Full\"},\"description\":{\"short\":\"Keep short prose\",\"full\":\"Keep full prose\"}}\n" +
+            "[2026-10-01 10:00:06.000] [INF] Unrelated mode \"short\": \"ok\", \"full\": \"yes\"\n";
+
+        var exported = _sut.Redact(historicalLog, Source);
+
+        exported.RedactedContent.Should().NotContain("SecretAgent",
+            because: "historical bullet-prefixed '- Display Name:' lines from create-instance logs must be scrubbed on export");
+        exported.RedactedContent.Should().Contain("[INF]   - Display Name: <agent-1>",
+            because: "the bullet prefix and label must be preserved around the redacted agent alias");
+        exported.RedactedContent.Should().NotContain("PrivatePayrollBot",
+            because: "historical Updated manifest name to, name.short currently, and manifest name.short/full JSON values must all be scrubbed on export");
+        exported.RedactedContent.Should().NotContain("VeryLongPrivatePayrollBotAgentName",
+            because: "over-length name.short warnings must scrub the raw display name");
+        exported.RedactedContent.Should().Contain("Updated manifest name to: <agent-2>",
+            because: "Updated manifest name to lines must replace the display name with an agent alias");
+        exported.RedactedContent.Should().Contain("currently: \"<agent-2>\"",
+            because: "name.short currently lines for the same display name must share the same alias");
+        exported.RedactedContent.Should().Contain("currently: \"<agent-3>\" -- shorten before packaging",
+            because: "over-length name.short warnings must preserve the trailing '-- shorten before packaging' diagnostic suffix");
+        exported.RedactedContent.Should().Contain("\"description\":{\"short\":\"Keep short prose\",\"full\":\"Keep full prose\"}",
+            because: "manifest name redaction must not mangle description.short or description.full");
+        exported.RedactedContent.Should().Contain("Unrelated mode \"short\": \"ok\", \"full\": \"yes\"",
+            because: "unrelated prose containing 'short' or 'full' keys must remain untouched");
+    }
 }

@@ -206,9 +206,12 @@ public static class CommandStringHelper
         return string.Join(" ", redactedArgs);
     }
 
+    private static bool NeedsQuoting(string arg) =>
+        arg.Any(char.IsWhiteSpace) || arg.Contains('\'', StringComparison.Ordinal);
+
     private static string QuoteArgumentIfNeeded(string arg)
     {
-        if (string.IsNullOrEmpty(arg) || !arg.Any(char.IsWhiteSpace))
+        if (string.IsNullOrEmpty(arg) || !NeedsQuoting(arg))
             return arg;
 
         // Keep inline option prefixes and delimiters outside quotes so CLI option redactors still match.
@@ -227,7 +230,7 @@ public static class CommandStringHelper
 
     private static string QuoteValue(string value) =>
         value.Contains('\'', StringComparison.Ordinal)
-            ? $"\"{value}\""
+            ? $"\"{value.Replace("\"", "\\\"", StringComparison.Ordinal)}\""
             : $"'{value}'";
 
     private static bool IsBundledShortAgentNameOption(string token)
