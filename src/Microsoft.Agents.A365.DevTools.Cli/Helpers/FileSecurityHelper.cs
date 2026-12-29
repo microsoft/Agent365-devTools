@@ -688,15 +688,31 @@ public static class FileSecurityHelper
             var fileInfo = new FileInfo(path);
             var security = fileInfo.GetAccessControl(AccessControlSections.Access);
             var unexpected = GetUnexpectedWindowsWritePrincipals(security, currentUserSid);
-            if (unexpected.Count == 0)
+            if (unexpected.Count > 0)
             {
-                return false;
+                logger?.LogWarning(
+                    "Permission definition file '{Path}' is writable by non-owner principals ({Principals}). Restrict NTFS write permissions to the current user.",
+                    path, string.Join(", ", unexpected));
+                return true;
             }
 
-            logger?.LogWarning(
-                "Permission definition file '{Path}' is writable by non-owner principals ({Principals}). Restrict NTFS write permissions to the current user.",
-                path, string.Join(", ", unexpected));
-            return true;
+            // Mirror the Unix check: if the parent directory grants non-owner write or delete-child rights,
+            // another user can still replace or delete an owner-only file inside it.
+            var parentDir = fileInfo.DirectoryName;
+            if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+            {
+                var parentSecurity = new DirectoryInfo(parentDir).GetAccessControl(AccessControlSections.Access);
+                var parentUnexpected = GetUnexpectedWindowsWritePrincipals(parentSecurity, currentUserSid);
+                if (parentUnexpected.Count > 0)
+                {
+                    logger?.LogWarning(
+                        "Parent directory '{Dir}' of '{Path}' is writable by non-owner principals ({Principals}). Restrict NTFS directory permissions.",
+                        parentDir, path, string.Join(", ", parentUnexpected));
+                    return true;
+                }
+            }
+
+            return false;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException or PrivilegeNotHeldException or InvalidOperationException)
         {

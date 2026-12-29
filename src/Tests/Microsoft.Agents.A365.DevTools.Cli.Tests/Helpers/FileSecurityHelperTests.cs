@@ -356,5 +356,11 @@ public sealed class FileSecurityHelperTests : IDisposable
             Arg.Is<object>(o => o.ToString()!.Contains("writable by non-owner", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<Exception?>(),
             Arg.Any<Func<object, Exception?, string>>());
+
+        // An owner-only file inside that directory must also trigger WarnIfWritableByOthers.
+        var filePath = Path.Combine(dirPath, "a365.config.json");
+        FileSecurityHelper.WriteAllTextRestricted(filePath, "{}", _logger);
+        FileSecurityHelper.WarnIfWritableByOthers(filePath, _logger).Should().BeTrue(
+            because: "even an owner-only file on Windows can be deleted when its parent grants non-owner DeleteSubdirectoriesAndFiles");
     }
 }

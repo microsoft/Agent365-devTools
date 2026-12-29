@@ -424,8 +424,10 @@ public static class ArtifactIntegrityHelper
             var sourcePath = Path.Combine(manifestDirectory, sourceFileName);
             if (File.Exists(sourcePath))
             {
-                capturedFiles[sourceFileName] = await File.ReadAllBytesAsync(sourcePath, cancellationToken)
+                var bytes = await File.ReadAllBytesAsync(sourcePath, cancellationToken)
                     .ConfigureAwait(false);
+                capturedFiles[sourceFileName] = bytes;
+                result.CapturedFileContents[sourceFileName] = bytes;
             }
         }
 
@@ -538,11 +540,6 @@ public static class ArtifactIntegrityHelper
             }
 
             VerifyManifestBlueprintIds(capturedFiles, authoritativeBlueprintId, result);
-        }
-
-        foreach (var (fileName, bytes) in capturedFiles)
-        {
-            result.CapturedFileContents[fileName] = bytes;
         }
 
         if (result.IsValid)

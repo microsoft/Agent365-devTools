@@ -328,6 +328,36 @@ public sealed class ArtifactIntegrityHelperTests : IDisposable
         recheck.ModifiedFiles.Should().Contain("color.png");
     }
 
+    [Fact]
+    public async Task UpdateManifestIdentifiersAsync_WithCorruptedChecksumMetadataAndUtf16Manifest_RecoversWhenApproved()
+    {
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+
+        // Rewrite manifest.json as UTF-16 LE with BOM and corrupt manifest.checksums.json.
+        var manifestPath = Path.Combine(_tempDir, "manifest.json");
+        var originalJson = await File.ReadAllTextAsync(manifestPath);
+        await File.WriteAllTextAsync(manifestPath, originalJson, System.Text.Encoding.Unicode);
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, ArtifactIntegrityHelper.ChecksumFileName),
+            "{not-valid-json");
+
+        var verify = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir);
+        verify.IsValid.Should().BeFalse();
+        verify.VerifiedFileContents.Should().BeEmpty(
+            because: "failed verification must leave VerifiedFileContents empty");
+        verify.CapturedFileContents.Should().ContainKey("manifest.json",
+            because: "CapturedFileContents must be populated before metadata validation returns so approved recovery can proceed");
+
+        var recovered = await _service.UpdateManifestIdentifiersAsync(
+            _tempDir, blueprintId, "Recovered Agent", approveManifestChanges: true);
+        recovered.Should().BeTrue(
+            because: "approved re-baselining must decode UTF-16 BOM manifests and recover corrupted checksum metadata");
+
+        var afterVerify = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, expectedBlueprintId: blueprintId);
+        afterVerify.IsValid.Should().BeTrue();
+    }
+
     private sealed class PostVerifyTamperingManifestTemplateService(
         ILogger<ManifestTemplateService> logger,
         string pathToTamper) : ManifestTemplateService(logger)
