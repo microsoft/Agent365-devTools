@@ -1380,6 +1380,7 @@ public class CleanupCommand
                 }
                 catch (Exception ex)
                 {
+                    hasFailures = true;
                     logger.LogWarning(ex, "Failed to clean up generated configuration file: {Message}", ex.Message);
                 }
             }

@@ -185,9 +185,9 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // Secret-bearing CLI options in logged command invocations (space, '=', or ':' delimiter)
+    // Secret-bearing CLI options in logged command invocations (space, '=', or ':' delimiter; never consume a subsequent secret flag as the value)
     private static readonly Regex CliSecretOptionPattern = new(
-        @"((?:^|\s)--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:\s+|[=:]))(?:\""((?:\\\""|[^\""])*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
+        @"((?:^|\s)--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:\s+(?!--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:$|\s|[=:]))|[=:]))(?:\""((?:\\\""|[^\""])*)\""|'([^']*)'|([^\s""']+(?:'[^\s""']+)*))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 

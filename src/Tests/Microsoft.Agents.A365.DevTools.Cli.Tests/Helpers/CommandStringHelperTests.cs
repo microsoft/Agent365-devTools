@@ -448,4 +448,32 @@ public class CommandStringHelperTests
         result.Should().Contain(@"-vn'Private\nPayroll'",
             because: "attached short options with embedded LF must keep -vn outside quotes and escape LF");
     }
+
+    [Fact]
+    public void FormatForConsole_AttachedShortOptionContainingColonOrEquals_QuotesEntireValueAfterPrefix()
+    {
+        var formatted = CommandStringHelper.FormatForConsole(
+            "a365",
+            [
+                "setup", "all",
+                "-nFinance:Payroll ConfidentialSuffix",
+                "-vnOps=Budget ConfidentialTwo",
+                "-n:Delimited Name"
+            ]);
+
+        formatted.Should().Contain("-n'Finance:Payroll ConfidentialSuffix'",
+            because: "a colon inside an attached -n value must be quoted as part of the value so downstream redactors match the entire name");
+        formatted.Should().Contain("-vn'Ops=Budget ConfidentialTwo'",
+            because: "an equals sign inside an attached -vn value must be quoted as part of the value");
+        formatted.Should().Contain("-n:'Delimited Name'",
+            because: "an explicit colon delimiter immediately after -n must remain outside quotes");
+
+        var sanitized = LogRedactionService.SanitizeRuntimeLogLine(formatted);
+        sanitized.Should().NotContain("ConfidentialSuffix",
+            because: "no portion of an attached -n value containing a colon may leak into runtime logs");
+        sanitized.Should().NotContain("ConfidentialTwo",
+            because: "no portion of an attached -vn value containing an equals sign may leak into runtime logs");
+        sanitized.Should().NotContain("Delimited Name",
+            because: "colon-delimited -n values must also be fully redacted");
+    }
 }

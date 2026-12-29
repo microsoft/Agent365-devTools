@@ -1412,4 +1412,21 @@ public class LogRedactionServiceTests
         exported.RedactedContent.Should().NotContain("Bad\\xEscape",
             because: "malformed JSON escapes must fail closed during logs export");
     }
+
+    [Fact]
+    public void SanitizeAndRedact_ValuelessSecretOptionFollowedByAnotherSecretOption_RedactsOpaqueSecretValue()
+    {
+        const string opaqueSecret = "synthetic-opaque-secret-42!";
+        var line = $"Executing: a365 develop-mcp --auth-token --idp-client-secret {opaqueSecret}";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(line);
+        var exported = LogRedactionService.Redact(line);
+
+        runtime.Should().NotContain(opaqueSecret,
+            because: "a valueless secret flag must not consume the next secret flag and leave its opaque secret value unredacted in runtime logs");
+        runtime.Should().Contain("--idp-client-secret <REDACTED>",
+            because: "the following secret option must still redact its own value");
+        exported.RedactedContent.Should().NotContain(opaqueSecret,
+            because: "logs export must also avoid consuming a subsequent secret flag as the preceding flag's value");
+    }
 }

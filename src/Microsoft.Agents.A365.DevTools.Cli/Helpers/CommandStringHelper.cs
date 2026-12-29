@@ -263,12 +263,18 @@ public static class CommandStringHelper
         // Keep inline option prefixes and delimiters outside quotes so CLI option redactors still match.
         if (arg[0] == '-')
         {
+            // Check bundled/attached short agent-name options first so ':' or '=' inside an attached value
+            // (for example '-nFinance:Payroll Confidential') is quoted as part of the value rather than treated as a delimiter.
+            if (TrySplitBundledAttachedAgentName(arg, out var shortPrefix, out var attachedValue))
+            {
+                return attachedValue[0] is '=' or ':'
+                    ? shortPrefix + attachedValue[0] + QuoteValue(attachedValue[1..])
+                    : shortPrefix + QuoteValue(attachedValue);
+            }
+
             var delimiterIndex = arg.IndexOfAny(['=', ':']);
             if (delimiterIndex > 1 && !arg[..delimiterIndex].Any(char.IsWhiteSpace))
                 return arg[..(delimiterIndex + 1)] + QuoteValue(arg[(delimiterIndex + 1)..]);
-
-            if (TrySplitBundledAttachedAgentName(arg, out var shortPrefix, out var attachedValue))
-                return shortPrefix + QuoteValue(attachedValue);
         }
 
         return QuoteValue(arg);
