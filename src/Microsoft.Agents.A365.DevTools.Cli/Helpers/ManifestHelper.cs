@@ -125,7 +125,7 @@ public static class ManifestHelper
 
         var jsonOptions = GetManifestSerializerOptions();
         var manifestJson = JsonSerializer.Serialize(manifest, jsonOptions);
-        await File.WriteAllTextAsync(manifestPath, manifestJson);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, manifestJson);
     }
 
     /// <summary>
@@ -237,7 +237,6 @@ public static class ManifestHelper
 
         foreach (var element in servers)
         {
-            // Prefer explicit "scope" in manifest
             if (element.TryGetProperty(McpConstants.ManifestProperties.Scope, out var scopeEl) &&
                 scopeEl.ValueKind == JsonValueKind.String)
             {
@@ -245,6 +244,13 @@ public static class ManifestHelper
                 if (!string.IsNullOrWhiteSpace(s) &&
                     !string.Equals(s, "null", StringComparison.OrdinalIgnoreCase))
                 {
+                    var invalidTokens = PermissionIntegrityHelper.FindInvalidScopeTokens(s);
+                    if (invalidTokens.Count > 0)
+                    {
+                        throw new InvalidDataException(
+                            $"ToolingManifest.json contains invalid scope value(s): {string.Join(", ", invalidTokens)}");
+                    }
+
                     AddScopeString(scopes, s);
                     continue;
                 }
@@ -324,7 +330,16 @@ public static class ManifestHelper
             {
                 var raw = scopeEl.GetString();
                 if (!string.Equals(raw, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    var invalidTokens = PermissionIntegrityHelper.FindInvalidScopeTokens(raw);
+                    if (invalidTokens.Count > 0)
+                    {
+                        throw new InvalidDataException(
+                            $"ToolingManifest.json contains invalid scope value(s): {string.Join(", ", invalidTokens)}");
+                    }
+
                     scope = raw;
+                }
             }
             if (string.IsNullOrWhiteSpace(scope))
             {
@@ -341,6 +356,12 @@ public static class ManifestHelper
             string? audience = null;
             if (element.TryGetProperty(McpConstants.ManifestProperties.Audience, out var audienceEl))
                 audience = audienceEl.GetString();
+
+            if (!PermissionIntegrityHelper.IsValidAudience(audience))
+            {
+                throw new InvalidDataException(
+                    $"ToolingManifest.json contains invalid audience value '{audience}'.");
+            }
 
             audience = McpConstants.ResolveAudienceOrAtgFallback(audience, atgAppId);
 

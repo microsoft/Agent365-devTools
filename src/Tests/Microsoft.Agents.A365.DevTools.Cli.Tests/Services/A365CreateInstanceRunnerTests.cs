@@ -3,6 +3,7 @@
 
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -13,11 +14,13 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Services;
 public sealed class A365CreateInstanceRunnerTests : IDisposable
 {
     private readonly string _testDirectory;
+    private readonly IDisposable _keyPathScope;
 
     public A365CreateInstanceRunnerTests()
     {
         _testDirectory = Path.Combine(Path.GetTempPath(), $"a365-create-instance-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_testDirectory);
+        _keyPathScope = SecretProtectionHelper.UseTestFallbackKeyPath(Path.Combine(_testDirectory, "secret.key"));
     }
 
     [Fact]
@@ -317,8 +320,64 @@ public sealed class A365CreateInstanceRunnerTests : IDisposable
             Arg.Any<Func<object, Exception?, string>>());
     }
 
+    [Fact]
+    public async Task RunAsync_ProtectsPlaintextClientSecretAndRedactsSecretLogs()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var generatedConfigPath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, """
+            {
+              "tenantId": "11111111-1111-1111-1111-111111111111",
+              "environment": "prod"
+            }
+            """);
+        await File.WriteAllTextAsync(generatedConfigPath, """
+            {
+              "agentBlueprintId": "22222222-2222-2222-2222-222222222222",
+              "agentBlueprintClientSecret": "plaintext-secret-must-not-leak",
+              "AgenticAppId": "33333333-3333-3333-3333-333333333333",
+              "AgenticUserId": "44444444-4444-4444-4444-444444444444"
+            }
+            """);
+
+        var logger = Substitute.For<ILogger<A365CreateInstanceRunner>>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        var graph = Substitute.For<GraphApiService>(NullLogger<GraphApiService>.Instance, executor);
+        graph.LookupServicePrincipalByAppIdAsync(
+                Arg.Any<string>(),
+                "33333333-3333-3333-3333-333333333333",
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IEnumerable<string>?>())
+            .Returns("agent-sp-object-id");
+        graph.GetOauth2PermissionGrantsAsync(Arg.Any<string>(), "agent-sp-object-id", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new List<(string resourceId, string scope, string consentType)>()));
+        graph.EnsureServicePrincipalForAppIdAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>())
+            .Returns("resource-sp-object-id");
+        graph.CreateOrUpdateOauth2PermissionGrantAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+                Arg.Any<IEnumerable<string>>(), Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(true);
+
+        var runner = new A365CreateInstanceRunner(logger, executor, graph);
+        await runner.RunAsync(configPath, generatedConfigPath, step: "identity");
+
+        var saved = await File.ReadAllTextAsync(generatedConfigPath);
+        saved.Should().NotContain("plaintext-secret-must-not-leak",
+            because: "create-instance must never persist the blueprint client secret in plaintext");
+        FileSecurityHelper.WarnIfOverlyPermissive(generatedConfigPath).Should().BeFalse(
+            because: "a365.generated.config.json written by create-instance must have owner-only permissions");
+        logger.DidNotReceive().Log(
+            Arg.Any<LogLevel>(),
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("plaintext-secret-must-not-leak", StringComparison.Ordinal)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
     public void Dispose()
     {
+        _keyPathScope.Dispose();
         if (Directory.Exists(_testDirectory))
         {
             Directory.Delete(_testDirectory, recursive: true);

@@ -5,9 +5,11 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Xunit;
 
@@ -347,10 +349,10 @@ public class Agent365ConfigServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task SaveStateAsync_NonNullStringProperty_IsWrittenToJson()
+    public async Task SaveStateAsync_NonNullStringProperty_IsWrittenProtectedToJson()
     {
         // Arrange — after CreateBlueprintClientSecretAsync sets the secret, SaveStateAsync must
-        // persist it so the file contains the real value (fixes the macOS null-secret bug, issue #408).
+        // persist it in protected form so secrets are never written to disk in plaintext (issue #408).
         var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
         var config = new Agent365Config
         {
@@ -362,12 +364,205 @@ public class Agent365ConfigServiceTests : IDisposable
         // Act
         await _service.SaveStateAsync(config, statePath);
 
-        // Assert — parse JSON to avoid dependence on serializer whitespace/ordering.
+        // Assert — secret must be present, protected on disk, and round-trip cleanly via UnprotectSecret.
         var json = await File.ReadAllTextAsync(statePath);
         var node = System.Text.Json.Nodes.JsonNode.Parse(json)?.AsObject();
-        Assert.NotNull(node);
-        Assert.Equal("super-secret-value", node!["agentBlueprintClientSecret"]?.GetValue<string>());
-        Assert.Equal(false, node["agentBlueprintClientSecretProtected"]?.GetValue<bool>());
+        node.Should().NotBeNull();
+        var storedSecret = node!["agentBlueprintClientSecret"]?.GetValue<string>();
+        storedSecret.Should().NotBeNullOrWhiteSpace(
+            because: "SaveStateAsync must persist the blueprint client secret when non-null");
+        storedSecret.Should().NotBe("super-secret-value",
+            because: "SaveStateAsync must encrypt unprotected blueprint client secrets before writing to disk");
+        node["agentBlueprintClientSecretProtected"]?.GetValue<bool>().Should().BeTrue(
+            because: "protected secrets must set agentBlueprintClientSecretProtected to true");
+        SecretProtectionHelper.UnprotectSecret(storedSecret!, isProtected: true, NullLogger.Instance)
+            .Should().Be("super-secret-value",
+                because: "the encrypted secret persisted by SaveStateAsync must decrypt back to the original plaintext");
+    }
+
+    [Fact]
+    public async Task SaveStateAsync_AppliesOwnerOnlyPermissions_AndLoadAsyncWarnsOnPermissiveFile()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, """
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+              "agentIdentityDisplayName": "Test Agent"
+            }
+            """);
+
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        var service = new ConfigService(logger);
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            ClientAppId = "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+            AgentIdentityDisplayName = "Test Agent",
+            AgentBlueprintId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        };
+
+        await service.SaveStateAsync(config, statePath);
+
+        FileSecurityHelper.WarnIfOverlyPermissive(statePath, NullLogger.Instance).Should().BeFalse(
+            because: "SaveStateAsync must write a365.generated.config.json with owner-only file permissions");
+
+        // Now relax permissions on statePath and verify LoadAsync actually emits a warning.
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(statePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+        }
+        else
+        {
+            var fileInfo = new FileInfo(statePath);
+            var security = fileInfo.GetAccessControl(System.Security.AccessControl.AccessControlSections.Access);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+                System.Security.AccessControl.FileSystemRights.Read,
+                System.Security.AccessControl.AccessControlType.Allow));
+            fileInfo.SetAccessControl(security);
+        }
+
+        await service.LoadAsync(configPath, statePath);
+
+        logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("a365.generated.config.json", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    [Fact]
+    public async Task LoadAsync_WithMalformedToolingManifestAndBaseline_SucceedsWithAdvisoryResilience()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        var manifestPath = Path.Combine(_testDirectory, "ToolingManifest.json");
+
+        await File.WriteAllTextAsync(configPath, $$"""
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+              "agentIdentityDisplayName": "Test Agent",
+              "deploymentProjectPath": "{{_testDirectory.Replace("\\", "\\\\")}}"
+            }
+            """);
+        await File.WriteAllTextAsync(manifestPath, """{"mcpServers":[{"mcpServerName":"mcp_MailTools","scope":"McpServers.Mail.All"}]}""");
+
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        var service = new ConfigService(logger);
+        var initial = await service.LoadAsync(configPath, statePath);
+        var diff = await PermissionIntegrityHelper.EvaluateAsync(initial, configPath, manifestPath);
+        initial.PermissionBaseline = diff.CurrentSnapshot;
+        await service.SaveStateAsync(initial, statePath);
+
+        // Corrupt ToolingManifest.json; LoadAsync must NOT throw so unrelated commands (publish, cleanup) still work.
+        await File.WriteAllTextAsync(manifestPath, "{ invalid json !!!");
+
+        var loaded = await service.LoadAsync(configPath, statePath);
+
+        loaded.Should().NotBeNull(
+            because: "advisory load-time baseline evaluation must never break unrelated CLI commands on a malformed ToolingManifest.json");
+        loaded.TenantId.Should().Be("12345678-1234-1234-1234-123456789012");
+    }
+
+    [Fact]
+    public async Task LoadAsync_WithLegacyPlaintextSecret_LogsWarningAndReEncryptsOnNextSave()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, """
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+              "agentIdentityDisplayName": "Test Agent"
+            }
+            """);
+        await File.WriteAllTextAsync(statePath, """
+            {
+              "agentBlueprintId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+              "agentBlueprintClientSecret": "legacy-plaintext-secret",
+              "agentBlueprintClientSecretProtected": false
+            }
+            """);
+
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        var service = new ConfigService(logger);
+
+        var loaded = await service.LoadAsync(configPath, statePath);
+
+        loaded.AgentBlueprintClientSecret.Should().Be("legacy-plaintext-secret",
+            because: "legacy plaintext configs must remain readable before migration");
+        logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("stored in plaintext", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+
+        await service.SaveStateAsync(loaded, statePath);
+
+        var savedJson = await File.ReadAllTextAsync(statePath);
+        savedJson.Should().NotContain("legacy-plaintext-secret",
+            because: "saving a migrated config must re-encrypt legacy plaintext secrets");
+        loaded.AgentBlueprintClientSecretProtected.Should().BeTrue(
+            because: "in-memory protection state must match the encrypted file written to disk");
+        SecretProtectionHelper.UnprotectSecret(loaded.AgentBlueprintClientSecret!, true, NullLogger.Instance)
+            .Should().Be("legacy-plaintext-secret",
+                because: "the re-encrypted secret must decrypt to the original value");
+    }
+
+    [Fact]
+    public async Task LoadAsync_WhenPermissionFilesModifiedAfterBaseline_LogsTamperWarning()
+    {
+        var configPath = Path.Combine(_testDirectory, "a365.config.json");
+        var statePath = Path.Combine(_testDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(configPath, """
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+              "agentIdentityDisplayName": "Test Agent",
+              "customBlueprintPermissions": [
+                {
+                  "resourceAppId": "00000003-0000-0000-c000-000000000000",
+                  "scopes": ["User.Read"]
+                }
+              ]
+            }
+            """);
+
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        var service = new ConfigService(logger);
+        var initial = await service.LoadAsync(configPath, statePath);
+        var baselineDiff = await PermissionIntegrityHelper.EvaluateAsync(initial, configPath, null);
+        initial.PermissionBaseline = baselineDiff.CurrentSnapshot;
+        await service.SaveStateAsync(initial, statePath);
+
+        // Simulate unauthorized scope expansion in a365.config.json
+        await File.WriteAllTextAsync(configPath, """
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+              "agentIdentityDisplayName": "Test Agent",
+              "customBlueprintPermissions": [
+                {
+                  "resourceAppId": "00000003-0000-0000-c000-000000000000",
+                  "scopes": ["User.Read", "Directory.ReadWrite.All"]
+                }
+              ]
+            }
+            """);
+
+        await service.LoadAsync(configPath, statePath);
+
+        logger.Received().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("Directory.ReadWrite.All", StringComparison.Ordinal)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
     }
 
     #endregion
@@ -404,7 +599,17 @@ public class Agent365ConfigServiceTests : IDisposable
         var backupJson = await File.ReadAllTextAsync(backupPath!);
         backupJson.Should().Contain("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", because: "the backup must preserve the blueprint id from the file that existed before invalidation");
         backupJson.Should().Contain("37fc1c47-5eda-46ca-93b2-76baba49e605", because: "the backup must preserve the agentic app id from the file that existed before invalidation");
-        backupJson.Should().Contain("secret-from-prior-blueprint", because: "the backup must preserve the blueprint client secret so the user can recover credentials if needed");
+        backupJson.Should().NotContain("secret-from-prior-blueprint",
+            because: "backups of a365.generated.config.json must keep the client secret encrypted rather than storing plaintext on disk");
+        var backupNode = System.Text.Json.Nodes.JsonNode.Parse(backupJson)!.AsObject();
+        var backupSecret = backupNode["agentBlueprintClientSecret"]?.GetValue<string>();
+        backupSecret.Should().NotBeNullOrWhiteSpace(
+            because: "the backup must preserve the encrypted blueprint client secret so the user can recover credentials if needed");
+        SecretProtectionHelper.UnprotectSecret(backupSecret!, isProtected: true, NullLogger.Instance)
+            .Should().Be("secret-from-prior-blueprint",
+                because: "the preserved encrypted secret in the backup must decrypt back to the prior blueprint secret");
+        FileSecurityHelper.WarnIfOverlyPermissive(backupPath!, NullLogger.Instance).Should().BeFalse(
+            because: "backups of a365.generated.config.json must also have owner-only permissions");
 
         // Assert — the live state file must be empty of every dynamic identifier so downstream
         // steps (agent identity creation, registration) cannot reuse anything that belongs to

@@ -1,2 +1,9 @@
 # This will eventually be replaced by security group
 * @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers
+
+# Explicit ownership for permission definition templates, manifest templates, and scope constants
+/src/a365.config.example.json @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers
+/src/Microsoft.Agents.A365.DevTools.Cli/Templates/ @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers
+/src/Microsoft.Agents.A365.DevTools.Cli/Constants/ConfigConstants.cs @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers
+/src/Microsoft.Agents.A365.DevTools.Cli/Constants/McpConstants.cs @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers
+/src/Microsoft.Agents.A365.DevTools.Cli/Constants/AuthenticationConstants.cs @microsoft/agent365-approvers @microsoft/Agent365-devTools-Approvers

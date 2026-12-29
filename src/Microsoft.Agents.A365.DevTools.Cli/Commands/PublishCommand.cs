@@ -104,14 +104,13 @@ public class PublishCommand
 
             var isNormalExit = false;
 
-            // Dry-run gate: when no config can be resolved (no --agent-name, no config file),
-            // show a generic preview instead of letting the resolver log a spurious ERROR.
-            // When config CAN be resolved (gracefully via DryRunHelper), fall through to the
-            // try block which has per-path inline dry-run logic with specific details.
+            // Dry-run gate: load config read-only via DryRunHelper and reuse it directly so --dry-run
+            // never invokes the mutating resolver path (e.g. BackupAndClearStaleConfigAsync).
+            Agent365Config? dryRunConfig = null;
             if (dryRun)
             {
-                var dryRunConfig = await DryRunHelper.TryLoadConfigForDryRunAsync(
-                    agentName, tenantIdFlag, configFile, resolver, configService, isCleanupMode: false, ct);
+                dryRunConfig = await DryRunHelper.TryLoadConfigForDryRunAsync(
+                    agentName, tenantIdFlag, configFile, resolver, configService, isCleanupMode: true, ct);
 
                 if (dryRunConfig is null)
                 {
@@ -125,13 +124,16 @@ public class PublishCommand
                     isNormalExit = true;
                     return;
                 }
-                // Config resolved — fall through to the try block for per-path dry-run output.
             }
 
             try
             {
                 Agent365Config config;
-                if (resolver != null)
+                if (dryRun && dryRunConfig is not null)
+                {
+                    config = dryRunConfig;
+                }
+                else if (resolver != null)
                 {
                     var resolved = await resolver.ResolveAsync(agentName, tenantIdFlag, configFile, isCleanupMode: true, ct);
                     if (resolved is null) { context.ExitCode = 1; return; }
@@ -192,15 +194,53 @@ public class PublishCommand
                 logger.LogDebug("Project directory: {BaseDir}", baseDir);
                 logger.LogDebug("Blueprint ID: {BlueprintId}", blueprintId);
 
+                // Dry-run stays strictly read-only: never create directories, extract templates, or write checksums.
+                if (dryRun)
+                {
+                    var dryManifestSource = File.Exists(manifestPath)
+                        ? await File.ReadAllTextAsync(manifestPath, ct)
+                        : manifestTemplateService.ReadEmbeddedTemplateText("manifest.json");
+                    var dryAgenticSource = File.Exists(agenticUserManifestPath)
+                        ? await File.ReadAllTextAsync(agenticUserManifestPath, ct)
+                        : manifestTemplateService.ReadEmbeddedTemplateText("agenticUserTemplateManifest.json");
+
+                    if (dryManifestSource is null || dryAgenticSource is null)
+                    {
+                        logger.LogError("Failed to read manifest templates for dry-run preview.");
+                        return;
+                    }
+
+                    var dryManifest = UpdateManifestJson(displayName, blueprintId, dryManifestSource);
+                    var dryAgentic = UpdateAgenticUserManifestJson(blueprintId, dryAgenticSource);
+                    logger.LogInformation("DRY RUN: manifest.json (not saved):\n{Json}", dryManifest);
+                    logger.LogInformation("DRY RUN: agenticUserTemplateManifest.json (not saved):\n{Json}", dryAgentic);
+                    isNormalExit = true;
+                    return;
+                }
+
                 if (!Directory.Exists(manifestDir))
                 {
                     logger.LogInformation("Extracting manifest templates...");
-                    Directory.CreateDirectory(manifestDir);
+                    FileSecurityHelper.EnsureRestrictedDirectory(manifestDir, logger);
 
                     if (!manifestTemplateService.ExtractTemplates(manifestDir))
                     {
                         logger.LogError("Failed to extract manifest templates from embedded resources.");
                         return;
+                    }
+                }
+                else
+                {
+                    FileSecurityHelper.WarnIfOverlyPermissive(manifestPath, logger);
+                    FileSecurityHelper.WarnIfOverlyPermissive(agenticUserManifestPath, logger);
+
+                    var priorIntegrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+                        manifestDir, expectedBlueprintId: null, includePackageZip: false, logger: logger, cancellationToken: ct);
+                    if (priorIntegrity.ChecksumsPresent && !priorIntegrity.IsValid)
+                    {
+                        logger.LogWarning(
+                            "Existing manifest files in '{Dir}' were modified since the last publish: {Reason}",
+                            manifestDir, priorIntegrity.FailureReason);
                     }
                 }
 
@@ -224,16 +264,11 @@ public class PublishCommand
                 var updatedManifestNode = JsonNode.Parse(updatedManifest);
                 var shortName = GetManifestStringValue(updatedManifestNode?["name"]?["short"]);
 
-                if (dryRun)
-                {
-                    logger.LogInformation("DRY RUN: manifest.json (not saved):\n{Json}", updatedManifest);
-                    logger.LogInformation("DRY RUN: agenticUserTemplateManifest.json (not saved):\n{Json}", updatedAgenticUserManifest);
-                    isNormalExit = true;
-                    return;
-                }
-
-                await File.WriteAllTextAsync(manifestPath, updatedManifest);
-                await File.WriteAllTextAsync(agenticUserManifestPath, updatedAgenticUserManifest);
+                FileSecurityHelper.EnsureRestrictedDirectory(manifestDir, logger);
+                await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, updatedManifest, logger, cancellationToken: ct);
+                await FileSecurityHelper.WriteAllTextRestrictedAsync(agenticUserManifestPath, updatedAgenticUserManifest, logger, cancellationToken: ct);
+                await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
+                    manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct);
 
                 logger.LogInformation("Manifest updated: {Path}", manifestPath);
                 logger.LogInformation("");
@@ -266,17 +301,35 @@ public class PublishCommand
                     if (Console.ReadLine() is null)
                         throw new OperationCanceledException();
                     Console.WriteLine();
+
+                    // Re-verify that interactive edits did not alter the bound agentBlueprintId, then refresh checksums.
+                    var postEditIntegrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+                        manifestDir, expectedBlueprintId: blueprintId, includePackageZip: false, logger: logger, cancellationToken: ct);
+                    if (postEditIntegrity.BlueprintIdMismatch)
+                    {
+                        logger.LogError(
+                            "Manifest blueprint ID was modified during editing ({Reason}). Packaging aborted.",
+                            postEditIntegrity.FailureReason);
+                        return;
+                    }
+
+                    FileSecurityHelper.RestrictFilePermissions(manifestPath, logger);
+                    FileSecurityHelper.RestrictFilePermissions(agenticUserManifestPath, logger);
+                    await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
+                        manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct);
                 }
 
                 var zipPath = Path.Combine(manifestDir, "manifest.zip");
 
-                if (!await manifestTemplateService.CreateManifestZipAsync(manifestDir, zipPath))
+                if (!await manifestTemplateService.CreateManifestZipAsync(manifestDir, zipPath, blueprintId))
                 {
                     logger.LogError("Failed to create manifest package in {Dir}", manifestDir);
                     return;
                 }
 
+                var zipSha256 = ArtifactIntegrityHelper.ComputeFileSha256(zipPath);
                 logger.LogInformation("Package created: {ZipPath}", zipPath);
+                logger.LogInformation("Package SHA-256: {Sha256}", zipSha256);
                 logger.LogInformation("");
                 logger.LogInformation("To publish: https://admin.microsoft.com > Agents > All agents > Upload custom agent");
                 logger.LogInformation("For details: https://learn.microsoft.com/en-us/copilot/microsoft-365/agent-essentials/agent-lifecycle/agent-upload-agents");
@@ -330,6 +383,11 @@ public class PublishCommand
     private static async Task<string> UpdateManifestFileAsync(string? displayName, string blueprintId, string manifestPath)
     {
         var manifestText = await File.ReadAllTextAsync(manifestPath);
+        return UpdateManifestJson(displayName, blueprintId, manifestText);
+    }
+
+    private static string UpdateManifestJson(string? displayName, string blueprintId, string manifestText)
+    {
         var node = JsonNode.Parse(manifestText) ?? new JsonObject();
 
         node["id"] = blueprintId;
@@ -385,6 +443,11 @@ public class PublishCommand
     private static async Task<string> UpdateAgenticUserManifestTemplateFileAsync(string blueprintId, string agenticUserManifestPath)
     {
         var contents = await File.ReadAllTextAsync(agenticUserManifestPath);
+        return UpdateAgenticUserManifestJson(blueprintId, contents);
+    }
+
+    private static string UpdateAgenticUserManifestJson(string blueprintId, string contents)
+    {
         var node = JsonNode.Parse(contents) ?? new JsonObject();
         node["agentIdentityBlueprintId"] = blueprintId;
         return node.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

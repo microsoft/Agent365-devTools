@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -160,7 +161,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
             staticFields["agentBlueprintSignInAudience"] = config.AgentBlueprintSignInAudience;
 
         var json = JsonSerializer.Serialize(staticFields, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(path, json);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(path, json, _logger);
         _logger.LogDebug("Wrote bootstrap config to {Path}", path);
     }
 
@@ -204,6 +205,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
 
         var configBackup = configPath + ".bak." + timestamp;
         File.Move(configPath, configBackup);
+        FileSecurityHelper.RestrictFilePermissions(configBackup, _logger);
         _logger.LogDebug("Backed up: {File}", Path.GetFileName(configBackup));
 
         var generatedPath = Path.Combine(configDir, "a365.generated.config.json");
@@ -211,6 +213,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         {
             var generatedBackup = generatedPath + ".bak." + timestamp;
             File.Move(generatedPath, generatedBackup);
+            FileSecurityHelper.RestrictFilePermissions(generatedBackup, _logger);
             _logger.LogDebug("Backed up: {File}", Path.GetFileName(generatedBackup));
         }
     }
@@ -286,7 +289,40 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
             return null;
         }
 
+        // Preserve any recorded permission baseline from a same-tenant local generated config so --agent-name runs cannot silently re-baseline.
+        var localConfigPath = Path.Combine(Environment.CurrentDirectory, ConfigConstants.DefaultConfigFileName);
+        var localGeneratedPath = Path.Combine(Environment.CurrentDirectory, ConfigConstants.DefaultStateFileName);
+        if (File.Exists(localGeneratedPath) && IsSameTenantOrAbsentConfig(localConfigPath, tenantId))
+        {
+            config.PermissionBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(localGeneratedPath, _logger);
+        }
+
         return config;
+    }
+
+    private static bool IsSameTenantOrAbsentConfig(string configPath, string tenantId)
+    {
+        if (!File.Exists(configPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+            if (doc.RootElement.TryGetProperty("tenantId", out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                var existingTenant = prop.GetString();
+                return string.IsNullOrWhiteSpace(existingTenant) ||
+                       string.Equals(existingTenant, tenantId, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private async Task<Agent365Config?> BuildBootstrapConfigForCleanupAsync(
@@ -334,6 +370,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         string? agenticAppId = null;
         string? agentBlueprintSpObjectId = null;
         string? configBlueprintId = null;
+        PermissionIntegrityBaseline? permissionBaseline = null;
 
         if (File.Exists(generatedConfigPath))
         {
@@ -350,6 +387,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                     agentRegistrationId = SetupHelpers.GetJsonString(root, "agentRegistrationId");
                     agenticAppId = SetupHelpers.GetJsonString(root, "AgenticAppId");
                     agentBlueprintSpObjectId = SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId");
+                    permissionBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(generatedConfigPath, _logger);
                     _logger.LogInformation("Loaded resource IDs from {Path}", generatedConfigPath);
                 }
                 else if (!string.IsNullOrWhiteSpace(configBlueprintId) && !string.IsNullOrWhiteSpace(resolvedBlueprintId))
@@ -408,6 +446,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         config.AgentBlueprintServicePrincipalObjectId = agentBlueprintSpObjectId;
         config.AgentRegistrationId = agentRegistrationId;
         config.AgenticAppId = agenticAppId;
+        config.PermissionBaseline = permissionBaseline;
 
         _logger.LogDebug("Bootstrap cleanup config:");
         _logger.LogDebug("  TenantId:        {TenantId}", tenantId);

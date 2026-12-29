@@ -244,12 +244,8 @@ class Program
                     await next(context);
                 }, MiddlewareOrder.ErrorReporting);
 
-            // Skip for help/version/show-secret — these never make Graph calls and must work offline.
-            var isHelpOrVersion = args.Length == 0
-                || args.Any(a => a is "--help" or "-h" or "--version");
-            var isShowSecret = args.Any(a => a.Equals("--show-secret", StringComparison.Ordinal)
-                || a.StartsWith("--show-secret=", StringComparison.Ordinal));
-            if (!isHelpOrVersion && !isShowSecret)
+            // Skip for help/version/show-secret/dry-run — these must remain offline or strictly read-only.
+            if (ShouldRunStartupClientAppResolution(args))
             {
                 try
                 {
@@ -284,6 +280,19 @@ class Program
             Console.ResetColor();
             loggerFactory.Dispose();
         }
+    }
+
+    internal static bool ShouldRunStartupClientAppResolution(string[] args)
+    {
+        if (args.Length == 0)
+            return false;
+
+        var isHelpOrVersion = args.Any(a => a is "--help" or "-h" or "--version");
+        var isShowSecret = args.Any(a => a.Equals("--show-secret", StringComparison.Ordinal)
+            || a.StartsWith("--show-secret=", StringComparison.Ordinal));
+        var isDryRun = args.Any(a => a.Equals("--dry-run", StringComparison.Ordinal)
+            || a.StartsWith("--dry-run=", StringComparison.Ordinal));
+        return !isHelpOrVersion && !isShowSecret && !isDryRun;
     }
 
     private static void ConfigureServices(IServiceCollection services, LogLevel minimumLevel = LogLevel.Information, string? logFilePath = null)

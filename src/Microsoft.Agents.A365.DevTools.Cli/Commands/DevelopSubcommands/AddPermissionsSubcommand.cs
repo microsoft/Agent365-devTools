@@ -125,6 +125,16 @@ internal static class AddPermissionsSubcommand
 
                 if (scopes != null && scopes.Length > 0)
                 {
+                    var invalidScopes = scopes
+                        .Where(s => !PermissionIntegrityHelper.IsValidScopeOrRole(s))
+                        .ToList();
+                    if (invalidScopes.Count > 0)
+                    {
+                        logger.LogError("Invalid scope value(s): {Scopes}", string.Join(", ", invalidScopes));
+                        context.ExitCode = 1;
+                        return;
+                    }
+
                     requestedScopes = scopes;
                     logger.LogInformation("Using user-specified scopes: {Scopes}", string.Join(", ", requestedScopes));
                     logger.LogInformation("");
@@ -139,6 +149,19 @@ internal static class AddPermissionsSubcommand
                         logger.LogInformation("or specify scopes explicitly with --scopes option.");
                         logger.LogInformation("");
                         logger.LogInformation("Example: a365 develop addpermissions --scopes McpServers.Mail.All McpServers.Calendar.All");
+                        context.ExitCode = 1;
+                        return;
+                    }
+
+                    var manifestWarnings = new List<string>();
+                    var manifestErrors = await PermissionIntegrityHelper.ValidateToolingManifestFileAsync(
+                        manifestPath, warnings: manifestWarnings, logger: logger);
+                    foreach (var warning in manifestWarnings)
+                        logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
+                    if (manifestErrors.Count > 0)
+                    {
+                        foreach (var error in manifestErrors)
+                            logger.LogError("Invalid ToolingManifest.json: {Error}", error);
                         context.ExitCode = 1;
                         return;
                     }

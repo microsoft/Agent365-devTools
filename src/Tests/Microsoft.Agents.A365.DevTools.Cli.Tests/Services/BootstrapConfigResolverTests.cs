@@ -329,3 +329,81 @@ public class BootstrapConfigResolverTests : IDisposable
                 because: "a --blueprint-audience override must persist so re-runs keep the same audience");
     }
 }
+
+/// <summary>
+/// Sequential tests verifying that --agent-name bootstrap resolution preserves PermissionBaseline
+/// from the local generated config in both normal and cleanup modes (changes Environment.CurrentDirectory).
+/// </summary>
+[Collection("ConfigTests")]
+public sealed class BootstrapConfigResolverBaselineTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _originalCwd;
+
+    public BootstrapConfigResolverBaselineTests()
+    {
+        _originalCwd = Environment.CurrentDirectory;
+        _tempDir = Path.Combine(Path.GetTempPath(), "BootstrapBaselineTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+        Environment.CurrentDirectory = _tempDir;
+    }
+
+    public void Dispose()
+    {
+        try { Environment.CurrentDirectory = _originalCwd; } catch { /* best-effort */ }
+        if (Directory.Exists(_tempDir))
+            Directory.Delete(_tempDir, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResolveAsync_WithAgentName_PreservesPermissionBaselineFromGeneratedConfig(bool isCleanupMode)
+    {
+        const string tenantId = "11111111-1111-1111-1111-111111111111";
+        const string blueprintId = "22222222-2222-2222-2222-222222222222";
+        const string clientAppId = "33333333-3333-3333-3333-333333333333";
+
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.config.json"),
+            $$"""{"tenantId":"{{tenantId}}","clientAppId":"{{clientAppId}}"}""");
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.generated.config.json"),
+            $$"""
+            {
+              "agentBlueprintId": "{{blueprintId}}",
+              "permissionBaseline": {
+                "configFileSha256": "deadbeef",
+                "knownCustomPermissions": {
+                  "00000003-0000-0000-c000-000000000000": ["User.Read"]
+                }
+              }
+            }
+            """);
+
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty, StandardError = string.Empty }));
+
+        var graph = Substitute.ForPartsOf<GraphApiService>(
+            NullLogger<GraphApiService>.Instance, executor, (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        graph.LookupServicePrincipalByAppIdWithResponseAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, ServicePrincipalId = "sp-1", StatusCode = 200 });
+        graph.FindApplicationByDisplayNameAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(blueprintId));
+
+        var resolver = new BootstrapConfigResolver(
+            Substitute.For<IConfigService>(), executor, graph, NullLoggerFactory.Instance);
+
+        var resolved = await resolver.ResolveAsync(
+            agentName: "BaselineAgent",
+            tenantIdFlag: tenantId,
+            configFile: new FileInfo(Path.Combine(_tempDir, "a365.config.json")),
+            isCleanupMode: isCleanupMode);
+
+        resolved.Should().NotBeNull();
+        resolved!.PermissionBaseline.Should().NotBeNull(
+            because: "bootstrap --agent-name resolution must preserve PermissionBaseline so subsequent runs cannot silently re-baseline");
+        resolved.PermissionBaseline!.ConfigFileSha256.Should().Be("deadbeef");
+    }
+}

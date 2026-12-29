@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Text.Json.Serialization;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Models;
 
@@ -77,6 +78,16 @@ public class CustomResourcePermission
             {
                 var indices = string.Join(", ", emptyScopes.Select(x => x.index));
                 errors.Add($"Scopes cannot contain empty values (indices: {indices})");
+            }
+
+            // Check for malformed or control-character scope entries
+            var invalidScopes = Scopes
+                .Where(s => !string.IsNullOrWhiteSpace(s) && !PermissionIntegrityHelper.IsValidScopeOrRole(s))
+                .ToList();
+
+            if (invalidScopes.Any())
+            {
+                errors.Add($"Scopes contain invalid format or disallowed characters: {string.Join(", ", invalidScopes)}");
             }
 
             // Check for duplicate scopes (case-insensitive)

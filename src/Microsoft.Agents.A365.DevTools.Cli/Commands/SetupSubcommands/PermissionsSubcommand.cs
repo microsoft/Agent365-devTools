@@ -103,11 +103,14 @@ internal static class PermissionsSubcommand
             description: "Remove shared ATG audience scopes from the blueprint.\n" +
                          "Only use after V2 SDK is confirmed live — agents on V1 SDK will lose tool access.");
 
+        var approvePermissionChangesOption = SetupHelpers.CreateApprovePermissionChangesOption();
+
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(removeLegacyScopesOption);
+        command.AddOption(approvePermissionChangesOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -117,6 +120,7 @@ internal static class PermissionsSubcommand
             var verbose = context.ParseResult.GetValueForOption(verboseOption);
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var removeLegacyScopes = context.ParseResult.GetValueForOption(removeLegacyScopesOption);
+            var approvePermissionChanges = context.ParseResult.GetValueForOption(approvePermissionChangesOption);
             var ct = context.GetCancellationToken();
 
             if (dryRun)
@@ -223,7 +227,7 @@ internal static class PermissionsSubcommand
                 }
             }
 
-            await ConfigureMcpPermissionsAsync(
+            var mcpSuccess = await ConfigureMcpPermissionsAsync(
                 configFile.FullName,
                 logger,
                 configService,
@@ -233,7 +237,10 @@ internal static class PermissionsSubcommand
                 setupConfig,
                 false,
                 removeLegacyAtgScopes: removeLegacyScopes,
-                confirmationProvider: confirmationProvider);
+                confirmationProvider: confirmationProvider,
+                approvePermissionChanges: approvePermissionChanges);
+            if (!mcpSuccess)
+                context.ExitCode = 1;
 
         });
 
@@ -393,12 +400,15 @@ internal static class PermissionsSubcommand
             "--scopes",
             description: "Comma-separated delegated scopes for the inline custom permission. Use with --resource-app-id.");
 
+        var approvePermissionChangesOption = SetupHelpers.CreateApprovePermissionChangesOption();
+
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(resourceAppIdOption);
         command.AddOption(scopesOption);
+        command.AddOption(approvePermissionChangesOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -409,6 +419,7 @@ internal static class PermissionsSubcommand
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var resourceAppId = context.ParseResult.GetValueForOption(resourceAppIdOption);
             var scopesRaw = context.ParseResult.GetValueForOption(scopesOption);
+            var approvePermissionChanges = context.ParseResult.GetValueForOption(approvePermissionChangesOption);
             var ct = context.GetCancellationToken();
 
             // Inline mode: --resource-app-id + --scopes bypass the config-file permission list.
@@ -485,6 +496,16 @@ internal static class PermissionsSubcommand
                 if (inlineScopes.Length == 0)
                 {
                     logger.LogError("--scopes must contain at least one non-empty scope value.");
+                    context.ExitCode = 1;
+                    return;
+                }
+
+                var invalidInlineScopes = inlineScopes
+                    .Where(s => !PermissionIntegrityHelper.IsValidScopeOrRole(s))
+                    .ToList();
+                if (invalidInlineScopes.Count > 0)
+                {
+                    logger.LogError("--scopes contains invalid scope value(s): {Scopes}", string.Join(", ", invalidInlineScopes));
                     context.ExitCode = 1;
                     return;
                 }
@@ -594,7 +615,7 @@ internal static class PermissionsSubcommand
             }
             else
             {
-                await ConfigureCustomPermissionsAsync(
+                var customSuccess = await ConfigureCustomPermissionsAsync(
                     configFile.FullName,
                     logger,
                     configService,
@@ -603,7 +624,11 @@ internal static class PermissionsSubcommand
                     blueprintService,
                     setupConfig,
                     false,
-                    confirmationProvider: confirmationProvider);
+                    confirmationProvider: confirmationProvider,
+                    approvePermissionChanges: approvePermissionChanges,
+                    isBootstrap: !string.IsNullOrWhiteSpace(agentName));
+                if (!customSuccess)
+                    context.ExitCode = 1;
             }
 
         });
@@ -639,7 +664,8 @@ internal static class PermissionsSubcommand
         SetupResults? setupResults = null,
         CancellationToken cancellationToken = default,
         bool removeLegacyAtgScopes = false,
-        IConfirmationProvider? confirmationProvider = null)
+        IConfirmationProvider? confirmationProvider = null,
+        bool approvePermissionChanges = false)
     {
         logger.LogInformation("");
         logger.LogInformation("Configuring MCP server permissions...");
@@ -648,8 +674,38 @@ internal static class PermissionsSubcommand
         try
         {
             var manifestPath = Path.Combine(setupConfig.DeploymentProjectPath ?? string.Empty, McpConstants.ToolingManifestFileName);
-
             var atgAppId = ConfigConstants.GetAgent365ToolsResourceAppId(setupConfig.Environment);
+
+            var manifestWarnings = new List<string>();
+            var manifestErrors = await PermissionIntegrityHelper.ValidateToolingManifestFileAsync(
+                manifestPath, cancellationToken, manifestWarnings, logger);
+            foreach (var warning in manifestWarnings)
+                logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
+
+            if (manifestErrors.Count > 0)
+            {
+                foreach (var error in manifestErrors)
+                    logger.LogError("Invalid ToolingManifest.json: {Error}", error);
+                return false;
+            }
+
+            var permDiff = await PermissionIntegrityHelper.EvaluateAsync(
+                setupConfig, configPath, manifestPath, atgAppId, cancellationToken,
+                scope: PermissionBaselineScope.Mcp);
+            var promptOnExpansion = confirmationProvider is not null &&
+                (confirmationProvider is not ConsoleConfirmationProvider || !Console.IsInputRedirected);
+            var approved = await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
+                permDiff,
+                logger,
+                confirmationProvider,
+                promptOnExpansion,
+                approvePermissionChanges: approvePermissionChanges,
+                enforceApproval: true);
+            if (!approved)
+            {
+                return false;
+            }
+
             var scopesByAudience = await ManifestHelper.GetScopesByAudienceAsync(
                 manifestPath, excludeLegacyAtg: removeLegacyAtgScopes, resolvedAtgAppId: atgAppId);
 
@@ -686,7 +742,7 @@ internal static class PermissionsSubcommand
             // the orchestrator's catch-all spec loop routes them through the bare-GUID
             // branch of GetResourceIdentifierUri (api://{appId} would trigger AADSTS500011
             // because per-server SPs have identifierUris=null).
-            var (_, _, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
+            var (_, inheritedConfigured, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
                 graphApiService, blueprintService, setupConfig,
                 setupConfig.AgentBlueprintId!, setupConfig.TenantId,
                 specs, logger, localResults, cancellationToken,
@@ -701,11 +757,15 @@ internal static class PermissionsSubcommand
             localResults.TenantId ??= setupConfig.TenantId;
 
             logger.LogInformation("");
-            if (consentGranted)
+            if (!inheritedConfigured)
+            {
+                logger.LogError("Failed to configure mandatory inheritable permissions for MCP server resources.");
+            }
+            if (inheritedConfigured && consentGranted)
             {
                 logger.LogInformation("MCP server permissions configured successfully");
             }
-            else
+            else if (!consentGranted)
             {
                 logger.LogInformation("MCP server permissions configured; admin consent required");
                 LogAdminConsentNextSteps(logger, adminConsentUrl, localResults, specs);
@@ -716,8 +776,12 @@ internal static class PermissionsSubcommand
                 logger.LogInformation("Next step: 'a365 setup permissions bot' to configure Bot API permissions");
             }
 
+            if (inheritedConfigured)
+            {
+                setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
+            }
             await configService.SaveStateAsync(setupConfig);
-            return consentGranted;
+            return inheritedConfigured && consentGranted;
         }
         catch (Exception mcpEx)
         {
@@ -772,7 +836,7 @@ internal static class PermissionsSubcommand
                     includeObservability: false));
 
             var localResults = setupResults ?? new SetupResults();
-            var (_, _, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
+            var (_, inheritedConfigured, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
                 graphService, blueprintService, setupConfig,
                 setupConfig.AgentBlueprintId!, setupConfig.TenantId,
                 specs, logger, localResults, cancellationToken,
@@ -788,11 +852,15 @@ internal static class PermissionsSubcommand
             await configService.SaveStateAsync(setupConfig);
 
             logger.LogInformation("");
-            if (consentGranted)
+            if (!inheritedConfigured)
+            {
+                logger.LogError("Failed to configure mandatory inheritable permissions for Messaging Bot API resources.");
+            }
+            if (inheritedConfigured && consentGranted)
             {
                 logger.LogInformation("Bot API permissions configured successfully");
             }
-            else
+            else if (!consentGranted)
             {
                 logger.LogInformation("Bot API permissions configured; admin consent required");
                 LogAdminConsentNextSteps(logger, adminConsentUrl, localResults, specs);
@@ -802,7 +870,7 @@ internal static class PermissionsSubcommand
             {
                 logger.LogInformation("Next step: Run 'a365 publish' to package your agent for upload to the Microsoft 365 Admin Center.");
             }
-            return consentGranted;
+            return inheritedConfigured && consentGranted;
         }
         catch (Exception ex)
         {
@@ -980,10 +1048,37 @@ internal static class PermissionsSubcommand
         bool isSetupAll,
         SetupResults? setupResults = null,
         CancellationToken cancellationToken = default,
-        IConfirmationProvider? confirmationProvider = null)
+        IConfirmationProvider? confirmationProvider = null,
+        bool approvePermissionChanges = false,
+        bool isBootstrap = false)
     {
         try
         {
+            var customManifestPath = Path.Combine(setupConfig.DeploymentProjectPath ?? string.Empty, McpConstants.ToolingManifestFileName);
+            var customAtgAppId = ConfigConstants.GetAgent365ToolsResourceAppId(setupConfig.Environment);
+            // Scoped custom-permission runs always preserve the MCP baseline section; --agent-name bootstrap runs without CustomBlueprintPermissions also preserve any existing custom baseline section.
+            var customBaselineScope = isBootstrap && setupConfig.CustomBlueprintPermissions is null
+                ? PermissionBaselineScope.None
+                : PermissionBaselineScope.Custom;
+            var permDiff = await PermissionIntegrityHelper.EvaluateAsync(
+                setupConfig, configPath, customManifestPath, customAtgAppId, cancellationToken,
+                scope: customBaselineScope);
+            var promptOnExpansion = confirmationProvider is not null &&
+                (confirmationProvider is not ConsoleConfirmationProvider || !Console.IsInputRedirected);
+            var approved = await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
+                permDiff,
+                logger,
+                confirmationProvider,
+                promptOnExpansion,
+                approvePermissionChanges: approvePermissionChanges,
+                enforceApproval: true);
+            if (!approved)
+            {
+                if (isSetupAll)
+                    throw new SetupValidationException("Custom permission configuration aborted because newly added permissions were not approved.");
+                return false;
+            }
+
             // Build the set of resource app IDs desired by the current config
             var desiredCustomIds = new HashSet<string>(
                 (setupConfig.CustomBlueprintPermissions ?? new List<CustomResourcePermission>())
@@ -999,6 +1094,7 @@ internal static class PermissionsSubcommand
             if (setupConfig.CustomBlueprintPermissions == null || setupConfig.CustomBlueprintPermissions.Count == 0)
             {
                 logger.LogDebug("No custom blueprint permissions to configure.");
+                setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
                 await configService.SaveStateAsync(setupConfig);
                 return true;
             }
@@ -1076,12 +1172,10 @@ internal static class PermissionsSubcommand
                 // GetResourceIdentifierUri and trigger AADSTS500011 because per-server SPs
                 // have identifierUris=null. Loading the audience set lets the catch-all spec
                 // loop route them to the bare-GUID branch.
-                var customManifestPath = Path.Combine(setupConfig.DeploymentProjectPath ?? string.Empty, McpConstants.ToolingManifestFileName);
-                var customAtgAppId = ConfigConstants.GetAgent365ToolsResourceAppId(setupConfig.Environment);
                 var customManifestAudiences = await ManifestHelper.GetScopesByAudienceAsync(
                     customManifestPath, excludeLegacyAtg: false, resolvedAtgAppId: customAtgAppId);
 
-                var (_, _, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
+                var (_, inheritedConfigured, consentGranted, adminConsentUrl) = await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
                     graphApiService, blueprintService, setupConfig,
                     setupConfig.AgentBlueprintId!, setupConfig.TenantId,
                     specList, logger, localResults, cancellationToken,
@@ -1092,8 +1186,11 @@ internal static class PermissionsSubcommand
 
                 customAdminConsentUrl = adminConsentUrl;
                 customConsentGranted = consentGranted;
-                if (!consentGranted)
+                if (!inheritedConfigured)
+                {
+                    logger.LogError("Failed to configure mandatory inheritable permissions for custom blueprint resources.");
                     hasValidationFailures = true;
+                }
             }
 
             // Ensure the Action Required block prints the blueprint and tenant context even when this
@@ -1108,14 +1205,22 @@ internal static class PermissionsSubcommand
                 if (!customConsentGranted)
                     LogAdminConsentNextSteps(logger, customAdminConsentUrl, localResults, specList);
             }
+            else if (!customConsentGranted)
+            {
+                // Save baseline when all entries are valid and inheritable permissions succeeded so non-admin runs arm the tamper gate.
+                logger.LogInformation("Custom blueprint permissions configured; admin consent required");
+                LogAdminConsentNextSteps(logger, customAdminConsentUrl, localResults, specList);
+                setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
+            }
             else
             {
                 logger.LogInformation("Custom blueprint permissions configured successfully");
+                setupConfig.PermissionBaseline = permDiff.CurrentSnapshot;
             }
             logger.LogInformation("");
 
             await configService.SaveStateAsync(setupConfig);
-            return !hasValidationFailures;
+            return !hasValidationFailures && customConsentGranted;
         }
         catch (Exception ex)
         {

@@ -5,6 +5,7 @@ using System.CommandLine;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
@@ -110,6 +111,84 @@ public class PublishCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task PublishCommand_WithDryRunAndNoManifestDir_DoesNotCreateDirectoryOrFiles()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        Directory.CreateDirectory(tempDir);
+        var manifestDir = Path.Combine(tempDir, "manifest");
+
+        try
+        {
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = "test-blueprint-id",
+                AgentBlueprintDisplayName = "Test Agent",
+                TenantId = "test-tenant",
+                DeploymentProjectPath = tempDir
+            });
+
+            var root = new RootCommand();
+            root.AddCommand(PublishCommand.CreateCommand(_logger, _configService, _manifestTemplateService));
+
+            var exitCode = await root.InvokeAsync("publish --dry-run");
+
+            exitCode.Should().Be(0,
+                because: "dry-run must preview manifest substitution without requiring a pre-existing manifest directory");
+            Directory.Exists(manifestDir).Should().BeFalse(
+                because: "publish --dry-run must not create directories, extract templates, or write checksums on disk");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task PublishCommand_WithDryRunAndResolver_ReusesReadOnlyConfigWithoutMutatingConfigFiles()
+    {
+        var originalCwd = Environment.CurrentDirectory;
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            Environment.CurrentDirectory = tempDir;
+            var configPath = Path.Combine(tempDir, "a365.config.json");
+            const string originalConfigJson = """{"tenantId":"11111111-1111-1111-1111-111111111111"}""";
+            await File.WriteAllTextAsync(configPath, originalConfigJson);
+
+            var resolver = Substitute.For<IBootstrapConfigResolver>();
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = "test-blueprint-id",
+                AgentBlueprintDisplayName = "Test Agent",
+                TenantId = "11111111-1111-1111-1111-111111111111",
+                DeploymentProjectPath = tempDir
+            });
+
+            var root = new RootCommand();
+            root.AddCommand(PublishCommand.CreateCommand(_logger, _configService, _manifestTemplateService, resolver: resolver));
+
+            var exitCode = await root.InvokeAsync("publish --dry-run");
+
+            exitCode.Should().Be(0,
+                because: "publish --dry-run with a local config file must preview cleanly");
+            await resolver.DidNotReceive().ResolveAsync(
+                Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<FileInfo>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            await resolver.DidNotReceive().BackupAndClearStaleConfigAsync(Arg.Any<string>(), Arg.Any<string>());
+            (await File.ReadAllTextAsync(configPath)).Should().Be(originalConfigJson,
+                because: "publish --dry-run must never mutate or back up a365.config.json");
+            Program.ShouldRunStartupClientAppResolution(["publish", "--dry-run"]).Should().BeFalse(
+                because: "startup client-app repair must be suppressed when --dry-run is supplied");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalCwd;
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
     public async Task PublishCommand_WithValidConfig_CreatesZipAndReturnsExitCode0()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
@@ -135,7 +214,21 @@ public class PublishCommandTests : IDisposable
             var exitCode = await root.InvokeAsync("publish");
 
             exitCode.Should().Be(0, "successful publish should return exit code 0");
-            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeTrue("manifest.zip should be created");
+            var zipPath = Path.Combine(manifestDir, "manifest.zip");
+            var checksumPath = Path.Combine(manifestDir, ArtifactIntegrityHelper.ChecksumFileName);
+            File.Exists(zipPath).Should().BeTrue("manifest.zip should be created");
+            File.Exists(checksumPath).Should().BeTrue(
+                because: "publish must write companion SHA-256 checksums for manifest artifacts");
+            FileSecurityHelper.WarnIfOverlyPermissive(zipPath).Should().BeFalse(
+                because: "manifest.zip must have owner-only permissions");
+            FileSecurityHelper.WarnIfOverlyPermissive(checksumPath).Should().BeFalse(
+                because: "manifest.checksums.json must have owner-only permissions");
+            _logger.Received().Log(
+                LogLevel.Information,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains("Package SHA-256:", StringComparison.Ordinal)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
         }
         finally
         {

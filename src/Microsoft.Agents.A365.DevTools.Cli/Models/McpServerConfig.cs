@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Text.Json.Serialization;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Models;
 
@@ -70,8 +71,25 @@ public class McpServerConfig
     /// <returns>True if valid, false otherwise</returns>
     public bool IsValid()
     {
-        return !string.IsNullOrWhiteSpace(McpServerName) && 
-               !string.IsNullOrWhiteSpace(Url);
+        if (!PermissionIntegrityHelper.IsValidServerName(McpServerName) ||
+            string.IsNullOrWhiteSpace(Url))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(Scope) &&
+            !string.Equals(Scope, "null", StringComparison.OrdinalIgnoreCase) &&
+            PermissionIntegrityHelper.FindInvalidScopeTokens(Scope).Count > 0)
+        {
+            return false;
+        }
+
+        if (!PermissionIntegrityHelper.IsValidAudience(Audience))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>

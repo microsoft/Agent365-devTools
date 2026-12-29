@@ -18,6 +18,11 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 /// </summary>
 internal static class SetupHelpers
 {
+    /// <summary>Creates the shared --approve-permission-changes option for non-interactive permission expansion approval.</summary>
+    internal static System.CommandLine.Option<bool> CreateApprovePermissionChangesOption() => new(
+        "--approve-permission-changes",
+        description: "Explicitly approve newly added scopes or permission definition changes in non-interactive runs.");
+
     /// <summary>Creates the shared --blueprint-audience option used by 'setup all' and 'setup blueprint'.</summary>
     internal static System.CommandLine.Option<string?> CreateBlueprintAudienceOption() => new(
         "--blueprint-audience",
@@ -148,7 +153,7 @@ internal static class SetupHelpers
             var hasBom = bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble);
             var json = new UTF8Encoding(false).GetString(bytes, hasBom ? 3 : 0, bytes.Length - (hasBom ? 3 : 0));
             var patched = SetTopLevelJsonStringProperty(json, BlueprintAudienceConfigKey, audienceFlag);
-            await File.WriteAllTextAsync(configPath, patched, new UTF8Encoding(hasBom));
+            await FileSecurityHelper.WriteAllTextRestrictedAsync(configPath, patched, logger, new UTF8Encoding(hasBom));
             logger.LogDebug("Saved {Key} = {Value} to {Path}", BlueprintAudienceConfigKey, audienceFlag, configPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

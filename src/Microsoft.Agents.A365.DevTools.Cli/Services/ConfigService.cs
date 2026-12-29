@@ -9,9 +9,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services;
 
@@ -41,19 +43,23 @@ public class ConfigService : IConfigService
         }
         else
         {
-            // On non-Windows, use XDG Base Directory Specification
+            // On non-Windows, use XDG Base Directory Specification (relative paths must be ignored per spec).
             // https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html
             var xdgConfigHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
-            if (!string.IsNullOrEmpty(xdgConfigHome))
+            if (!string.IsNullOrEmpty(xdgConfigHome) && Path.IsPathFullyQualified(xdgConfigHome))
                 return Path.Combine(xdgConfigHome, "a365");
-            
+
             // Default to ~/.config/a365 if XDG_CONFIG_HOME not set
             var home = Environment.GetEnvironmentVariable("HOME");
-            if (!string.IsNullOrEmpty(home))
+            if (!string.IsNullOrEmpty(home) && Path.IsPathFullyQualified(home))
                 return Path.Combine(home, ".config", "a365");
-            
-            // Final fallback to current directory
-            return Environment.CurrentDirectory;
+
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile) && Path.IsPathFullyQualified(userProfile))
+                return Path.Combine(userProfile, ".config", "a365");
+
+            // Fallback to temp user directory instead of the current project working directory
+            return Path.Combine(Path.GetTempPath(), "a365");
         }
     }
 
@@ -68,16 +74,16 @@ public class ConfigService : IConfigService
         var configDir = GetGlobalConfigDirectory();
         var logsDir = Path.Combine(configDir, "logs");
         
-        // Ensure directory exists
+        // Ensure directory exists with owner-only permissions
         try
         {
-            Directory.CreateDirectory(logsDir);
+            FileSecurityHelper.EnsureRestrictedDirectory(logsDir);
         }
         catch
         {
             // If we can't create the logs directory, fall back to temp
             logsDir = Path.Combine(Path.GetTempPath(), "a365-logs");
-            Directory.CreateDirectory(logsDir);
+            FileSecurityHelper.EnsureRestrictedDirectory(logsDir);
         }
         
         return logsDir;
@@ -146,6 +152,8 @@ public class ConfigService : IConfigService
             throw new ConfigFileNotFoundException();
         }
 
+        FileSecurityHelper.WarnIfWritableByOthers(resolvedConfigPath, _logger);
+
         // Load static configuration (required)
         var staticJson = await File.ReadAllTextAsync(resolvedConfigPath);
         var staticConfig = JsonSerializer.Deserialize<Agent365Config>(staticJson, DefaultJsonOptions)
@@ -175,12 +183,23 @@ public class ConfigService : IConfigService
         // Load dynamic state if exists (optional)
         if (actualStatePath != null && File.Exists(actualStatePath))
         {
+            FileSecurityHelper.WarnIfOverlyPermissive(actualStatePath, _logger);
+
             var stateJson = await File.ReadAllTextAsync(actualStatePath);
             var stateData = JsonSerializer.Deserialize<JsonElement>(stateJson, DefaultJsonOptions);
 
             // Merge dynamic properties into static config
             MergeDynamicProperties(staticConfig, stateData);
             _logger?.LogDebug("Merged dynamic state from: {StatePath}", actualStatePath);
+
+            if (!string.IsNullOrWhiteSpace(staticConfig.AgentBlueprintClientSecret) &&
+                !staticConfig.AgentBlueprintClientSecretProtected &&
+                !SecretProtectionHelper.IsProtectedEnvelope(staticConfig.AgentBlueprintClientSecret))
+            {
+                _logger?.LogWarning(
+                    "The blueprint client secret in '{StatePath}' is stored in plaintext. It will be encrypted automatically on the next save.",
+                    actualStatePath);
+            }
         }
         else
         {
@@ -214,7 +233,40 @@ public class ConfigService : IConfigService
             }
         }
 
+        // Check permission definition files against the recorded integrity baseline when one exists (advisory on load).
+        if (staticConfig.PermissionBaseline is not null)
+        {
+            try
+            {
+                var resolvedToolingManifest = ResolveToolingManifestPath(resolvedConfigPath, staticConfig);
+                FileSecurityHelper.WarnIfWritableByOthers(resolvedToolingManifest, _logger);
+                var permDiff = await PermissionIntegrityHelper.EvaluateAsync(
+                    staticConfig, resolvedConfigPath, resolvedToolingManifest);
+                await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
+                    permDiff, _logger, confirmationProvider: null, promptOnExpansion: false,
+                    approvePermissionChanges: false, enforceApproval: false);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                _logger?.LogWarning("Could not evaluate permission integrity baseline on load: {Message}", ex.Message);
+            }
+        }
+
         return staticConfig;
+    }
+
+    private static string ResolveToolingManifestPath(string resolvedConfigPath, Agent365Config config)
+    {
+        var configDir = Path.GetDirectoryName(Path.GetFullPath(resolvedConfigPath)) ?? Environment.CurrentDirectory;
+        if (string.IsNullOrWhiteSpace(config.DeploymentProjectPath))
+        {
+            return Path.Combine(configDir, McpConstants.ToolingManifestFileName);
+        }
+
+        var projectDir = Path.IsPathRooted(config.DeploymentProjectPath)
+            ? config.DeploymentProjectPath
+            : Path.GetFullPath(config.DeploymentProjectPath, configDir);
+        return Path.Combine(projectDir, McpConstants.ToolingManifestFileName);
     }
 
     /// <inheritdoc />
@@ -222,6 +274,26 @@ public class ConfigService : IConfigService
         Agent365Config config,
         string statePath = "a365.generated.config.json")
     {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentException.ThrowIfNullOrWhiteSpace(statePath);
+
+        // Ensure blueprint client secrets are never written in plaintext, migrating legacy plaintext configs on save.
+        if (!string.IsNullOrWhiteSpace(config.AgentBlueprintClientSecret))
+        {
+            if (SecretProtectionHelper.IsProtectedEnvelope(config.AgentBlueprintClientSecret))
+            {
+                config.AgentBlueprintClientSecretProtected = true;
+            }
+            else if (!config.AgentBlueprintClientSecretProtected)
+            {
+                _logger?.LogWarning("Encrypting unprotected blueprint client secret before saving '{StatePath}'.", statePath);
+                config.AgentBlueprintClientSecret = SecretProtectionHelper.ProtectSecret(
+                    config.AgentBlueprintClientSecret,
+                    (ILogger?)_logger ?? NullLogger.Instance);
+                config.AgentBlueprintClientSecretProtected = true;
+            }
+        }
+
         // Extract only dynamic (get/set) properties
         var dynamicData = ExtractDynamicProperties(config);
 
@@ -237,7 +309,7 @@ public class ConfigService : IConfigService
         {
             try
             {
-                await File.WriteAllTextAsync(statePath, json);
+                await FileSecurityHelper.WriteAllTextRestrictedAsync(statePath, json, _logger);
                 _logger?.LogDebug("Saved dynamic state to absolute path: {StatePath}", statePath);
                 return;
             }
@@ -253,7 +325,7 @@ public class ConfigService : IConfigService
         var currentDirPath = Path.Combine(Environment.CurrentDirectory, statePath);
         try
         {
-            await File.WriteAllTextAsync(currentDirPath, json);
+            await FileSecurityHelper.WriteAllTextRestrictedAsync(currentDirPath, json, _logger);
             _logger?.LogDebug("Saved dynamic state to: {StatePath}", currentDirPath);
         }
         catch (Exception ex)
@@ -291,7 +363,7 @@ public class ConfigService : IConfigService
 
             try
             {
-                File.Copy(targetPath, backupPath, overwrite: false);
+                FileSecurityHelper.CopyFileRestricted(targetPath, backupPath, overwrite: false, _logger);
                 _logger?.LogDebug(
                     "Invalidating generated configuration ({Reason}). Existing file backed up to: {BackupPath}",
                     reason, backupPath);
@@ -489,7 +561,7 @@ public class ConfigService : IConfigService
         var currentDirPath = Path.Combine(Environment.CurrentDirectory, configPath);
         if (File.Exists(currentDirPath))
         {
-            await File.WriteAllTextAsync(currentDirPath, json);
+            await FileSecurityHelper.WriteAllTextRestrictedAsync(currentDirPath, json, _logger);
             _logger?.LogInformation("Updated configuration at: {ConfigPath}", currentDirPath);
         }
     }
@@ -509,7 +581,7 @@ public class ConfigService : IConfigService
         };
 
         var json = JsonSerializer.Serialize(emptyState, DefaultJsonOptions);
-        await File.WriteAllTextAsync(targetPath, json);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(targetPath, json, _logger);
         _logger?.LogInformation("Initialized empty state file at: {StatePath}", targetPath);
     }
 
@@ -740,7 +812,7 @@ public class ConfigService : IConfigService
 
         if (patched != json)
         {
-            await File.WriteAllTextAsync(configPath, patched, ct);
+            await FileSecurityHelper.WriteAllTextRestrictedAsync(configPath, patched, cancellationToken: ct);
             return;
         }
 
@@ -751,7 +823,7 @@ public class ConfigService : IConfigService
 
         dict["clientAppId"] = JsonSerializer.SerializeToElement(newClientAppId);
         var updated = JsonSerializer.Serialize(dict, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(configPath, updated, ct);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(configPath, updated, cancellationToken: ct);
     }
 
     #endregion
