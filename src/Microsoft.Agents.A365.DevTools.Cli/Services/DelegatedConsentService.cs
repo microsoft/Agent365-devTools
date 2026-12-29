@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
@@ -162,6 +163,10 @@ public sealed class DelegatedConsentService
             _logger.LogDebug("Consent verified for scope: {Scope}", TargetScope);
 
             return true;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

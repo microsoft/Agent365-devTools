@@ -910,6 +910,10 @@ internal static class AllSubcommand
         {
             throw;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception permEx)
         {
             ctx.Results.BatchPermissionsPhase2Completed = false;

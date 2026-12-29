@@ -72,17 +72,20 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
     private readonly CommandExecutor _executor;
     private readonly GraphApiService? _graphApiService;
     private readonly ILogger<BootstrapConfigResolver> _logger;
+    private readonly IAuthThrottleAndMonitorService _authThrottle;
 
     public BootstrapConfigResolver(
         IConfigService configService,
         CommandExecutor executor,
         GraphApiService? graphApiService,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         _configService = configService;
         _executor = executor;
         _graphApiService = graphApiService;
         _logger = loggerFactory.CreateLogger<BootstrapConfigResolver>();
+        _authThrottle = authThrottle ?? AuthThrottleAndMonitorService.CreateInMemory(_logger);
     }
 
     /// <inheritdoc/>
@@ -253,11 +256,18 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         if (tenantId is null)
             return null;
 
+        await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "bootstrap-config-resolution", ct);
+
         var environment = await SetupHelpers.ResolveBootstrapEnvironmentAsync(_executor, _logger, ct);
         _graphApiService?.ConfigureCloudEndpoints(new Agent365Config { Environment = environment });
 
-        var clientAppId = await SetupHelpers.ResolveBootstrapClientAppIdAsync(
-            tenantId, _graphApiService, _logger, ct);
+        // BootstrapConfigResolver already charged the bootstrap query above; suppress duplicate charges in inner lookups.
+        string? clientAppId;
+        using (_graphApiService?.BeginSteadyStateLookupScope())
+        {
+            clientAppId = await SetupHelpers.ResolveBootstrapClientAppIdAsync(
+                tenantId, _graphApiService, _logger, ct);
+        }
         if (string.IsNullOrWhiteSpace(clientAppId))
             return null;
 
@@ -302,29 +312,36 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
             return null;
         }
 
+        await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "bootstrap-cleanup-config-resolution", ct);
+
         var environment = await SetupHelpers.ResolveBootstrapEnvironmentAsync(_executor, _logger, ct);
         _graphApiService?.ConfigureCloudEndpoints(new Agent365Config { Environment = environment });
 
         // Step 2: Resolve client app ID — prefer local a365.config.json when tenant matches.
-        var resolvedClientAppId = await SetupHelpers.ResolveBootstrapClientAppIdAsync(
-            tenantId, _graphApiService, _logger, ct, preferLocalConfig: true);
-        if (string.IsNullOrWhiteSpace(resolvedClientAppId))
-            return null;
-
-        if (_graphApiService != null)
-            _graphApiService.CustomClientAppId = resolvedClientAppId;
-
-        // Step 3: Resolve blueprint ID from Entra (authoritative source).
-        var blueprintDisplayName = $"{agentName} Blueprint";
+        // Suppress duplicate bootstrap charges inside ResolveBootstrapClientAppIdAsync and cleanup lookup.
+        string? resolvedClientAppId;
         string? resolvedBlueprintId = null;
-        if (_graphApiService != null)
+        var blueprintDisplayName = $"{agentName} Blueprint";
+        using (_graphApiService?.BeginSteadyStateLookupScope())
         {
-            resolvedBlueprintId = await _graphApiService.FindApplicationByDisplayNameAsync(
-                tenantId, blueprintDisplayName, ct);
-            if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
-                _logger.LogWarning(
-                    "Blueprint '{Name}' not found in Entra.",
-                    blueprintDisplayName);
+            resolvedClientAppId = await SetupHelpers.ResolveBootstrapClientAppIdAsync(
+                tenantId, _graphApiService, _logger, ct, preferLocalConfig: true);
+            if (string.IsNullOrWhiteSpace(resolvedClientAppId))
+                return null;
+
+            if (_graphApiService != null)
+                _graphApiService.CustomClientAppId = resolvedClientAppId;
+
+            // Step 3: Resolve blueprint ID from Entra (authoritative source).
+            if (_graphApiService != null)
+            {
+                resolvedBlueprintId = await _graphApiService.FindApplicationByDisplayNameAsync(
+                    tenantId, blueprintDisplayName, ct);
+                if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
+                    _logger.LogWarning(
+                        "Blueprint '{Name}' not found in Entra.",
+                        blueprintDisplayName);
+            }
         }
 
         // Step 4: Load generated config and cross-validate blueprint IDs.

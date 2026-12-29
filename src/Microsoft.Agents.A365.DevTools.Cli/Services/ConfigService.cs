@@ -698,6 +698,10 @@ public class ConfigService : IConfigService
                 "clientAppId updated to {NewId} (found by display name '{Name}'). a365.config.json has been updated.",
                 resolvedId, AuthenticationConstants.WellKnownClientAppDisplayName);
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (OperationCanceledException)
         {
             throw;

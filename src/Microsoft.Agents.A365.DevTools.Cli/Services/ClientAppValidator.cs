@@ -323,6 +323,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             // Re-throw validation exceptions as-is
             throw;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (OperationCanceledException)
         {
             // Ctrl+C / cancellation — propagate immediately without wrapping
@@ -358,7 +362,7 @@ public sealed class ClientAppValidator : IClientAppValidator
             lookup = await _graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
                 tenantId, clientAppId, ct, GraphAuthenticationMode.ResolvedClientApp);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             throw ClientAppValidationException.FirstPartyServicePrincipalLookupFailed(
                 clientAppId, tenantId, ex.Message);
@@ -410,7 +414,7 @@ public sealed class ClientAppValidator : IClientAppValidator
         {
             token = await _graphApiService.GetClientAppAccessTokenAsync(tenantId, clientAppId, requiredScopes, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             throw ClientAppValidationException.FirstPartyAuthorizationFailed(
                 clientAppId, requiredScopes, ex.Message);

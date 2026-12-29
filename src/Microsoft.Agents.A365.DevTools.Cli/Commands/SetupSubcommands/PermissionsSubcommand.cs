@@ -223,7 +223,7 @@ internal static class PermissionsSubcommand
                 }
             }
 
-            await ConfigureMcpPermissionsAsync(
+            var success = await ConfigureMcpPermissionsAsync(
                 configFile.FullName,
                 logger,
                 configService,
@@ -234,6 +234,8 @@ internal static class PermissionsSubcommand
                 false,
                 removeLegacyAtgScopes: removeLegacyScopes,
                 confirmationProvider: confirmationProvider);
+            if (!success)
+                context.ExitCode = 1;
 
         });
 
@@ -528,6 +530,10 @@ internal static class PermissionsSubcommand
                 {
                     throw;
                 }
+                catch (RateLimitExceededException)
+                {
+                    throw;
+                }
                 catch (Exception)
                 {
                     resourceName = CreateFallbackResourceName(resourceAppId);
@@ -594,7 +600,7 @@ internal static class PermissionsSubcommand
             }
             else
             {
-                await ConfigureCustomPermissionsAsync(
+                var success = await ConfigureCustomPermissionsAsync(
                     configFile.FullName,
                     logger,
                     configService,
@@ -604,6 +610,8 @@ internal static class PermissionsSubcommand
                     setupConfig,
                     false,
                     confirmationProvider: confirmationProvider);
+                if (!success)
+                    context.ExitCode = 1;
             }
 
         });
@@ -719,6 +727,10 @@ internal static class PermissionsSubcommand
             await configService.SaveStateAsync(setupConfig);
             return consentGranted;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception mcpEx)
         {
             logger.LogError("Failed to configure MCP server permissions: {Message}", mcpEx.Message);
@@ -804,6 +816,10 @@ internal static class PermissionsSubcommand
             }
             return consentGranted;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogError("Failed to configure Bot API permissions: {Message}", ex.Message);
@@ -862,6 +878,10 @@ internal static class PermissionsSubcommand
                 requiredPermissions,
                 cancellationToken);
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning("Could not fetch current inheritable permissions for reconciliation: {Message}. Skipping cleanup.", ex.Message);
@@ -877,12 +897,17 @@ internal static class PermissionsSubcommand
         logger.LogInformation("Removing {Count} stale custom permission(s) no longer in config...", stale.Count);
 
         // Resolve blueprint service principal once for OAuth2 grant revocation
+        using var steadyStateScope = graphApiService.BeginSteadyStateLookupScope();
         var permissionGrantScopes = AuthenticationConstants.RequiredPermissionGrantScopes;
         string? blueprintSpObjectId = null;
         try
         {
             blueprintSpObjectId = await graphApiService.LookupServicePrincipalByAppIdAsync(
                 setupConfig.TenantId, setupConfig.AgentBlueprintId!, cancellationToken, permissionGrantScopes);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -926,6 +951,10 @@ internal static class PermissionsSubcommand
                         if (revoked)
                             logger.LogInformation("  - OAuth2 grant revoked for {ResourceAppId}", resourceAppId);
                     }
+                }
+                catch (RateLimitExceededException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -1116,6 +1145,10 @@ internal static class PermissionsSubcommand
 
             await configService.SaveStateAsync(setupConfig);
             return !hasValidationFailures;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

@@ -120,6 +120,10 @@ internal static class BatchPermissionsOrchestrator
                 knownBlueprintSpObjectId);
             blueprintPermissionsUpdated = true;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning("Failed to resolve service principals: {Message}. Continuing.", ex.Message);
@@ -183,6 +187,10 @@ internal static class BatchPermissionsOrchestrator
                             && r.configured
                             && r.alreadyExisted);
                 }
+            }
+            catch (RateLimitExceededException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -326,6 +334,7 @@ internal static class BatchPermissionsOrchestrator
         // Agent Blueprint SPs are not queryable via the standard /v1.0/servicePrincipals endpoint —
         // the lookup is expected to return null. Logged at debug level only to avoid console noise.
         // Non-fatal: OAuth2 grants are skipped when unresolvable; inheritable permissions use app ID directly.
+        using var steadyStateScope = graph.BeginSteadyStateLookupScope();
         string? blueprintSpObjectId = !string.IsNullOrWhiteSpace(knownBlueprintSpObjectId)
             ? knownBlueprintSpObjectId
             : await graph.LookupServicePrincipalByAppIdAsync(tenantId, blueprintAppId, ct, permScopes);
@@ -361,6 +370,10 @@ internal static class BatchPermissionsOrchestrator
                         "Phase 2 grants will be skipped for this resource.",
                         spec.ResourceName, spec.ResourceAppId);
                 }
+            }
+            catch (RateLimitExceededException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1074,6 +1087,7 @@ internal static class BatchPermissionsOrchestrator
         // Pre-flight: re-query each missing SP once. Cheap; eliminates the race where the
         // operator already consented out-of-band between Phase 1 and now, or where a slow
         // Graph replica needed one more probe to catch up.
+        using var steadyStateScope = graph.BeginSteadyStateLookupScope();
         var stillMissing = new List<ResourcePermissionSpec>();
         foreach (var spec in missingSpecs)
         {

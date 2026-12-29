@@ -3,6 +3,8 @@
 
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 
@@ -18,11 +20,22 @@ public class BlueprintLookupService
 
     private readonly ILogger<BlueprintLookupService> _logger;
     private readonly GraphApiService _graphApiService;
+    private readonly IAuthThrottleAndMonitorService _authThrottle;
 
     public BlueprintLookupService(ILogger<BlueprintLookupService> logger, GraphApiService graphApiService)
+        : this(logger, graphApiService, authThrottle: null)
+    {
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public BlueprintLookupService(
+        ILogger<BlueprintLookupService> logger,
+        GraphApiService graphApiService,
+        IAuthThrottleAndMonitorService? authThrottle)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _graphApiService = graphApiService ?? throw new ArgumentNullException(nameof(graphApiService));
+        _authThrottle = authThrottle ?? AuthThrottleAndMonitorService.CreateInMemory(_logger);
     }
 
     /// <summary>
@@ -48,6 +61,7 @@ public class BlueprintLookupService
     {
         try
         {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "blueprint-lookup-app-by-object-id", cancellationToken);
             _logger.LogDebug("Looking up blueprint by objectId: {ObjectId}", objectId);
 
             var doc = await _graphApiService.GraphGetAsync(
@@ -81,6 +95,10 @@ public class BlueprintLookupService
                 LookupMethod = "objectId"
             };
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to look up blueprint by objectId: {ObjectId}", objectId);
@@ -110,6 +128,7 @@ public class BlueprintLookupService
     {
         try
         {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "blueprint-lookup-app-by-display-name", cancellationToken);
             _logger.LogDebug("Looking up blueprint by displayName: {DisplayName}", displayName);
 
             // Escape single quotes in displayName for OData filter
@@ -258,6 +277,10 @@ public class BlueprintLookupService
                 RequiresPersistence = true
             };
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
@@ -288,6 +311,7 @@ public class BlueprintLookupService
     {
         try
         {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "blueprint-lookup-sp-by-object-id", cancellationToken);
             _logger.LogDebug("Looking up service principal by objectId: {ObjectId}", objectId);
 
             var doc = await _graphApiService.GraphGetAsync(
@@ -320,6 +344,10 @@ public class BlueprintLookupService
                 DisplayName = displayName,
                 LookupMethod = "objectId"
             };
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -375,6 +403,10 @@ public class BlueprintLookupService
                 LookupMethod = "appId",
                 RequiresPersistence = true
             };
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

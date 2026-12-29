@@ -155,6 +155,7 @@ public sealed class MsalBrowserCredential : TokenCredential
     private readonly string? _loginHint;
     private readonly bool _forceRefresh;
     private readonly string _authorityHost;
+    private readonly IAuthThrottleAndMonitorService? _authThrottle;
 
     // Shared persistent cache helper - initialized once and reused across all instances.
     // This is the key to reducing multiple WAM prompts during setup operations.
@@ -211,7 +212,8 @@ public sealed class MsalBrowserCredential : TokenCredential
         string? authority = null,
         string? loginHint = null,
         bool forceRefresh = false,
-        bool useDeviceCode = false)
+        bool useDeviceCode = false,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         if (string.IsNullOrWhiteSpace(clientId))
         {
@@ -228,6 +230,7 @@ public sealed class MsalBrowserCredential : TokenCredential
         _logger = logger;
         _loginHint = loginHint;
         _forceRefresh = forceRefresh;
+        _authThrottle = authThrottle;
 
         // Pin consent URLs (BuildAdminConsentUrl) to the cloud we authenticate against; default commercial.
         _authorityHost = Uri.TryCreate(authority, UriKind.Absolute, out var authorityUri)
@@ -318,7 +321,8 @@ public sealed class MsalBrowserCredential : TokenCredential
         IMsalTokenAcquirer tokenAcquirer,
         ILogger? logger = null,
         string? loginHint = null,
-        bool forceRefresh = false)
+        bool forceRefresh = false,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
@@ -330,6 +334,7 @@ public sealed class MsalBrowserCredential : TokenCredential
         _logger = logger;
         _loginHint = loginHint;
         _forceRefresh = forceRefresh;
+        _authThrottle = authThrottle;
         _windowHandle = IntPtr.Zero;
         _authorityHost = ConfigConstants.DefaultAuthorityHost;
     }
@@ -794,6 +799,14 @@ public sealed class MsalBrowserCredential : TokenCredential
                 // letting the exception escape and abort the fallback.
                 _logger?.LogDebug(ex, "Silent acquisition failed ({ErrorCode}); proceeding with device code.", ex.ErrorCode);
             }
+        }
+
+        if (_authThrottle is not null)
+        {
+            await _authThrottle.EnforceDeviceCodeSignInAsync(
+                _tenantId,
+                trySilentFirst ? "msal-device-code-fallback" : "msal-device-code-signin",
+                cancellationToken);
         }
 
         _logger?.LogInformation(

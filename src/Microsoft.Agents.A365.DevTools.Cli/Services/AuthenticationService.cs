@@ -3,11 +3,13 @@
 
 using Azure.Core;
 using Azure.Identity;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
+using System.Collections.Concurrent;
 using System.Text.Json;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -62,6 +64,17 @@ public interface IAuthenticationService
 public class AuthenticationService : IAuthenticationService
 {
     private readonly ILogger<AuthenticationService> _logger;
+    private readonly IAuthThrottleAndMonitorService _authThrottle;
+    // Reuses authenticated DeviceCodeCredential instances across audiences in one process so MSAL
+    // acquires subsequent audience tokens silently via refresh token without re-prompting.
+    private readonly ConcurrentDictionary<string, CachedDeviceCodeCredential> _deviceCodeCredentials = new(StringComparer.OrdinalIgnoreCase);
+    private readonly AsyncLocal<bool> _deviceCodePreAuthorizedThisCall = new();
+
+    private sealed class CachedDeviceCodeCredential(TokenCredential credential)
+    {
+        public TokenCredential Credential { get; } = credential;
+        public bool HasAuthenticated { get; set; }
+    }
     // Stored so cache-clearing helpers can compute the MSAL cache path (and the legacy
     // auth-token.json path for migration cleanup) without a cross-class dependency on
     // MsalBrowserCredential's private static field.
@@ -82,8 +95,17 @@ public class AuthenticationService : IAuthenticationService
     private string? _lastLoggedTenant;
 
     public AuthenticationService(ILogger<AuthenticationService> logger)
+        : this(logger, authThrottle: null)
+    {
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public AuthenticationService(
+        ILogger<AuthenticationService> logger,
+        IAuthThrottleAndMonitorService? authThrottle)
     {
         _logger = logger;
+        _authThrottle = authThrottle ?? AuthThrottleAndMonitorService.CreateInMemory(logger);
         var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         _cacheDir = Path.Combine(appDataPath, AuthenticationConstants.ApplicationName);
         Directory.CreateDirectory(_cacheDir);
@@ -101,7 +123,11 @@ public class AuthenticationService : IAuthenticationService
     /// to be re-issued. Silent re-acquisition on the next call (via WAM on Windows or refresh-token
     /// flow elsewhere) typically completes without re-prompting the user.
     /// </summary>
-    public Task ClearTokenCacheAsync() => ClearMsalCacheAsync();
+    public Task ClearTokenCacheAsync()
+    {
+        _deviceCodeCredentials.Clear();
+        return ClearMsalCacheAsync();
+    }
 
     /// <summary>
     /// Gets an access token for Agent 365, using cached token if valid or prompting for authentication
@@ -277,6 +303,8 @@ public class AuthenticationService : IAuthenticationService
                 : clientId;
 
             TokenCredential credential;
+            CachedDeviceCodeCredential? cachedDeviceCode = null;
+            var preAuthorizedDeviceCode = false;
 
             if (useInteractiveBrowser)
             {
@@ -288,27 +316,49 @@ public class AuthenticationService : IAuthenticationService
             }
             else
             {
-                // Device code flow - works in all environments including SSH/remote sessions
+                // Reuse an authenticated DeviceCodeCredential across audiences so subsequent audiences
+                // acquire silently; charge before calling Entra on initial sign-in or forceRefresh.
+                cachedDeviceCode = GetOrCreateDeviceCodeCredential(
+                    effectiveClientId, effectiveTenantId, authorityHost, forceRefresh);
+                if (!cachedDeviceCode.HasAuthenticated || forceRefresh)
+                {
+                    await _authThrottle.EnforceDeviceCodeSignInAsync(
+                        effectiveTenantId, "auth-service-device-code", ct);
+                    preAuthorizedDeviceCode = true;
+                }
                 _logger.LogDebug("Using device code authentication...");
                 _logger.LogDebug("Please sign in with your Microsoft account");
-                credential = CreateDeviceCodeCredentialForAuthority(
-                    effectiveClientId, effectiveTenantId, authorityHost);
+                credential = cachedDeviceCode.Credential;
             }
 
             var tokenRequestContext = new TokenRequestContext(scopes);
             AccessToken tokenResult;
             try
             {
-                tokenResult = await credential.GetTokenAsync(tokenRequestContext, ct);
+                tokenResult = await AcquireTokenWithDeviceCodeTrackingAsync(
+                    credential, tokenRequestContext, preAuthorizedDeviceCode, ct);
+                if (cachedDeviceCode is not null)
+                {
+                    cachedDeviceCode.HasAuthenticated = true;
+                }
             }
             catch (MsalAuthenticationFailedException ex) when (useInteractiveBrowser && ex.InnerException is PlatformNotSupportedException)
             {
+                var fallbackCached = GetOrCreateDeviceCodeCredential(
+                    effectiveClientId, effectiveTenantId, authorityHost, forceRefresh);
+                var fallbackPreAuthorized = false;
+                if (!fallbackCached.HasAuthenticated || forceRefresh)
+                {
+                    await _authThrottle.EnforceDeviceCodeSignInAsync(
+                        effectiveTenantId, "auth-service-device-code-fallback", ct);
+                    fallbackPreAuthorized = true;
+                }
                 _logger.LogWarning("Browser authentication is not supported on this platform, falling back to device code flow...");
                 _logger.LogDebug("Using device code authentication...");
                 _logger.LogDebug("Please sign in with your Microsoft account");
-                var deviceCodeCredential = CreateDeviceCodeCredentialForAuthority(
-                    effectiveClientId, effectiveTenantId, authorityHost);
-                tokenResult = await deviceCodeCredential.GetTokenAsync(tokenRequestContext, ct);
+                tokenResult = await AcquireTokenWithDeviceCodeTrackingAsync(
+                    fallbackCached.Credential, tokenRequestContext, fallbackPreAuthorized, ct);
+                fallbackCached.HasAuthenticated = true;
             }
             _logger.LogDebug("Authentication successful!");
 
@@ -347,6 +397,14 @@ public class AuthenticationService : IAuthenticationService
             _logger.LogError("Client ID: {ClientId}", effectiveClientId);
             
             throw new AzureAuthenticationException($"Authentication failed: {ex.Message}");
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (FindRateLimitException(ex) is { } rateLimitEx)
+        {
+            throw rateLimitEx;
         }
         catch (OperationCanceledException)
         {
@@ -565,7 +623,7 @@ public class AuthenticationService : IAuthenticationService
     /// acquires a fresh access token (used to honor the public forceRefresh contract now that
     /// the plaintext app-level cache has been removed).</param>
     protected virtual TokenCredential CreateBrowserCredential(string clientId, string tenantId, string? loginHint = null, bool forceRefresh = false)
-        => new MsalBrowserCredential(clientId, tenantId, redirectUri: null, _logger, loginHint: loginHint, forceRefresh: forceRefresh);
+        => new MsalBrowserCredential(clientId, tenantId, redirectUri: null, _logger, loginHint: loginHint, forceRefresh: forceRefresh, authThrottle: _authThrottle);
 
     private TokenCredential CreateBrowserCredentialForAuthority(
         string clientId, string tenantId, string? authorityHost, string? loginHint, bool forceRefresh)
@@ -576,7 +634,7 @@ public class AuthenticationService : IAuthenticationService
 
         return new MsalBrowserCredential(
             clientId, tenantId, redirectUri: null, _logger, authority: $"{host}/{tenantId}",
-            loginHint: loginHint, forceRefresh: forceRefresh);
+            loginHint: loginHint, forceRefresh: forceRefresh, authThrottle: _authThrottle);
     }
 
     /// <summary>
@@ -598,6 +656,52 @@ public class AuthenticationService : IAuthenticationService
         return CreateDeviceCodeCredentialCore(clientId, tenantId, new Uri(host));
     }
 
+    private CachedDeviceCodeCredential GetOrCreateDeviceCodeCredential(
+        string clientId, string tenantId, string? authorityHost, bool forceRefresh)
+    {
+        var host = ConfigConstants.NormalizeAuthorityHost(authorityHost);
+        var key = $"{host}|{tenantId}|{clientId}";
+        if (forceRefresh)
+        {
+            var fresh = new CachedDeviceCodeCredential(CreateDeviceCodeCredentialForAuthority(clientId, tenantId, host));
+            _deviceCodeCredentials[key] = fresh;
+            return fresh;
+        }
+
+        return _deviceCodeCredentials.GetOrAdd(
+            key,
+            _ => new CachedDeviceCodeCredential(CreateDeviceCodeCredentialForAuthority(clientId, tenantId, host)));
+    }
+
+    private async Task<AccessToken> AcquireTokenWithDeviceCodeTrackingAsync(
+        TokenCredential credential,
+        TokenRequestContext context,
+        bool preAuthorized,
+        CancellationToken ct)
+    {
+        var previous = _deviceCodePreAuthorizedThisCall.Value;
+        _deviceCodePreAuthorizedThisCall.Value = preAuthorized;
+        try
+        {
+            return await credential.GetTokenAsync(context, ct);
+        }
+        finally
+        {
+            _deviceCodePreAuthorizedThisCall.Value = previous;
+        }
+    }
+
+    private static RateLimitExceededException? FindRateLimitException(Exception ex)
+    {
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is RateLimitExceededException rateLimitEx)
+                return rateLimitEx;
+        }
+
+        return null;
+    }
+
     private DeviceCodeCredential CreateDeviceCodeCredentialCore(
         string clientId, string tenantId, Uri authorityHost)
     {
@@ -610,8 +714,10 @@ public class AuthenticationService : IAuthenticationService
             {
                 Name = AuthenticationConstants.ApplicationName
             },
-            DeviceCodeCallback = (code, cancellation) =>
+            DeviceCodeCallback = async (code, cancellation) =>
             {
+                await OnDeviceCodePromptAsync(tenantId, cancellation);
+
                 _logger.LogInformation("");
                 _logger.LogInformation("==========================================================================");
                 _logger.LogInformation("To sign in, use a web browser to open the page:");
@@ -620,9 +726,18 @@ public class AuthenticationService : IAuthenticationService
                 _logger.LogInformation("And enter the code: {UserCode}", code.UserCode);
                 _logger.LogInformation("==========================================================================");
                 _logger.LogInformation("");
-                return Task.CompletedTask;
             }
         });
+    }
+
+    internal async Task OnDeviceCodePromptAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        // Charge any interactive prompt not already pre-authorized before displaying the device code.
+        if (!_deviceCodePreAuthorizedThisCall.Value)
+        {
+            await _authThrottle.EnforceDeviceCodeSignInAsync(
+                tenantId, "device-code-callback-prompt", cancellationToken);
+        }
     }
 
     /// <summary>
@@ -655,6 +770,7 @@ public class AuthenticationService : IAuthenticationService
     /// </summary>
     private Task ClearMsalCacheAsync()
     {
+        _deviceCodeCredentials.Clear();
         // MSAL persistent cache (WAM/browser) — the active token store.
         var msalCachePath = Path.Combine(_cacheDir, AuthenticationConstants.MsalCacheFileName);
         try
