@@ -54,9 +54,16 @@ public class CleanupCommandFileSystemTests
             Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
             .Returns("test-token");
 
+        var mockAuthService = Substitute.For<IAuthenticationService>();
+        mockAuthService.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("test-token"));
+
         var mockGraphLogger = Substitute.For<ILogger<GraphApiService>>();
         _graphApiService = new GraphApiService(
-            mockGraphLogger, _mockExecutor, Substitute.For<IAuthenticationService>(),
+            mockGraphLogger, _mockExecutor, mockAuthService,
             new TestHttpMessageHandler(), mockTokenProvider,
             loginHintResolver: () => Task.FromResult<string?>(null));
 
@@ -87,33 +94,20 @@ public class CleanupCommandFileSystemTests
             _mockExecutor, BuildAgentBlueprintService(), _mockConfirmationProvider,
             _federatedCredentialService, _mockAuthValidator);
 
-        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-        Directory.CreateDirectory(tempDir);
-        var configFilePath = Path.Combine(tempDir, "a365.config.json");
+        using var scope = new IsolatedConfigDirectoryScope();
+        var configFilePath = Path.Combine(scope.WorkingDirectory, "a365.config.json");
         await File.WriteAllTextAsync(configFilePath, "{}");
 
-        var originalDir = Environment.CurrentDirectory;
-        try
-        {
-            Environment.CurrentDirectory = tempDir;
+        // Act
+        var result = await command.InvokeAsync(new[] { "cleanup" });
 
-            // Act
-            var result = await command.InvokeAsync(new[] { "cleanup" });
-
-            // Assert
-            result.Should().Be(0, because: "full cleanup should exit 0");
-            File.Exists(configFilePath).Should().BeFalse(
-                because: "a365.config.json must be deleted after a fully-successful cleanup");
-            Directory.GetFiles(tempDir, "a365.config.backup-*.json")
-                .Should().HaveCountGreaterOrEqualTo(1,
-                    because: "a timestamped backup must be created alongside the deletion");
-        }
-        finally
-        {
-            Environment.CurrentDirectory = originalDir;
-            if (Directory.Exists(tempDir))
-                Directory.Delete(tempDir, recursive: true);
-        }
+        // Assert
+        result.Should().Be(0, because: "full cleanup should exit 0");
+        File.Exists(configFilePath).Should().BeFalse(
+            because: "a365.config.json must be deleted after a fully-successful cleanup");
+        Directory.GetFiles(scope.WorkingDirectory, "a365.config.backup-*.json")
+            .Should().HaveCountGreaterOrEqualTo(1,
+                because: "a timestamped backup must be created alongside the deletion");
     }
 
     /// <summary>
@@ -124,8 +118,8 @@ public class CleanupCommandFileSystemTests
     [Fact]
     public async Task ExecuteAllCleanup_OnPartialFailure_PreservesStaticConfig()
     {
-        // Arrange — config with an AgentRegistrationId but no graphApiService; the registration
-        // deletion is skipped with hasFailures = true, keeping cleanupSucceeded = false.
+        // Arrange - opaque AgentRegistrationId (not necessarily a bare GUID) with no graphApiService;
+        // the registration deletion is skipped with hasFailures = true, keeping cleanupSucceeded = false.
         var config = new Agent365Config
         {
             TenantId = "test-tenant-id",
@@ -162,6 +156,203 @@ public class CleanupCommandFileSystemTests
             Environment.CurrentDirectory = originalDir;
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CleanupInstance_ClearsBothCasingsOnSuccess_AndPreservesFailedUserIdWithExitCode1()
+    {
+        const string spId = "37fc1c47-5eda-46ca-93b2-76baba49e605";
+        const string userId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42";
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgenticAppId = spId,
+            AgenticUserId = userId
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var svc = BuildAgentBlueprintService();
+        svc.DeleteAgentIdentityAsync(config.TenantId, spId, Arg.Any<CancellationToken>()).Returns(true);
+        svc.DeleteAgentUserAsync(config.TenantId, userId, Arg.Any<CancellationToken>()).Returns(false);
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, svc, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var generatedPath = Path.Combine(tempDir, "a365.generated.config.json");
+        await File.WriteAllTextAsync(generatedPath, $$"""
+        {
+          "agenticAppId": "{{spId}}",
+          "AgenticAppId": "{{spId}}",
+          "agenticUserId": "{{userId}}",
+          "AgenticUserId": "{{userId}}"
+        }
+        """);
+
+        var originalDir = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = tempDir;
+
+            var exitCode = await command.InvokeAsync(["cleanup", "instance", "--yes"]);
+
+            exitCode.Should().Be(1,
+                because: "Rule 4 requires exit code 1 when agent user deletion fails");
+            var updatedJson = await File.ReadAllTextAsync(generatedPath);
+            updatedJson.Should().NotContain(spId,
+                because: "both camelCase agenticAppId and PascalCase AgenticAppId must be cleared after confirmed SP deletion");
+            updatedJson.Should().Contain(userId,
+                because: "AgenticUserId must be preserved when agent user deletion fails so the operator can retry");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalDir;
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cleanup_WithAgentName_WhenSkipOwnershipCheckPassed_ProceedsInIsolatedConfigScope()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintAppId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+        const string userId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42";
+        const string identitySpId = "37fc1c47-5eda-46ca-93b2-76baba49e605";
+
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintAppId,
+            AgentBlueprintObjectId = blueprintObjectId,
+            AgenticUserId = userId,
+            AgenticAppId = identitySpId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        var callOrder = new List<string>();
+        var spyBlueprintService = BuildAgentBlueprintService();
+        spyBlueprintService.DeleteAgentUserAsync(tenantId, userId, Arg.Any<CancellationToken>())
+            .Returns(_ => { callOrder.Add("user"); return Task.FromResult(true); });
+        spyBlueprintService.DeleteAgentIdentityAsync(tenantId, identitySpId, Arg.Any<CancellationToken>())
+            .Returns(_ => { callOrder.Add("identity"); return Task.FromResult(true); });
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService, resolver);
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var exitCode = await command.InvokeAsync(["cleanup", "--agent-name", "Target", "--yes", "--skip-ownership-check"]);
+
+        exitCode.Should().Be(0,
+            because: "tenant admins who explicitly pass --skip-ownership-check must be able to proceed");
+        await spyBlueprintService.Received(1).DeleteAgentBlueprintAsync(
+            tenantId, blueprintObjectId, Arg.Any<CancellationToken>());
+        callOrder.Should().Equal(["user", "identity"],
+            because: "full cleanup must delete AgenticUserId before AgenticAppId so the user is not orphaned");
+    }
+
+    [Fact]
+    public async Task CleanupInstance_WithAgentName_DoesNotModifyUnrelatedProjectGeneratedConfig()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string targetBlueprintId = "11111111-1111-1111-1111-111111111111";
+        const string unrelatedBlueprintId = "22222222-2222-2222-2222-222222222222";
+        const string unrelatedSpId = "33333333-3333-3333-3333-333333333333";
+        const string unrelatedUserId = "44444444-4444-4444-4444-444444444444";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        var generatedPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        var originalJson = $$"""
+        {
+          "agentBlueprintId": "{{unrelatedBlueprintId}}",
+          "AgenticAppId": "{{unrelatedSpId}}",
+          "AgenticUserId": "{{unrelatedUserId}}",
+          "consent1Granted": true
+        }
+        """;
+        await File.WriteAllTextAsync(generatedPath, originalJson);
+
+        // Case 1: Target agent has no instance IDs at all (absent resources must not clear another project's file).
+        var emptyTargetConfig = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "ProjectA Blueprint",
+            AgentBlueprintId = targetBlueprintId
+        };
+        // Case 2: Target agent deletes its own SP, but CWD's generated config belongs to ProjectB.
+        var mismatchedTargetConfig = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "ProjectA Blueprint",
+            AgentBlueprintId = targetBlueprintId,
+            AgenticAppId = "55555555-5555-5555-5555-555555555555"
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("ProjectA", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(emptyTargetConfig), Task.FromResult<Agent365Config?>(mismatchedTargetConfig));
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, BuildAgentBlueprintService(), _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService, resolver);
+
+        (await command.InvokeAsync(["cleanup", "instance", "--agent-name", "ProjectA", "--yes", "--skip-ownership-check"])).Should().Be(0);
+        (await File.ReadAllTextAsync(generatedPath)).Should().Be(originalJson,
+            because: "cleanup instance with no deleted resources must never modify local a365.generated.config.json");
+
+        (await command.InvokeAsync(["cleanup", "instance", "--agent-name", "ProjectA", "--yes", "--skip-ownership-check"])).Should().Be(0);
+        (await File.ReadAllTextAsync(generatedPath)).Should().Be(originalJson,
+            because: "cleanup instance must never erase resource IDs from an unrelated project's a365.generated.config.json");
+    }
+
+    private sealed class IsolatedConfigDirectoryScope : IDisposable
+    {
+        private readonly string _root;
+        private readonly string _originalCwd;
+        private readonly string? _originalLocalAppData;
+        private readonly string? _originalXdgConfigHome;
+        private readonly string? _originalHome;
+
+        public string WorkingDirectory { get; }
+
+        public IsolatedConfigDirectoryScope()
+        {
+            _originalCwd = Environment.CurrentDirectory;
+            _originalLocalAppData = Environment.GetEnvironmentVariable("LocalAppData");
+            _originalXdgConfigHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+            _originalHome = Environment.GetEnvironmentVariable("HOME");
+
+            _root = Path.Combine(Path.GetTempPath(), "a365-cleanup-fs-" + Guid.NewGuid().ToString("N"));
+            WorkingDirectory = Path.Combine(_root, "project");
+            var fakeGlobal = Path.Combine(_root, "global");
+            Directory.CreateDirectory(WorkingDirectory);
+            Directory.CreateDirectory(fakeGlobal);
+
+            Environment.SetEnvironmentVariable("LocalAppData", fakeGlobal);
+            Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", fakeGlobal);
+            Environment.SetEnvironmentVariable("HOME", fakeGlobal);
+            Environment.CurrentDirectory = WorkingDirectory;
+        }
+
+        public void Dispose()
+        {
+            try { Environment.CurrentDirectory = _originalCwd; } catch { }
+            try { Environment.SetEnvironmentVariable("LocalAppData", _originalLocalAppData); } catch { }
+            try { Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", _originalXdgConfigHome); } catch { }
+            try { Environment.SetEnvironmentVariable("HOME", _originalHome); } catch { }
+            try { if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true); } catch { }
         }
     }
 

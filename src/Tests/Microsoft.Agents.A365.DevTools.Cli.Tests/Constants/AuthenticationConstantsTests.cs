@@ -129,4 +129,19 @@ public class AuthenticationConstantsTests
         AuthenticationConstants.IsWellKnownFirstPartyClientApp(clientAppId).Should().Be(expected,
             because: "first-party detection must match the well-known ID case-insensitively and reject any other value");
     }
+
+    [Fact]
+    public void MinimalDeleteScopes_MatchServiceTeamLeastPrivilegeRequirements_NeverUseDefault()
+    {
+        AuthenticationConstants.AgentToolsAgentBlueprintDeleteScope.Should().Be("AgentTools.AgentBluePrint.Delete",
+            because: "botManagement delete calls must request only AgentTools.AgentBluePrint.Delete");
+        AuthenticationConstants.BotManagementDeleteScopes.Should().Equal(["AgentTools.AgentBluePrint.Delete"],
+            because: "botManagement endpoint deletion must not request broad .default scopes");
+        AuthenticationConstants.AgentRegistrationScopes.Should().Equal(["AgentRegistration.ReadWrite.All"],
+            because: "agent registration calls must request only AgentRegistration.ReadWrite.All instead of .default");
+        AuthenticationConstants.BlueprintDeleteScopes.Should().NotContain(s => s.Contains(".default", StringComparison.OrdinalIgnoreCase),
+            because: "delete flows must request explicit minimal Graph scopes rather than .default");
+        AuthenticationConstants.AgentIdentityDeleteScopes.Should().NotContain(s => s.Contains(".default", StringComparison.OrdinalIgnoreCase),
+            because: "agent identity deletion must request only AgentIdentity.DeleteRestore.All");
+    }
 }

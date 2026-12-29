@@ -571,6 +571,9 @@ public class Agent365ConfigServiceTests : IDisposable
     [Theory]
     [InlineData(nameof(Agent365Config.AgenticUserId))]
     [InlineData(nameof(Agent365Config.AgentBlueprintId))]
+    [InlineData(nameof(Agent365Config.AgentBlueprintObjectId))]
+    [InlineData(nameof(Agent365Config.AgentBlueprintServicePrincipalObjectId))]
+    [InlineData(nameof(Agent365Config.AgentInstanceId))]
     public async Task ValidateAsync_RejectsNonGuidAgentIds_FromGeneratedConfig(string fieldName)
     {
         var config = new Agent365Config
@@ -584,8 +587,46 @@ public class Agent365ConfigServiceTests : IDisposable
 
         var result = await _service.ValidateAsync(config);
 
-        result.IsValid.Should().BeFalse(because: "agent IDs are interpolated into az command lines and must be GUIDs");
+        result.IsValid.Should().BeFalse(because: "agent IDs are interpolated into Graph URLs and az command lines and must be GUIDs");
         result.Errors.Should().Contain(e => e.Contains(fieldName) && e.Contains("GUID"));
+    }
+
+    [Fact]
+    public async Task ValidateAsync_AcceptsTenantPrefixedOpaqueAgentRegistrationId()
+    {
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            ClientAppId = "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+            AgentIdentityDisplayName = "Test Agent",
+            AgentRegistrationId = "T_33333333-4444-5555-6666-777777777777"
+        };
+
+        var result = await _service.ValidateAsync(config);
+
+        result.IsValid.Should().BeTrue(
+            because: "POST /beta/copilot/agentRegistrations returns tenant-prefixed opaque IDs (T_<guid>)");
+    }
+
+    [Theory]
+    [InlineData("../bad")]
+    [InlineData("T_123?foo=bar")]
+    [InlineData("T_123 with spaces")]
+    public async Task ValidateAsync_RejectsUrlUnsafeAgentRegistrationId(string badRegistrationId)
+    {
+        var config = new Agent365Config
+        {
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            ClientAppId = "a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6",
+            AgentIdentityDisplayName = "Test Agent",
+            AgentRegistrationId = badRegistrationId
+        };
+
+        var result = await _service.ValidateAsync(config);
+
+        result.IsValid.Should().BeFalse(
+            because: "registration IDs containing traversal, query delimiters, or whitespace must be rejected before Graph DELETE/GET");
+        result.Errors.Should().Contain(e => e.Contains(nameof(Agent365Config.AgentRegistrationId)));
     }
 
     #endregion

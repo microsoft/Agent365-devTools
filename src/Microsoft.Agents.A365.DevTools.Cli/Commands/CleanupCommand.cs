@@ -63,20 +63,26 @@ public class CleanupCommand
             "--dry-run",
             description: "Show resources that would be deleted without making any changes");
 
+        var skipOwnershipCheckOption = CreateSkipOwnershipCheckOption();
+
         cleanupCommand.AddOption(agentNameOption);
         cleanupCommand.AddOption(tenantIdOption);
         cleanupCommand.AddOption(yesOption);
         cleanupCommand.AddOption(verboseOption);
         cleanupCommand.AddOption(dryRunOption);
+        cleanupCommand.AddOption(skipOwnershipCheckOption);
 
         // Set default handler for 'a365 cleanup' (without subcommand) - cleans up everything
         cleanupCommand.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
             var configFile = new FileInfo("a365.config.json");
-            var agentName = context.ParseResult.GetValueForOption(agentNameOption);
-            var tenantIdFlag = context.ParseResult.GetValueForOption(tenantIdOption);
+            if (!TryValidateCleanupOptions(context, agentNameOption, tenantIdOption, logger, out var agentName, out var tenantIdFlag))
+            {
+                return;
+            }
             var yes = context.ParseResult.GetValueForOption(yesOption);
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
+            var skipOwnershipCheck = context.ParseResult.GetValueForOption(skipOwnershipCheckOption);
             _ = context.ParseResult.GetValueForOption(verboseOption); // consumed by Program.cs startup via args
 
             if (dryRun)
@@ -119,12 +125,13 @@ public class CleanupCommand
             var correlationId = HttpClientFactory.GenerateCorrelationId();
             logger.LogInformation("Starting cleanup (CorrelationId: {CorrelationId})", correlationId);
 
+            var resolvedByAgentName = !string.IsNullOrWhiteSpace(agentName);
             Agent365Config? bootstrapConfig = null;
-            if (!string.IsNullOrWhiteSpace(agentName))
+            if (resolvedByAgentName)
             {
                 bootstrapConfig = resolver != null
                     ? await resolver.ResolveAsync(agentName, tenantIdFlag, configFile, isCleanupMode: true, context.GetCancellationToken())
-                    : await BuildBootstrapConfigForCleanupAsync(agentName, tenantIdFlag, executor, graphApiService, logger);
+                    : await BuildBootstrapConfigForCleanupAsync(agentName!, tenantIdFlag, executor, graphApiService, logger);
                 if (bootstrapConfig is null)
                 {
                     context.ExitCode = 1;
@@ -153,13 +160,22 @@ public class CleanupCommand
                 ? new NonInteractiveConfirmationProvider()
                 : confirmationProvider;
 
-            await ExecuteAllCleanupAsync(logger, configService, executor, agentBlueprintService, effectiveConfirmationProvider, federatedCredentialService, configFile, graphApiService, correlationId: correlationId, configOverride: bootstrapConfig, ct: context.GetCancellationToken());
+            var succeeded = await ExecuteAllCleanupAsync(
+                logger, configService, executor, agentBlueprintService, effectiveConfirmationProvider,
+                federatedCredentialService, configFile, graphApiService,
+                correlationId: correlationId, configOverride: bootstrapConfig,
+                resolvedByAgentName: resolvedByAgentName, skipOwnershipCheck: skipOwnershipCheck,
+                ct: context.GetCancellationToken());
+            if (!succeeded)
+            {
+                context.ExitCode = 1;
+            }
         });
 
         // Add subcommands for granular control
         cleanupCommand.AddCommand(CreateBlueprintCleanupCommand(logger, configService, backendConfigurator, executor, agentBlueprintService, confirmationProvider, federatedCredentialService, graphApiService: graphApiService, resolver: resolver));
         cleanupCommand.AddCommand(CreateAzureCleanupCommand(logger, configService, executor, authValidator, resolver: resolver));
-        cleanupCommand.AddCommand(CreateInstanceCleanupCommand(logger, configService, executor, resolver: resolver));
+        cleanupCommand.AddCommand(CreateInstanceCleanupCommand(logger, configService, executor, agentBlueprintService, graphApiService: graphApiService, resolver: resolver));
 
         return cleanupCommand;
     }
@@ -207,6 +223,8 @@ public class CleanupCommand
             ["--yes", "-y"],
             description: "Skip confirmation prompts and proceed automatically");
 
+        var skipOwnershipCheckOption = CreateSkipOwnershipCheckOption();
+
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
         command.AddOption(verboseOption);
@@ -214,21 +232,25 @@ public class CleanupCommand
         command.AddOption(endpointOnlyOption);
         command.AddOption(m365Option);
         command.AddOption(yesOption);
+        command.AddOption(skipOwnershipCheckOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
             var configFile = new FileInfo("a365.config.json");
-            var agentName = context.ParseResult.GetValueForOption(agentNameOption);
-            var tenantIdFlag = context.ParseResult.GetValueForOption(tenantIdOption);
+            if (!TryValidateCleanupOptions(context, agentNameOption, tenantIdOption, logger, out var agentName, out var tenantIdFlag))
+            {
+                return;
+            }
             var verbose = context.ParseResult.GetValueForOption(verboseOption);
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var endpointOnly = context.ParseResult.GetValueForOption(endpointOnlyOption);
             var isM365 = context.ParseResult.GetValueForOption(m365Option);
             // Endpoint clearing goes through Teams Graph (the M365 path), so infer --m365 for
-            // --endpoint-only — users shouldn't have to pass it (mirrors 'setup blueprint').
+            // --endpoint-only - users shouldn't have to pass it (mirrors 'setup blueprint').
             if (endpointOnly)
                 isM365 = true;
             var yes = context.ParseResult.GetValueForOption(yesOption);
+            var skipOwnershipCheck = context.ParseResult.GetValueForOption(skipOwnershipCheckOption);
             var ct = context.GetCancellationToken();
 
             // Dry-run: attempt config resolution gracefully so the flag works without a config file.
@@ -263,12 +285,21 @@ public class CleanupCommand
 
             try
             {
+                var resolvedByAgentName = !string.IsNullOrWhiteSpace(agentName);
                 Agent365Config? config;
                 if (resolver != null)
                     config = await resolver.ResolveAsync(agentName, tenantIdFlag, configFile, isCleanupMode: true, ct);
+                else if (resolvedByAgentName)
+                    config = await BuildBootstrapConfigForCleanupAsync(agentName!, tenantIdFlag, executor, graphApiService, logger);
                 else
                     config = await LoadConfigAsync(configFile, logger, configService);
                 if (config == null) { context.ExitCode = 1; return; }
+
+                if (!TryCanonicalizeCleanupConfigIds(config, logger))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
 
                 // Generate correlation ID at workflow entry point
                 var correlationId = HttpClientFactory.GenerateCorrelationId();
@@ -280,10 +311,22 @@ public class CleanupCommand
                     agentBlueprintService.CustomClientAppId = config.ClientAppId;
                 }
 
+                // Verify blueprint ownership when resolved via --agent-name before mutating or deleting.
+                if (resolvedByAgentName &&
+                    !await VerifyAgentNameBlueprintOwnershipAsync(graphApiService, config, skipOwnershipCheck, logger, ct))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
+
                 // Endpoint-only: clear just the messaging endpoint (--m365 is inferred above).
                 if (endpointOnly)
                 {
-                    await ExecuteEndpointOnlyCleanupAsync(logger, config, backendConfigurator, correlationId: correlationId, ct: ct);
+                    var endpointCleanupOk = await ExecuteEndpointOnlyCleanupAsync(logger, config, backendConfigurator, correlationId: correlationId, ct: ct);
+                    if (!endpointCleanupOk)
+                    {
+                        context.ExitCode = 1;
+                    }
                     return;
                 }
 
@@ -319,6 +362,7 @@ public class CleanupCommand
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Failed to query agent instances for blueprint {BlueprintId}. Aborting cleanup.", config.AgentBlueprintId);
+                    context.ExitCode = 1;
                     return;
                 }
 
@@ -362,6 +406,10 @@ public class CleanupCommand
                     return;
                 }
 
+                var identityDeleteSucceeded = true;
+                var registrationDeleteSucceeded = true;
+                var instanceDeleteSucceeded = true;
+
                 if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
                 {
                     logger.LogInformation("Deleting agent identity service principal {SpId}...", config.AgenticAppId);
@@ -377,6 +425,7 @@ public class CleanupCommand
                     }
                     else
                     {
+                        identityDeleteSucceeded = false;
                         logger.LogWarning("Failed to delete agent identity service principal {SpId} -- will continue with cleanup", config.AgenticAppId);
                     }
                 }
@@ -385,6 +434,7 @@ public class CleanupCommand
                 {
                     if (graphApiService is null)
                     {
+                        registrationDeleteSucceeded = false;
                         logger.LogWarning("Agent registration deletion skipped (GraphApiService not available). Delete registration {RegistrationId} manually.", config.AgentRegistrationId);
                     }
                     else
@@ -403,6 +453,7 @@ public class CleanupCommand
                         }
                         else
                         {
+                            registrationDeleteSucceeded = false;
                             logger.LogWarning("Failed to delete agent registration {RegistrationId} -- will continue with cleanup", config.AgentRegistrationId);
                         }
                     }
@@ -412,6 +463,7 @@ public class CleanupCommand
                 {
                     if (graphApiService is null)
                     {
+                        instanceDeleteSucceeded = false;
                         logger.LogWarning("Agent instance deletion skipped (GraphApiService not available). Delete instance {InstanceId} manually via the M365 Admin Center.", config.AgentInstanceId);
                     }
                     else
@@ -430,6 +482,7 @@ public class CleanupCommand
                         }
                         else
                         {
+                            instanceDeleteSucceeded = false;
                             logger.LogWarning("Failed to delete agent instance {InstanceId} -- will continue with blueprint deletion", config.AgentInstanceId);
                         }
                     }
@@ -484,34 +537,60 @@ public class CleanupCommand
                     }
                 }
 
-                // Delete federated credentials first before deleting the blueprint
-                logger.LogInformation("");
-                logger.LogInformation("Deleting federated credentials from blueprint...");
-
-                // Configure FederatedCredentialService with custom client app ID if available
-                if (!string.IsNullOrWhiteSpace(config.ClientAppId))
-                    federatedCredentialService.CustomClientAppId = config.ClientAppId;
-
-                var ficsDeleted = await federatedCredentialService.DeleteAllFederatedCredentialsAsync(
-                    config.TenantId,
-                    config.AgentBlueprintId);
-
-                if (!ficsDeleted)
+                // Resolve directory object ID (id) for FIC and blueprint deletion; never substitute an unresolved appId.
+                var blueprintLookup = await ResolveBlueprintObjectIdForDeletionAsync(graphApiService, config, ct);
+                if (blueprintLookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed)
                 {
-                    logger.LogWarning("Some federated credentials may not have been deleted successfully");
-                    logger.LogWarning("Continuing with blueprint deletion...");
+                    logger.LogError(
+                        "Failed to resolve directory object ID for blueprint {BlueprintId} (HTTP {StatusCode}): {Error}.",
+                        config.AgentBlueprintId,
+                        blueprintLookup.StatusCode,
+                        blueprintLookup.ErrorMessage ?? "Unknown error");
+                    logger.LogWarning("Local configuration preserved so you can retry 'a365 cleanup blueprint'.");
+                    PrintOrphanSummary(logger, failedResources);
+                    context.ExitCode = 1;
+                    return;
+                }
+
+                var ficsDeleted = true;
+                var deleted = true;
+                if (blueprintLookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.NotFound)
+                {
+                    logger.LogInformation("Agent blueprint {BlueprintId} was not found in Entra ID (already deleted).", config.AgentBlueprintId);
                 }
                 else
                 {
-                    logger.LogInformation("Federated credentials deleted successfully");
-                }
+                    var blueprintDeleteTargetId = blueprintLookup.ObjectId!;
 
-                // Delete the agent blueprint
-                logger.LogInformation("");
-                logger.LogInformation("Deleting agent blueprint application...");
-                var deleted = await agentBlueprintService.DeleteAgentBlueprintAsync(
-                    config.TenantId,
-                    config.AgentBlueprintId);
+                    // Delete federated credentials first before deleting the blueprint
+                    logger.LogInformation("");
+                    logger.LogInformation("Deleting federated credentials from blueprint...");
+
+                    // Configure FederatedCredentialService with custom client app ID if available
+                    if (!string.IsNullOrWhiteSpace(config.ClientAppId))
+                        federatedCredentialService.CustomClientAppId = config.ClientAppId;
+
+                    ficsDeleted = await federatedCredentialService.DeleteAllFederatedCredentialsAsync(
+                        config.TenantId,
+                        blueprintDeleteTargetId);
+
+                    if (!ficsDeleted)
+                    {
+                        logger.LogWarning("Some federated credentials may not have been deleted successfully");
+                        logger.LogWarning("Continuing with blueprint deletion...");
+                    }
+                    else
+                    {
+                        logger.LogInformation("Federated credentials deleted successfully");
+                    }
+
+                    // Delete the agent blueprint
+                    logger.LogInformation("");
+                    logger.LogInformation("Deleting agent blueprint application...");
+                    deleted = await agentBlueprintService.DeleteAgentBlueprintAsync(
+                        config.TenantId,
+                        blueprintDeleteTargetId);
+                }
 
                 if (!deleted)
                 {
@@ -522,6 +601,7 @@ public class CleanupCommand
                     {
                         logger.LogWarning("All agent instances were deleted. Retry 'a365 cleanup blueprint' or delete the blueprint manually via the Entra portal or Graph API.");
                     }
+                    context.ExitCode = 1;
                     return;
                 }
 
@@ -533,24 +613,38 @@ public class CleanupCommand
                 // while preserving the blueprint.
                 PrintOrphanSummary(logger, failedResources);
 
-                // Clear configuration after successful blueprint deletion
+                // Clear configuration after successful blueprint deletion, preserving any ID whose delete failed.
                 logger.LogInformation("");
                 logger.LogInformation("Clearing blueprint data from local configuration...");
 
                 config.AgentBlueprintId = string.Empty;
+                config.AgentBlueprintObjectId = string.Empty;
+                config.AgentBlueprintServicePrincipalObjectId = string.Empty;
                 config.AgentBlueprintClientSecret = string.Empty;
-                config.AgenticAppId = string.Empty;
-                config.AgentInstanceId = string.Empty;
+                if (identityDeleteSucceeded)
+                    config.AgenticAppId = string.Empty;
+                if (registrationDeleteSucceeded)
+                    config.AgentRegistrationId = string.Empty;
+                if (instanceDeleteSucceeded)
+                    config.AgentInstanceId = string.Empty;
                 config.ResourceConsents.Clear();
 
                 await configService.SaveStateAsync(config);
                 logger.LogInformation("Local configuration cleared");
 
-                if (!HasOrphanedResources(failedResources))
+                if (HasOrphanedResources(failedResources) ||
+                    !identityDeleteSucceeded ||
+                    !registrationDeleteSucceeded ||
+                    !instanceDeleteSucceeded ||
+                    !ficsDeleted)
                 {
-                    logger.LogInformation("");
-                    logger.LogInformation("Blueprint cleanup completed successfully!");
+                    logger.LogWarning("Blueprint cleanup completed with failed child resource deletions. Review warnings above.");
+                    context.ExitCode = 1;
+                    return;
                 }
+
+                logger.LogInformation("");
+                logger.LogInformation("Blueprint cleanup completed successfully!");
             }
             catch (ConfigFileNotFoundException ex)
             {
@@ -608,8 +702,10 @@ public class CleanupCommand
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
             var configFile = new FileInfo("a365.config.json");
-            var agentName = context.ParseResult.GetValueForOption(agentNameOption);
-            var tenantIdFlag = context.ParseResult.GetValueForOption(tenantIdOption);
+            if (!TryValidateCleanupOptions(context, agentNameOption, tenantIdOption, logger, out var agentName, out var tenantIdFlag))
+            {
+                return;
+            }
             var verbose = context.ParseResult.GetValueForOption(verboseOption);
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var yes = context.ParseResult.GetValueForOption(yesOption);
@@ -642,6 +738,12 @@ public class CleanupCommand
                 else
                     config = await LoadConfigAsync(configFile, logger, configService);
                 if (config == null) { context.ExitCode = 1; return; }
+
+                if (!TryCanonicalizeCleanupConfigIds(config, logger))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
 
                 logger.LogInformation("Starting Azure cleanup...");
 
@@ -692,6 +794,8 @@ public class CleanupCommand
         ILogger<CleanupCommand> logger,
         IConfigService configService,
         CommandExecutor executor,
+        AgentBlueprintService agentBlueprintService,
+        GraphApiService? graphApiService = null,
         IBootstrapConfigResolver? resolver = null)
     {
         var command = new Command("instance", "Remove agent instance identity and user from Entra ID");
@@ -714,20 +818,26 @@ public class CleanupCommand
             ["--yes", "-y"],
             description: "Skip confirmation prompts and proceed automatically");
 
+        var skipOwnershipCheckOption = CreateSkipOwnershipCheckOption();
+
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
         command.AddOption(yesOption);
+        command.AddOption(skipOwnershipCheckOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
             var configFile = new FileInfo("a365.config.json");
-            var agentName = context.ParseResult.GetValueForOption(agentNameOption);
-            var tenantIdFlag = context.ParseResult.GetValueForOption(tenantIdOption);
+            if (!TryValidateCleanupOptions(context, agentNameOption, tenantIdOption, logger, out var agentName, out var tenantIdFlag))
+            {
+                return;
+            }
             var verbose = context.ParseResult.GetValueForOption(verboseOption);
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var yes = context.ParseResult.GetValueForOption(yesOption);
+            var skipOwnershipCheck = context.ParseResult.GetValueForOption(skipOwnershipCheckOption);
             var ct = context.GetCancellationToken();
 
             // Dry-run: attempt config resolution gracefully so the flag works without a config file.
@@ -760,12 +870,34 @@ public class CleanupCommand
 
             try
             {
+                var resolvedByAgentName = !string.IsNullOrWhiteSpace(agentName);
                 Agent365Config? config;
                 if (resolver != null)
                     config = await resolver.ResolveAsync(agentName, tenantIdFlag, configFile, isCleanupMode: true, ct);
+                else if (resolvedByAgentName)
+                    config = await BuildBootstrapConfigForCleanupAsync(agentName!, tenantIdFlag, executor, graphApiService, logger);
                 else
                     config = await LoadConfigAsync(configFile, logger, configService);
                 if (config == null) { context.ExitCode = 1; return; }
+
+                if (!TryCanonicalizeCleanupConfigIds(config, logger))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(config.ClientAppId))
+                {
+                    agentBlueprintService.CustomClientAppId = config.ClientAppId;
+                }
+
+                // Verify blueprint ownership when resolved via --agent-name before deleting instance resources.
+                if (resolvedByAgentName &&
+                    !await VerifyAgentNameBlueprintOwnershipAsync(graphApiService, config, skipOwnershipCheck, logger, ct))
+                {
+                    context.ExitCode = 1;
+                    return;
+                }
 
                 logger.LogInformation("Starting instance cleanup...");
 
@@ -774,10 +906,10 @@ public class CleanupCommand
                 logger.LogInformation("============================");
                 logger.LogInformation("Will delete the following resources:");
 
-                if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
-                    logger.LogInformation("    Agent Identity Service Principal: {SpId}", config.AgenticAppId);
                 if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
                     logger.LogInformation("    Agent User: {UserId}", config.AgenticUserId);
+                if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
+                    logger.LogInformation("    Agent Identity Service Principal: {SpId}", config.AgenticAppId);
                 logger.LogInformation("    Generated configuration file");
                 logger.LogInformation("");
 
@@ -796,63 +928,119 @@ public class CleanupCommand
                     }
                 }
 
-                // Delete agent identity service principal
-                if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
-                {
-                    logger.LogInformation("Deleting agent identity service principal...");
-                    await executor.ExecuteAsync("az", $"ad app delete --id {CommandArgumentGuard.RequireGuid(config.AgenticAppId, nameof(config.AgenticAppId))}", null, true, false, ct);
-                    logger.LogInformation("Agent identity service principal deleted");
-                }
+                var userDeleted = false;
+                var userFailed = false;
+                var identityDeleted = false;
+                var identityFailed = false;
 
-                // Delete agent user
+                // Delete agentic user BEFORE the identity SP so removing the identity does not orphan the user.
                 if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
                 {
                     logger.LogInformation("Deleting agent user...");
-                    await executor.ExecuteAsync("az", $"ad user delete --id {CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId))}", null, true, false, ct);
-                    logger.LogInformation("Agent user deleted");
+                    if (await agentBlueprintService.DeleteAgentUserAsync(
+                        config.TenantId,
+                        config.AgenticUserId,
+                        ct))
+                    {
+                        userDeleted = true;
+                        logger.LogInformation("Agent user deleted");
+                    }
+                    else
+                    {
+                        userFailed = true;
+                        logger.LogError(
+                            "Failed to delete agent user {UserId}. Preserving AgenticUserId in local configuration; remove it manually via the Entra portal or retry cleanup.",
+                            config.AgenticUserId);
+                    }
                 }
 
-                // Clear instance-related fields from generated config while preserving blueprint data
-                var generatedConfigPath = "a365.generated.config.json";
-                if (File.Exists(generatedConfigPath))
+                // AgenticAppId is an agent identity service principal object ID, not an app registration.
+                if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
                 {
-                    logger.LogInformation("Clearing instance data from generated configuration...");
-                    
-                    // Load current config
-                    var generatedConfigJson = await File.ReadAllTextAsync(generatedConfigPath);
-                    var generatedConfig = JsonSerializer.Deserialize<JsonElement>(generatedConfigJson);
-                    
-                    // Create new config with instance fields cleared
-                    var updatedConfig = new Dictionary<string, object?>();
-                    
-                    // Copy all existing properties
-                    foreach (var property in generatedConfig.EnumerateObject())
+                    logger.LogInformation("Deleting agent identity service principal...");
+                    if (await agentBlueprintService.DeleteAgentIdentityAsync(
+                        config.TenantId,
+                        config.AgenticAppId,
+                        ct))
                     {
-                        updatedConfig[property.Name] = JsonSerializer.Deserialize<object>(property.Value);
+                        identityDeleted = true;
+                        logger.LogInformation("Agent identity service principal deleted");
                     }
-                    
-                    // Clear instance-specific fields
-                    updatedConfig["AgenticAppId"] = null;
-                    updatedConfig["AgenticUserId"] = null;
-                    updatedConfig["agentUserPrincipalName"] = null;
-                    updatedConfig["agentIdentityConsentUrlGraph"] = null;
-                    updatedConfig["agentIdentityConsentUrlBlueprint"] = null;
-                    updatedConfig["consent1Granted"] = false;
-                    updatedConfig["consent3Granted"] = false;
-                    updatedConfig["lastUpdated"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
-                    
-                    // Save updated config
-                    var options = new JsonSerializerOptions { WriteIndented = true };
-                    var updatedJson = JsonSerializer.Serialize(updatedConfig, options);
-                    await File.WriteAllTextAsync(generatedConfigPath, updatedJson);
-                    
-                    logger.LogInformation("Instance data cleared from generated configuration (blueprint data preserved)");
+                    else
+                    {
+                        identityFailed = true;
+                        logger.LogError("Failed to delete agent identity service principal {SpId}", config.AgenticAppId);
+                    }
                 }
-                else
+
+                // Only update local generated config when resources were actually deleted AND the file belongs to this project.
+                var generatedConfigPath = "a365.generated.config.json";
+                if ((userDeleted || identityDeleted) && File.Exists(generatedConfigPath))
+                {
+                    var generatedConfigJson = await File.ReadAllTextAsync(generatedConfigPath, ct);
+                    var generatedConfig = JsonSerializer.Deserialize<JsonElement>(generatedConfigJson);
+
+                    if (!GeneratedConfigMatchesInstanceTarget(generatedConfig, config, resolvedByAgentName, logger))
+                    {
+                        logger.LogWarning("Skipping update of {Path} because it does not belong to the targeted agent.", generatedConfigPath);
+                    }
+                    else
+                    {
+                        logger.LogInformation("Updating instance data in generated configuration...");
+
+                        var updatedConfig = new Dictionary<string, object?>(StringComparer.Ordinal);
+                        foreach (var property in generatedConfig.EnumerateObject())
+                        {
+                            updatedConfig[property.Name] = JsonSerializer.Deserialize<object>(property.Value);
+                        }
+
+                        if (identityDeleted)
+                        {
+                            updatedConfig.Remove("agenticAppId");
+                            updatedConfig["AgenticAppId"] = null;
+                        }
+
+                        if (userDeleted)
+                        {
+                            updatedConfig.Remove("agenticUserId");
+                            updatedConfig["AgenticUserId"] = null;
+                            updatedConfig["agentUserPrincipalName"] = null;
+                        }
+
+                        var hasRemainingAppId = updatedConfig.TryGetValue("AgenticAppId", out var remApp) && remApp is not null ||
+                                                updatedConfig.TryGetValue("agenticAppId", out var remAppLower) && remAppLower is not null;
+                        var hasRemainingUserId = updatedConfig.TryGetValue("AgenticUserId", out var remUser) && remUser is not null ||
+                                                 updatedConfig.TryGetValue("agenticUserId", out var remUserLower) && remUserLower is not null;
+
+                        if (!identityFailed && !userFailed && !hasRemainingAppId && !hasRemainingUserId)
+                        {
+                            updatedConfig["agentIdentityConsentUrlGraph"] = null;
+                            updatedConfig["agentIdentityConsentUrlBlueprint"] = null;
+                            updatedConfig["consent1Granted"] = false;
+                            updatedConfig["consent3Granted"] = false;
+                        }
+
+                        updatedConfig["lastUpdated"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
+
+                        var options = new JsonSerializerOptions { WriteIndented = true };
+                        var updatedJson = JsonSerializer.Serialize(updatedConfig, options);
+                        await File.WriteAllTextAsync(generatedConfigPath, updatedJson, ct);
+
+                        logger.LogInformation("Generated configuration updated (blueprint data and any failed IDs preserved)");
+                    }
+                }
+                else if (!File.Exists(generatedConfigPath))
                 {
                     logger.LogInformation("No generated configuration file found");
                 }
-                
+
+                if (identityFailed || userFailed)
+                {
+                    logger.LogError("Instance cleanup completed with failures. Review errors above and retry.");
+                    context.ExitCode = 1;
+                    return;
+                }
+
                 logger.LogInformation("Instance cleanup completed");
             }
             catch (ConfigFileNotFoundException ex)
@@ -870,7 +1058,8 @@ public class CleanupCommand
     }
 
     // Shared method for complete cleanup logic - used by both default handler and 'all' subcommand
-    private static async Task ExecuteAllCleanupAsync(
+    // Returns false when pre-flight checks, mandatory deletions, or fatal exceptions fail (exit code 1).
+    private static async Task<bool> ExecuteAllCleanupAsync(
         ILogger<CleanupCommand> logger,
         IConfigService configService,
         CommandExecutor executor,
@@ -881,21 +1070,37 @@ public class CleanupCommand
         GraphApiService? graphApiService = null,
         string? correlationId = null,
         Agent365Config? configOverride = null,
+        bool resolvedByAgentName = false,
+        bool skipOwnershipCheck = false,
         CancellationToken ct = default)
     {
         var cleanupSucceeded = false;
         var hasFailures = false;
+        var hasDeleteFailure = false;
+        var fatalException = false;
         try
         {
             logger.LogInformation("Starting complete cleanup...");
 
             var config = configOverride ?? await LoadConfigAsync(configFile, logger, configService);
-            if (config == null) return;
+            if (config == null) return false;
+
+            if (!TryCanonicalizeCleanupConfigIds(config, logger))
+            {
+                return false;
+            }
             
             // Configure AgentBlueprintService with custom client app ID if available
             if (!string.IsNullOrWhiteSpace(config.ClientAppId))
             {
                 agentBlueprintService.CustomClientAppId = config.ClientAppId;
+            }
+
+            // Verify blueprint ownership when resolved via --agent-name before mutating or deleting.
+            if (resolvedByAgentName &&
+                !await VerifyAgentNameBlueprintOwnershipAsync(graphApiService, config, skipOwnershipCheck, logger, ct))
+            {
+                return false;
             }
 
             logger.LogInformation("");
@@ -925,13 +1130,13 @@ public class CleanupCommand
             if (!await confirmationProvider.ConfirmAsync("Are you sure you want to DELETE ALL resources? (y/N): "))
             {
                 logger.LogInformation("Cleanup cancelled by user");
-                return;
+                return true;
             }
             
             if (!await confirmationProvider.ConfirmWithTypedResponseAsync("Type 'DELETE' to confirm: ", "DELETE"))
             {
                 logger.LogInformation("Cleanup cancelled - confirmation not received");
-                return;
+                return true;
             }
 
             logger.LogInformation("Starting complete cleanup...");
@@ -961,6 +1166,7 @@ public class CleanupCommand
                     {
                         logger.LogWarning("Failed to delete agent registration {RegistrationId} -- will continue with blueprint deletion", config.AgentRegistrationId);
                         hasFailures = true;
+                        hasDeleteFailure = true;
                     }
                 }
             }
@@ -990,44 +1196,64 @@ public class CleanupCommand
                     {
                         logger.LogWarning("Failed to delete agent instance {InstanceId} -- will continue with blueprint deletion", config.AgentInstanceId);
                         hasFailures = true;
+                        hasDeleteFailure = true;
                     }
                 }
             }
 
-            // 1. Delete federated credentials from agent blueprint (if exists)
-            if (!string.IsNullOrWhiteSpace(config.AgentBlueprintId))
+            // Resolve directory object ID (id) for FIC and blueprint deletion; never substitute an unresolved appId.
+            var blueprintLookup = await ResolveBlueprintObjectIdForDeletionAsync(graphApiService, config, ct);
+            if (blueprintLookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed)
             {
+                logger.LogError(
+                    "Failed to resolve directory object ID for blueprint {BlueprintId} (HTTP {StatusCode}): {Error}.",
+                    config.AgentBlueprintId,
+                    blueprintLookup.StatusCode,
+                    blueprintLookup.ErrorMessage ?? "Unknown error");
+                logger.LogWarning("Local configuration will be preserved so you can retry cleanup");
+                hasFailures = true;
+                hasDeleteFailure = true;
+            }
+            else if (blueprintLookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.NotFound &&
+                     !string.IsNullOrWhiteSpace(config.AgentBlueprintId))
+            {
+                logger.LogInformation("Agent blueprint {BlueprintId} was not found in Entra ID (already deleted).", config.AgentBlueprintId);
+            }
+            else if (blueprintLookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.Found &&
+                     !string.IsNullOrWhiteSpace(blueprintLookup.ObjectId))
+            {
+                var blueprintDeleteTargetId = blueprintLookup.ObjectId;
+
+                // 1. Delete federated credentials from agent blueprint (if exists)
                 logger.LogInformation("Deleting federated credentials from blueprint...");
-                
+
                 // Configure FederatedCredentialService with custom client app ID if available
                 if (!string.IsNullOrWhiteSpace(config.ClientAppId))
                 {
                     federatedCredentialService.CustomClientAppId = config.ClientAppId;
                 }
-                
+
                 var ficsDeleted = await federatedCredentialService.DeleteAllFederatedCredentialsAsync(
                     config.TenantId,
-                    config.AgentBlueprintId);
+                    blueprintDeleteTargetId);
 
                 if (!ficsDeleted)
                 {
                     logger.LogWarning("Some federated credentials may not have been deleted successfully");
                     logger.LogWarning("Continuing with blueprint deletion...");
                     hasFailures = true;
+                    hasDeleteFailure = true;
                 }
                 else
                 {
                     logger.LogInformation("Federated credentials deleted successfully");
                 }
-            }
 
-            // 2. Delete agent blueprint application
-            if (!string.IsNullOrWhiteSpace(config.AgentBlueprintId))
-            {
+                // 2. Delete agent blueprint application
                 logger.LogInformation("Deleting agent blueprint application...");
                 var deleted = await agentBlueprintService.DeleteAgentBlueprintAsync(
                     config.TenantId,
-                    config.AgentBlueprintId);
+                    blueprintDeleteTargetId);
 
                 if (deleted)
                 {
@@ -1036,15 +1262,40 @@ public class CleanupCommand
                 else
                 {
                     logger.LogWarning("Failed to delete agent blueprint application (will continue with other resources)");
-                    logger.LogWarning("Local configuration will still be cleared at the end");
+                    logger.LogWarning("Local configuration will be preserved so you can retry cleanup");
                     hasFailures = true;
+                    hasDeleteFailure = true;
                 }
             }
 
-            // 3. Delete agent identity service principal(s).
+            // 3. Delete agentic user BEFORE agent identity service principal(s) so removing the identity does not orphan the user.
+            var deletedUserIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
+            {
+                logger.LogInformation("Deleting agent user...");
+                var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(
+                    config.TenantId,
+                    config.AgenticUserId,
+                    ct);
+                if (userDeleted)
+                {
+                    deletedUserIds.Add(config.AgenticUserId);
+                    logger.LogInformation("Agent user deleted");
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Failed to delete agent user {UserId}. Preserving local configuration; remove the user manually via the Entra portal or retry cleanup.",
+                        config.AgenticUserId);
+                    hasFailures = true;
+                    hasDeleteFailure = true;
+                }
+            }
+
+            // 4. Delete agent identity service principal(s).
             // First delete the one recorded in config (fast path, no extra Graph query).
             // Then query Entra for any additional identities linked to the blueprint that
-            // may not be in config — mirrors what 'cleanup blueprint' does, and handles the
+            // may not be in config - mirrors what 'cleanup blueprint' does, and handles the
             // case where AgenticAppId is missing (e.g. bootstrap cleanup without --agent-name).
             var deletedIdentityIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
@@ -1064,8 +1315,8 @@ public class CleanupCommand
                 else
                 {
                     logger.LogWarning("Failed to delete agent identity service principal (will continue with other resources)");
-                    logger.LogWarning("Local configuration will still be cleared at the end");
                     hasFailures = true;
+                    hasDeleteFailure = true;
                 }
             }
 
@@ -1079,6 +1330,27 @@ public class CleanupCommand
 
                     foreach (var instance in linkedInstances)
                     {
+                        if (!string.IsNullOrWhiteSpace(instance.AgentUserId) &&
+                            !deletedUserIds.Contains(instance.AgentUserId))
+                        {
+                            logger.LogInformation("Deleting linked agentic user {UserId} ({DisplayName})...",
+                                instance.AgentUserId, instance.DisplayName ?? "(unnamed)");
+
+                            var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(
+                                config.TenantId, instance.AgentUserId, ct);
+                            if (userDeleted)
+                            {
+                                deletedUserIds.Add(instance.AgentUserId);
+                                logger.LogInformation("Linked agentic user deleted");
+                            }
+                            else
+                            {
+                                logger.LogWarning("Failed to delete linked agentic user {UserId}", instance.AgentUserId);
+                                hasFailures = true;
+                                hasDeleteFailure = true;
+                            }
+                        }
+
                         if (string.IsNullOrWhiteSpace(instance.IdentitySpId) ||
                             deletedIdentityIds.Contains(instance.IdentitySpId))
                             continue;
@@ -1098,6 +1370,7 @@ public class CleanupCommand
                         {
                             logger.LogWarning("Failed to delete linked agent identity SP {SpId}", instance.IdentitySpId);
                             hasFailures = true;
+                            hasDeleteFailure = true;
                         }
                     }
                 }
@@ -1107,17 +1380,9 @@ public class CleanupCommand
                 }
             }
 
-            // 4. Delete agent user
-            if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
-            {
-                logger.LogInformation("Deleting agent user...");
-                await executor.ExecuteAsync("az", $"ad user delete --id {CommandArgumentGuard.RequireGuid(config.AgenticUserId, nameof(config.AgenticUserId))}", null, true, false, ct);
-                logger.LogInformation("Agent user deleted");
-            }
-
             // 5. Messaging endpoint deletion is temporarily disabled.
 
-            // Azure infrastructure cleanup removed — deploy command no longer manages Azure resources.
+            // Azure infrastructure cleanup removed - deploy command no longer manages Azure resources.
 
             // Mark cleanup as successful only if no failures occurred
             if (!hasFailures)
@@ -1133,6 +1398,7 @@ public class CleanupCommand
         }
         catch (Exception ex)
         {
+            fatalException = true;
             logger.LogError(ex, "Complete cleanup failed: {Message}", ex.Message);
             logger.LogWarning("Generated configuration file preserved due to cleanup failure. Fix issues and re-run cleanup.");
         }
@@ -1198,6 +1464,8 @@ public class CleanupCommand
                 }
             }
         }
+
+        return !fatalException && !hasDeleteFailure;
     }
 
     /// <summary>
@@ -1240,10 +1508,10 @@ public class CleanupCommand
     }
 
     /// <summary>
-    /// Executes endpoint-only cleanup — clears the Teams Graph backend configuration while
-    /// preserving the blueprint application.
+    /// Executes endpoint-only cleanup - clears the Teams Graph backend configuration while
+    /// preserving the blueprint application. Returns false if the delete call itself failed.
     /// </summary>
-    private static async Task ExecuteEndpointOnlyCleanupAsync(
+    private static async Task<bool> ExecuteEndpointOnlyCleanupAsync(
         ILogger<CleanupCommand> logger,
         Agent365Config config,
         ITeamsGraphBackendConfigurator backendConfigurator,
@@ -1256,7 +1524,7 @@ public class CleanupCommand
         {
             logger.LogError("Agent Blueprint ID not found. Blueprint ID is required for endpoint deletion.");
             logger.LogInformation("Please ensure blueprint is configured before attempting endpoint cleanup.");
-            return;
+            return false;
         }
 
         logger.LogInformation("");
@@ -1270,19 +1538,20 @@ public class CleanupCommand
         if (response != "y" && response != "yes")
         {
             logger.LogInformation("Cleanup cancelled by user");
-            return;
+            return true;
         }
 
         var deleted = await DeleteMessagingEndpointAsync(logger, config, backendConfigurator, correlationId: correlationId, ct: ct);
 
         if (!deleted)
         {
-            return;
+            return false;
         }
 
         logger.LogInformation("");
         logger.LogInformation("Endpoint cleanup completed successfully!");
         logger.LogInformation("");
+        return true;
     }
 
     /// <summary>
@@ -1329,6 +1598,13 @@ public class CleanupCommand
         GraphApiService? graphApiService,
         ILogger<CleanupCommand> logger)
     {
+        if (!CommandArgumentGuard.TryValidateAndCanonicalizeAgentName(
+                agentName, out var canonicalAgentName, out var validationError))
+        {
+            logger.LogError("Invalid --agent-name value: {Error}", validationError);
+            return null;
+        }
+
         // Step 1: Resolve tenant ID
         var tenantId = await SetupHelpers.ResolveBootstrapTenantIdAsync(tenantIdFlag, executor, logger);
         if (string.IsNullOrWhiteSpace(tenantId))
@@ -1353,30 +1629,57 @@ public class CleanupCommand
         if (!string.IsNullOrWhiteSpace(clientAppId) && graphApiService != null)
             graphApiService.CustomClientAppId = clientAppId;
 
-        // Step 3: Resolve blueprint ID from Entra by display name (authoritative source).
-        var blueprintDisplayName = $"{agentName} Blueprint";
+        // Step 3: Resolve unique blueprint ID and directory object ID directly from Entra (propagating HTTP errors).
+        var blueprintDisplayName = $"{canonicalAgentName} Blueprint";
         string? resolvedBlueprintId = null;
+        string? resolvedBlueprintObjectId = null;
         if (graphApiService != null)
         {
-            resolvedBlueprintId = await graphApiService.FindApplicationByDisplayNameAsync(
+            var lookup = await graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
                 tenantId, blueprintDisplayName);
-            if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
-                logger.LogWarning("Blueprint '{Name}' not found in Entra — resource IDs may be incomplete.", blueprintDisplayName);
+            if (!lookup.IsSuccess)
+            {
+                logger.LogError("{Message}", lookup.ErrorMessage ?? $"Failed to look up blueprint '{blueprintDisplayName}' in Entra ID.");
+                if (lookup.ConflictingMatches.Count > 1)
+                {
+                    logger.LogError("Refusing to proceed with ambiguous blueprint match. Disambiguate in Entra ID or run cleanup from a directory with a365.config.json.");
+                }
+                return null;
+            }
+
+            if (lookup.Match is null)
+            {
+                logger.LogWarning("Blueprint '{Name}' not found in Entra - resource IDs may be incomplete.", blueprintDisplayName);
+            }
+            else if (!CommandArgumentGuard.TryCanonicalizeGuid(lookup.Match.AppId, out var canonicalResolvedId))
+            {
+                logger.LogError("Entra blueprint lookup returned a non-GUID blueprint ID '{BlueprintId}'. Aborting cleanup.", lookup.Match.AppId);
+                return null;
+            }
+            else
+            {
+                resolvedBlueprintId = canonicalResolvedId;
+                if (CommandArgumentGuard.TryCanonicalizeGuid(lookup.Match.ObjectId, out var canonicalObjectId))
+                {
+                    resolvedBlueprintObjectId = canonicalObjectId;
+                    graphApiService.RememberApplicationObjectId(tenantId, canonicalObjectId);
+                }
+                else if (graphApiService.TryGetCachedApplicationObjectId(tenantId, canonicalResolvedId, out var cachedObjectId))
+                {
+                    resolvedBlueprintObjectId = cachedObjectId;
+                }
+            }
         }
 
-        // Step 4: Load generated config.
-        // Only take agentRegistrationId from the file when the blueprint IDs match,
-        // confirming the file belongs to this agent.
-        // Project-local only — the global-directory fallback was removed because it could
-        // pull resource IDs from a different project's leftover state. Mirrors the same
-        // policy applied to BootstrapConfigResolver.BuildBootstrapConfigForCleanupAsync.
-        // TODO: this method is a near-duplicate of the resolver copy; collapse into a single
-        // shared helper in a follow-up PR.
+        // Step 4: Load generated config, validate all locally read IDs, and cross-validate blueprint IDs.
         var generatedConfigPath = Path.Combine(Environment.CurrentDirectory, "a365.generated.config.json");
 
         string? agentRegistrationId = null;
         string? agenticAppId = null;
         string? agentBlueprintSpObjectId = null;
+        string? agentBlueprintObjectId = null;
+        string? agentInstanceId = null;
+        string? agenticUserId = null;
         string? configBlueprintId = null;
 
         if (File.Exists(generatedConfigPath))
@@ -1387,13 +1690,22 @@ public class CleanupCommand
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 configBlueprintId = SetupHelpers.GetJsonString(root, "agentBlueprintId");
+                if (!TryValidateOptionalLocalGuid(configBlueprintId, "agentBlueprintId", generatedConfigPath, logger, out configBlueprintId))
+                    return null;
 
                 if (!string.IsNullOrWhiteSpace(resolvedBlueprintId) &&
                     string.Equals(resolvedBlueprintId, configBlueprintId, StringComparison.OrdinalIgnoreCase))
                 {
-                    agentRegistrationId = SetupHelpers.GetJsonString(root, "agentRegistrationId");
-                    agenticAppId = SetupHelpers.GetJsonString(root, "AgenticAppId");
-                    agentBlueprintSpObjectId = SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId");
+                    if (!TryValidateOptionalLocalRegistrationId(SetupHelpers.GetJsonString(root, "agentRegistrationId"), "agentRegistrationId", generatedConfigPath, logger, out agentRegistrationId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "AgenticAppId") ?? SetupHelpers.GetJsonString(root, "agenticAppId"), "AgenticAppId", generatedConfigPath, logger, out agenticAppId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentBlueprintObjectId"), "agentBlueprintObjectId", generatedConfigPath, logger, out agentBlueprintObjectId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId"), "agentBlueprintServicePrincipalObjectId", generatedConfigPath, logger, out agentBlueprintSpObjectId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentInstanceId"), "agentInstanceId", generatedConfigPath, logger, out agentInstanceId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "AgenticUserId") ?? SetupHelpers.GetJsonString(root, "agenticUserId"), "AgenticUserId", generatedConfigPath, logger, out agenticUserId))
+                    {
+                        return null;
+                    }
+
                     logger.LogInformation("Loaded resource IDs from {Path}", generatedConfigPath);
                 }
                 else if (!string.IsNullOrWhiteSpace(configBlueprintId) && !string.IsNullOrWhiteSpace(resolvedBlueprintId))
@@ -1402,13 +1714,14 @@ public class CleanupCommand
                         "Generated config blueprint ID ({ConfigId}) does not match Entra-resolved ID ({ResolvedId}). Skipping resource IDs from file.",
                         configBlueprintId, resolvedBlueprintId);
                 }
-                else if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
+                else if (string.IsNullOrWhiteSpace(resolvedBlueprintId) && !string.IsNullOrWhiteSpace(configBlueprintId))
                 {
-                    // Entra lookup failed — fall back to file values for all IDs
-                    agentRegistrationId = SetupHelpers.GetJsonString(root, "agentRegistrationId");
-                    agenticAppId = SetupHelpers.GetJsonString(root, "AgenticAppId");
-                    agentBlueprintSpObjectId = SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId");
-                    logger.LogInformation("Loaded resource IDs from {Path} (Entra lookup unavailable)", generatedConfigPath);
+                    // Refuse to delete a different blueprint from local config when --agent-name was not found in Entra.
+                    logger.LogError(
+                        "Blueprint '{Name}' not found in Entra, and the local a365.generated.config.json references a different blueprint ({ConfigId}).",
+                        blueprintDisplayName, configBlueprintId);
+                    logger.LogInformation("Run 'a365 cleanup' without --agent-name to clean up the local config's blueprint.");
+                    return null;
                 }
             }
             catch (Exception ex)
@@ -1418,7 +1731,7 @@ public class CleanupCommand
         }
         else
         {
-            logger.LogWarning("No generated config found at {Path}. Resource IDs may be missing — resources must be deleted manually.", generatedConfigPath);
+            logger.LogWarning("No generated config found at {Path}. Resource IDs may be missing - resources must be deleted manually.", generatedConfigPath);
         }
 
         var blueprintId = resolvedBlueprintId ?? configBlueprintId;
@@ -1430,17 +1743,20 @@ public class CleanupCommand
             Environment = environment,
             GraphBaseUrl = graphApiService?.GraphBaseUrl ?? ConfigConstants.GetGraphBaseUrl(environment),
             AuthorityHost = graphApiService?.AuthorityHost ?? ConfigConstants.GetAuthorityHost(environment),
-            AgentIdentityDisplayName = $"{agentName} Identity",
+            AgentIdentityDisplayName = $"{canonicalAgentName} Identity",
             AgentBlueprintDisplayName = blueprintDisplayName,
-            AgentDescription = agentName,
+            AgentDescription = canonicalAgentName,
             AiTeammate = false,
             UseBlueprint = true,
         };
 
         config.AgentBlueprintId = blueprintId;
+        config.AgentBlueprintObjectId = resolvedBlueprintObjectId ?? agentBlueprintObjectId;
         config.AgentBlueprintServicePrincipalObjectId = agentBlueprintSpObjectId;
         config.AgentRegistrationId = agentRegistrationId;
         config.AgenticAppId = agenticAppId;
+        config.AgentInstanceId = agentInstanceId;
+        config.AgenticUserId = agenticUserId;
 
         logger.LogInformation("Bootstrap cleanup config:");
         using (logger.Indent())
@@ -1448,12 +1764,332 @@ public class CleanupCommand
             logger.LogInformation("TenantId:        {TenantId}", tenantId);
             logger.LogInformation("ClientAppId:     {ClientAppId}", clientAppId ?? "(not found)");
             logger.LogInformation("BlueprintId:     {BlueprintId}", blueprintId ?? "(not found)");
+            logger.LogInformation("BlueprintObjId:  {ObjectId}", config.AgentBlueprintObjectId ?? "(not found)");
             logger.LogInformation("BlueprintSP:     {SpId}", agentBlueprintSpObjectId ?? "(not found)");
             logger.LogInformation("AgentIdentitySP: {SpId}", agenticAppId ?? "(not found)");
             logger.LogInformation("RegistrationId:  {RegId}", agentRegistrationId ?? "(not found)");
         }
 
         return config;
+    }
+
+    private static Option<bool> CreateSkipOwnershipCheckOption() => new(
+        "--skip-ownership-check",
+        description: "Skip Microsoft Graph blueprint ownership verification when cleaning up by --agent-name (for tenant administrators).");
+
+    private static async Task<GraphApiService.ApplicationObjectIdLookupResult> ResolveBlueprintObjectIdForDeletionAsync(
+        GraphApiService? graphApiService,
+        Agent365Config config,
+        CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(config.AgentBlueprintObjectId))
+        {
+            graphApiService?.RememberApplicationObjectId(config.TenantId, config.AgentBlueprintObjectId);
+            return new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.Found,
+                config.AgentBlueprintObjectId,
+                StatusCode: 200);
+        }
+
+        if (string.IsNullOrWhiteSpace(config.AgentBlueprintId))
+        {
+            return new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.NotFound);
+        }
+
+        if (graphApiService is null)
+        {
+            return new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.Found,
+                config.AgentBlueprintId,
+                StatusCode: 200);
+        }
+
+        var result = await graphApiService.ResolveApplicationObjectIdByAppIdWithStatusAsync(
+            config.TenantId, config.AgentBlueprintId, ct);
+        if (result.Status == GraphApiService.ApplicationObjectIdLookupStatus.Found &&
+            !string.IsNullOrWhiteSpace(result.ObjectId))
+        {
+            config.AgentBlueprintObjectId = result.ObjectId;
+        }
+
+        return result;
+    }
+
+    private static bool GeneratedConfigMatchesInstanceTarget(
+        JsonElement generatedConfig,
+        Agent365Config config,
+        bool resolvedByAgentName,
+        ILogger logger)
+    {
+        var fileBlueprintId = SetupHelpers.GetJsonString(generatedConfig, "agentBlueprintId");
+        var fileAppId = SetupHelpers.GetJsonString(generatedConfig, "AgenticAppId")
+            ?? SetupHelpers.GetJsonString(generatedConfig, "agenticAppId");
+        var fileUserId = SetupHelpers.GetJsonString(generatedConfig, "AgenticUserId")
+            ?? SetupHelpers.GetJsonString(generatedConfig, "agenticUserId");
+
+        if (!string.IsNullOrWhiteSpace(config.AgentBlueprintId) &&
+            !string.IsNullOrWhiteSpace(fileBlueprintId) &&
+            !string.Equals(config.AgentBlueprintId, fileBlueprintId, StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogWarning(
+                "Local generated config blueprint ID ({FileBlueprintId}) does not match targeted blueprint ({TargetBlueprintId}).",
+                fileBlueprintId, config.AgentBlueprintId);
+            return false;
+        }
+
+        if (resolvedByAgentName &&
+            string.IsNullOrWhiteSpace(config.AgentBlueprintId) &&
+            !string.IsNullOrWhiteSpace(fileBlueprintId))
+        {
+            logger.LogWarning(
+                "Local generated config belongs to blueprint {FileBlueprintId}, which does not match the targeted agent.",
+                fileBlueprintId);
+            return false;
+        }
+
+        if (resolvedByAgentName && string.IsNullOrWhiteSpace(fileBlueprintId))
+        {
+            var appMatches = !string.IsNullOrWhiteSpace(config.AgenticAppId) &&
+                             string.Equals(config.AgenticAppId, fileAppId, StringComparison.OrdinalIgnoreCase);
+            var userMatches = !string.IsNullOrWhiteSpace(config.AgenticUserId) &&
+                              string.Equals(config.AgenticUserId, fileUserId, StringComparison.OrdinalIgnoreCase);
+            return appMatches || userMatches;
+        }
+
+        // Also guard against mismatched instance IDs even when blueprint IDs are absent.
+        if (!string.IsNullOrWhiteSpace(config.AgenticAppId) &&
+            !string.IsNullOrWhiteSpace(fileAppId) &&
+            !string.Equals(config.AgenticAppId, fileAppId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.AgenticUserId) &&
+            !string.IsNullOrWhiteSpace(fileUserId) &&
+            !string.Equals(config.AgenticUserId, fileUserId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryValidateCleanupOptions(
+        System.CommandLine.Invocation.InvocationContext context,
+        Option<string?> agentNameOption,
+        Option<string?> tenantIdOption,
+        ILogger logger,
+        out string? canonicalAgentName,
+        out string? canonicalTenantId)
+    {
+        canonicalAgentName = null;
+        canonicalTenantId = null;
+
+        if (context.ParseResult.CommandResult.FindResultFor(agentNameOption) is not null)
+        {
+            var rawAgentName = context.ParseResult.GetValueForOption(agentNameOption);
+            if (!CommandArgumentGuard.TryValidateAndCanonicalizeAgentName(
+                    rawAgentName, out var parsedAgentName, out var error))
+            {
+                logger.LogError("Invalid --agent-name value: {Error}", error);
+                context.ExitCode = 1;
+                return false;
+            }
+
+            canonicalAgentName = parsedAgentName;
+        }
+
+        if (context.ParseResult.CommandResult.FindResultFor(tenantIdOption) is not null)
+        {
+            var rawTenantId = context.ParseResult.GetValueForOption(tenantIdOption);
+            if (string.IsNullOrWhiteSpace(rawTenantId))
+            {
+                logger.LogError("Invalid --tenant-id value: tenant ID cannot be empty or whitespace.");
+                context.ExitCode = 1;
+                return false;
+            }
+
+            canonicalTenantId = rawTenantId.Trim();
+        }
+
+        return true;
+    }
+
+    private static bool TryCanonicalizeCleanupConfigIds(Agent365Config config, ILogger logger)
+    {
+        static bool CheckOptionalGuid(string? value, string fieldName, ILogger log, out string? canonical)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                canonical = value;
+                return true;
+            }
+
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(value, out var parsed))
+            {
+                log.LogError("Invalid {FieldName} value '{Value}' in configuration: must be a valid GUID.", fieldName, value);
+                canonical = null;
+                return false;
+            }
+
+            canonical = parsed;
+            return true;
+        }
+
+        static bool CheckOptionalRegistrationId(string? value, string fieldName, ILogger log, out string? canonical)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                canonical = value;
+                return true;
+            }
+
+            if (!CommandArgumentGuard.TryValidateRegistrationId(value, out var parsed))
+            {
+                log.LogError("Invalid {FieldName} value '{Value}' in configuration: contains disallowed characters.", fieldName, value);
+                canonical = null;
+                return false;
+            }
+
+            canonical = parsed;
+            return true;
+        }
+
+        if (!CheckOptionalGuid(config.AgentBlueprintId, nameof(config.AgentBlueprintId), logger, out var blueprintId) ||
+            !CheckOptionalGuid(config.AgentBlueprintObjectId, nameof(config.AgentBlueprintObjectId), logger, out var blueprintObjId) ||
+            !CheckOptionalGuid(config.AgentBlueprintServicePrincipalObjectId, nameof(config.AgentBlueprintServicePrincipalObjectId), logger, out var blueprintSpId) ||
+            !CheckOptionalGuid(config.AgenticAppId, nameof(config.AgenticAppId), logger, out var agenticAppId) ||
+            !CheckOptionalGuid(config.AgenticUserId, nameof(config.AgenticUserId), logger, out var agenticUserId) ||
+            !CheckOptionalRegistrationId(config.AgentRegistrationId, nameof(config.AgentRegistrationId), logger, out var registrationId) ||
+            !CheckOptionalGuid(config.AgentInstanceId, nameof(config.AgentInstanceId), logger, out var instanceId) ||
+            !CheckOptionalGuid(config.BotId, nameof(config.BotId), logger, out var botId) ||
+            !CheckOptionalGuid(config.BotMsaAppId, nameof(config.BotMsaAppId), logger, out var botMsaAppId))
+        {
+            return false;
+        }
+
+        config.AgentBlueprintId = blueprintId;
+        config.AgentBlueprintObjectId = blueprintObjId;
+        config.AgentBlueprintServicePrincipalObjectId = blueprintSpId;
+        config.AgenticAppId = agenticAppId;
+        config.AgenticUserId = agenticUserId;
+        config.AgentRegistrationId = registrationId;
+        config.AgentInstanceId = instanceId;
+        config.BotId = botId;
+        config.BotMsaAppId = botMsaAppId;
+        return true;
+    }
+
+    private static async Task<bool> VerifyAgentNameBlueprintOwnershipAsync(
+        GraphApiService? graphApiService,
+        Agent365Config config,
+        bool skipOwnershipCheck,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        if (skipOwnershipCheck)
+        {
+            logger.LogWarning("Skipping Microsoft Graph blueprint ownership verification (--skip-ownership-check).");
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.AgentBlueprintId) &&
+            string.IsNullOrWhiteSpace(config.AgentBlueprintObjectId))
+        {
+            return true;
+        }
+
+        var displayId = config.AgentBlueprintId ?? config.AgentBlueprintObjectId;
+        if (graphApiService is null)
+        {
+            logger.LogError(
+                "Aborting cleanup: Microsoft Graph service is unavailable to verify ownership of blueprint '{DisplayName}' ({BlueprintId}). " +
+                "Re-run with --skip-ownership-check if you are a tenant administrator.",
+                config.AgentBlueprintDisplayName, displayId);
+            return false;
+        }
+
+        // Fail closed on both false and null (indeterminate) so --yes never bypasses ownership verification.
+        string[] ownershipScopes =
+        [
+            AuthenticationConstants.ApplicationReadAllScope,
+            AuthenticationConstants.UserReadScope
+        ];
+        bool? isOwner = !string.IsNullOrWhiteSpace(config.AgentBlueprintObjectId)
+            ? await graphApiService.IsApplicationOwnerAsync(
+                config.TenantId, config.AgentBlueprintObjectId, userObjectId: null, ct: ct, scopes: ownershipScopes)
+            : await graphApiService.IsApplicationOwnerByAppIdAsync(
+                config.TenantId, config.AgentBlueprintId!, ct, scopes: ownershipScopes);
+
+        if (isOwner == true)
+        {
+            logger.LogDebug("Verified signed-in user is an owner of blueprint {BlueprintId}.", displayId);
+            return true;
+        }
+
+        if (isOwner == false)
+        {
+            logger.LogError(
+                "Aborting cleanup: signed-in user is not an owner of blueprint '{DisplayName}' ({BlueprintId}). " +
+                "Re-run with --skip-ownership-check if you are a tenant administrator.",
+                config.AgentBlueprintDisplayName, displayId);
+            return false;
+        }
+
+        logger.LogError(
+            "Aborting cleanup: could not verify ownership of blueprint '{DisplayName}' ({BlueprintId}) via Microsoft Graph. " +
+            "Re-run with --skip-ownership-check if you are a tenant administrator.",
+            config.AgentBlueprintDisplayName, displayId);
+        return false;
+    }
+
+    private static bool TryValidateOptionalLocalGuid(
+        string? rawValue,
+        string fieldName,
+        string path,
+        ILogger logger,
+        out string? canonicalValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            canonicalValue = null;
+            return true;
+        }
+
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(rawValue, out var parsed))
+        {
+            logger.LogError("Invalid {FieldName} value '{Value}' in {Path}: must be a valid GUID.", fieldName, rawValue, path);
+            canonicalValue = null;
+            return false;
+        }
+
+        canonicalValue = parsed;
+        return true;
+    }
+
+    private static bool TryValidateOptionalLocalRegistrationId(
+        string? rawValue,
+        string fieldName,
+        string path,
+        ILogger logger,
+        out string? canonicalValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            canonicalValue = null;
+            return true;
+        }
+
+        if (!CommandArgumentGuard.TryValidateRegistrationId(rawValue, out var parsed))
+        {
+            logger.LogError("Invalid {FieldName} value '{Value}' in {Path}: contains disallowed characters.", fieldName, rawValue, path);
+            canonicalValue = null;
+            return false;
+        }
+
+        canonicalValue = parsed;
+        return true;
     }
 
     private static async Task<Agent365Config?> LoadConfigAsync(

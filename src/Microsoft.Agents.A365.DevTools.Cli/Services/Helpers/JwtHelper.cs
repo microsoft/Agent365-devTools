@@ -41,17 +41,15 @@ internal static class JwtHelper
     }
 
     /// <summary>
-    /// Attempts to decode a space-delimited claim (e.g. the v2.0 <c>scp</c> delegated-scope
-    /// claim) into a case-insensitive set. Malformed tokens, invalid JSON, absent claims, and
-    /// non-string claims return a failure reason instead of being conflated with an empty claim.
+    /// Parses a compact 3-part JWT payload into a <see cref="JsonDocument"/>.
+    /// Caller owns and must dispose the returned document when this method returns true.
     /// </summary>
-    internal static bool TryDecodeSpaceDelimitedClaim(
+    internal static bool TryParsePayload(
         string? jwt,
-        string claimName,
-        out HashSet<string> values,
+        out JsonDocument? payloadDocument,
         out string failureReason)
     {
-        values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        payloadDocument = null;
 
         if (string.IsNullOrWhiteSpace(jwt))
         {
@@ -59,7 +57,7 @@ internal static class JwtHelper
             return false;
         }
 
-        var parts = jwt.Split('.');
+        var parts = jwt.Trim().Split('.');
         if (parts.Length != 3 || string.IsNullOrWhiteSpace(parts[1]))
         {
             failureReason = "The acquired access token is not a valid compact JWT.";
@@ -90,14 +88,61 @@ internal static class JwtHelper
             return false;
         }
 
-        using (document)
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
         {
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            document.Dispose();
+            failureReason = "The acquired access token payload is not a JSON object.";
+            return false;
+        }
+
+        payloadDocument = document;
+        failureReason = string.Empty;
+        return true;
+    }
+
+    /// <summary>
+    /// Attempts to decode the numeric Unix epoch <c>exp</c> claim from a compact JWT.
+    /// </summary>
+    internal static bool TryDecodeExpiration(string? jwt, out DateTimeOffset expiresOnUtc)
+    {
+        expiresOnUtc = default;
+        if (!TryParsePayload(jwt, out var doc, out _) || doc is null)
+            return false;
+
+        using (doc)
+        {
+            if (!doc.RootElement.TryGetProperty("exp", out var expEl) ||
+                expEl.ValueKind != JsonValueKind.Number ||
+                !expEl.TryGetInt64(out var expEpoch))
             {
-                failureReason = "The acquired access token payload is not a JSON object.";
                 return false;
             }
 
+            expiresOnUtc = DateTimeOffset.FromUnixTimeSeconds(expEpoch);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to decode a space-delimited claim (e.g. the v2.0 <c>scp</c> delegated-scope
+    /// claim) into a case-insensitive set. Malformed tokens, invalid JSON, absent claims, and
+    /// non-string claims return a failure reason instead of being conflated with an empty claim.
+    /// </summary>
+    internal static bool TryDecodeSpaceDelimitedClaim(
+        string? jwt,
+        string claimName,
+        out HashSet<string> values,
+        out string failureReason)
+    {
+        values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!TryParsePayload(jwt, out var document, out failureReason) || document is null)
+        {
+            return false;
+        }
+
+        using (document)
+        {
             if (!document.RootElement.TryGetProperty(claimName, out var claim))
             {
                 failureReason = $"The acquired access token does not contain a '{claimName}' claim.";

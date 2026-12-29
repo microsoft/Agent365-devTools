@@ -292,11 +292,19 @@ public class BootstrapConfigResolverTests : IDisposable
     {
         var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
         var blueprintId = Guid.NewGuid().ToString();
+        var blueprintObjectId = Guid.NewGuid().ToString();
 
-        // Graph lookup returns blueprint ID for the cleanup agent
+        // Requirement: cleanup-mode blueprint lookup calls FindApplicationByDisplayNameWithDetailsAsync
+        // directly so HTTP errors propagate and both AgentBlueprintId and AgentBlueprintObjectId are preserved.
         _graphApiService.FindApplicationByDisplayNameAsync(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<string?>(blueprintId));
+            Arg.Any<string>(), Arg.Is<string>(n => n != "CleanupAgent Blueprint"), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(_validClientAppId));
+        _graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+            Arg.Any<string>(), "CleanupAgent Blueprint", Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                true,
+                new GraphApiService.ApplicationIdentityMatch(blueprintObjectId, blueprintId),
+                []));
 
         var resolver = CreateResolver();
         var result = await resolver.ResolveAsync(
@@ -308,6 +316,36 @@ public class BootstrapConfigResolverTests : IDisposable
         result.Should().NotBeNull(because: "cleanup mode must return a config when agent name is provided");
         result!.AgentBlueprintId.Should().Be(blueprintId,
             because: "the blueprint ID must be populated from the Entra lookup in cleanup mode");
+        result.AgentBlueprintObjectId.Should().Be(blueprintObjectId,
+            because: "the directory object ID must be preserved alongside appId for blueprint and FIC deletion");
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(503)]
+    public async Task ResolveAsync_InCleanupMode_WhenBlueprintLookupFailsWithHttpError_ReturnsNull(int statusCode)
+    {
+        var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
+        _graphApiService.FindApplicationByDisplayNameAsync(
+            Arg.Any<string>(), Arg.Is<string>(n => n != "ErrorAgent Blueprint"), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(_validClientAppId));
+        _graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+            Arg.Any<string>(), "ErrorAgent Blueprint", Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                false,
+                null,
+                [],
+                StatusCode: statusCode,
+                ErrorMessage: $"Microsoft Graph application lookup failed with HTTP {statusCode}."));
+
+        var result = await CreateResolver().ResolveAsync(
+            agentName: "ErrorAgent",
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            configFile,
+            isCleanupMode: true);
+
+        result.Should().BeNull(
+            because: "HTTP 403/503 lookup failures must propagate as an unsuccessful resolution rather than collapsing into an empty cleanup config");
     }
 
     [Theory]
@@ -327,5 +365,78 @@ public class BootstrapConfigResolverTests : IDisposable
         else
             json.Should().Contain($"\"agentBlueprintSignInAudience\": \"{audience}\"",
                 because: "a --blueprint-audience override must persist so re-runs keep the same audience");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("agent\r\nname")]
+    [InlineData("agent\0name")]
+    public async Task ResolveAsync_WithInvalidOrBlankAgentName_ReturnsNullWithoutCallingGraph(string badAgentName)
+    {
+        var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
+        File.WriteAllText(configFile.FullName, "{}");
+
+        var result = await CreateResolver().ResolveAsync(
+            agentName: badAgentName,
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            configFile,
+            isCleanupMode: true);
+
+        result.Should().BeNull(
+            because: "explicit blank or control-character --agent-name values must be rejected without falling back to config or calling Graph");
+        await _graphApiService.DidNotReceive().FindApplicationByDisplayNameAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _graphApiService.DidNotReceive().FindApplicationByDisplayNameWithDetailsAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("R&D Assistant")]
+    [InlineData("Bob's Agent")]
+    [InlineData("C++ Helper")]
+    public async Task ResolveAsync_WithLegitimatePunctuatedAgentName_ResolvesConfig(string agentName)
+    {
+        var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
+        _graphApiService.FindApplicationByDisplayNameAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(_validClientAppId));
+
+        var result = await CreateResolver().ResolveAsync(
+            agentName: agentName,
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            configFile);
+
+        result.Should().NotBeNull(
+            because: "legitimate Entra display names with punctuation must not be rejected by --agent-name validation");
+        result!.AgentBlueprintDisplayName.Should().Be($"{agentName} Blueprint");
+    }
+
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_WhenMultipleBlueprintsMatch_ReturnsNull()
+    {
+        var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
+        _graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+                Arg.Any<string>(), "DupAgent Blueprint", Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                false,
+                null,
+                [
+                    new GraphApiService.ApplicationIdentityMatch("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111"),
+                    new GraphApiService.ApplicationIdentityMatch("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "22222222-2222-2222-2222-222222222222")
+                ],
+                ErrorMessage: "Multiple applications matched display name 'DupAgent Blueprint'. Conflicting IDs: 11111111-1111-1111-1111-111111111111, 22222222-2222-2222-2222-222222222222."));
+        _graphApiService.FindApplicationByDisplayNameAsync(
+                Arg.Any<string>(), Arg.Is<string>(n => n != "DupAgent Blueprint"), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(_validClientAppId));
+
+        var result = await CreateResolver().ResolveAsync(
+            agentName: "DupAgent",
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            configFile,
+            isCleanupMode: true);
+
+        result.Should().BeNull(
+            because: "cleanup resolution must fail closed when multiple Entra blueprints match --agent-name");
     }
 }

@@ -21,13 +21,44 @@ public class CommandExecutor
         _logger = logger;
     }
 
-    public virtual async Task<CommandResult> ExecuteAsync(
+    public virtual Task<CommandResult> ExecuteAsync(
         string command,
         string arguments,
         string? workingDirectory = null,
         bool captureOutput = true,
         bool suppressErrorLogging = false,
         CancellationToken cancellationToken = default)
+        => ExecuteCoreAsync(command, arguments, workingDirectory, captureOutput, suppressErrorLogging, cancellationToken, environmentOverrides: null);
+
+    /// <summary>
+    /// Executes an external command with process-scoped environment variable overrides
+    /// (for example, an isolated per-session <c>AZURE_CONFIG_DIR</c>).
+    /// </summary>
+    public virtual Task<CommandResult> ExecuteAsync(
+        string command,
+        string arguments,
+        string? workingDirectory,
+        bool captureOutput,
+        bool suppressErrorLogging,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string?>? environmentOverrides)
+    {
+        if (environmentOverrides is null or { Count: 0 })
+        {
+            return ExecuteAsync(command, arguments, workingDirectory, captureOutput, suppressErrorLogging, cancellationToken);
+        }
+
+        return ExecuteCoreAsync(command, arguments, workingDirectory, captureOutput, suppressErrorLogging, cancellationToken, environmentOverrides);
+    }
+
+    private async Task<CommandResult> ExecuteCoreAsync(
+        string command,
+        string arguments,
+        string? workingDirectory,
+        bool captureOutput,
+        bool suppressErrorLogging,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string?>? environmentOverrides)
     {
         _logger.LogDebug("Executing: {Command} {Arguments}", command, arguments);
 
@@ -53,6 +84,11 @@ public class CommandExecutor
             CreateNoWindow = true
         };
 
+        if (environmentOverrides != null)
+        {
+            ApplyEnvironmentOverrides(startInfo, environmentOverrides);
+        }
+
         using var process = new Process { StartInfo = startInfo };
         
         var outputBuilder = new StringBuilder();
@@ -65,7 +101,10 @@ public class CommandExecutor
                 if (args.Data != null)
                 {
                     outputBuilder.AppendLine(args.Data);
-                    _logger.LogTrace(args.Data);
+                    if (!IsJwtToken(args.Data))
+                    {
+                        _logger.LogTrace(args.Data);
+                    }
                 }
             };
 
@@ -74,7 +113,10 @@ public class CommandExecutor
                 if (args.Data != null)
                 {
                     errorBuilder.AppendLine(args.Data);
-                    _logger.LogTrace(args.Data);
+                    if (!IsJwtToken(args.Data))
+                    {
+                        _logger.LogTrace(args.Data);
+                    }
                 }
             };
         }
@@ -168,30 +210,7 @@ public class CommandExecutor
         // Apply environment variable overrides (remove or set specific variables)
         if (environmentOverrides != null)
         {
-            // First, populate the Environment dictionary with all parent variables
-            // so that Remove() can work (ProcessStartInfo.Environment starts empty)
-            foreach (var envVar in System.Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>())
-            {
-                var key = envVar.Key.ToString()!;
-                var value = envVar.Value?.ToString();
-                if (!startInfo.Environment.ContainsKey(key))
-                    startInfo.Environment[key] = value ?? string.Empty;
-            }
-
-            // Now apply the overrides (case-insensitive for Windows)
-            foreach (var (key, value) in environmentOverrides)
-            {
-                if (value == null)
-                {
-                    // Find the actual key in the dictionary (case-insensitive on Windows)
-                    var actualKey = startInfo.Environment.Keys.FirstOrDefault(k =>
-                        string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
-                    var removed = actualKey != null && startInfo.Environment.Remove(actualKey);
-                    _logger.LogDebug("Environment override: removed {Key} (was present: {WasPresent})", key, removed);
-                }
-                else
-                    startInfo.Environment[key] = value;
-            }
+            ApplyEnvironmentOverrides(startInfo, environmentOverrides);
 
             // Debug: log what we're actually passing to the child
             var debugVars = startInfo.Environment
@@ -288,6 +307,35 @@ public class CommandExecutor
         }
 
         return result;
+    }
+
+    private void ApplyEnvironmentOverrides(
+        ProcessStartInfo startInfo,
+        IReadOnlyDictionary<string, string?> environmentOverrides)
+    {
+        // Populate parent variables first so removals work against the inherited environment.
+        foreach (var envVar in System.Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>())
+        {
+            var key = envVar.Key.ToString()!;
+            var value = envVar.Value?.ToString();
+            if (!startInfo.Environment.ContainsKey(key))
+                startInfo.Environment[key] = value ?? string.Empty;
+        }
+
+        foreach (var (key, value) in environmentOverrides)
+        {
+            if (value == null)
+            {
+                var actualKey = startInfo.Environment.Keys.FirstOrDefault(k =>
+                    string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+                var removed = actualKey != null && startInfo.Environment.Remove(actualKey);
+                _logger.LogDebug("Environment override: removed {Key} (was present: {WasPresent})", key, removed);
+            }
+            else
+            {
+                startInfo.Environment[key] = value;
+            }
+        }
     }
 
     /// <summary>

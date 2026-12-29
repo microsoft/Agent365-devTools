@@ -342,6 +342,33 @@ public class SetupHelpersBootstrapTests : IDisposable
             because: "when Entra lookup succeeds the resolved app ID is returned");
     }
 
+    [Fact]
+    public async Task ResolveBootstrapClientAppIdAsync_WhenDuplicateAppsFound_CatchesAndFallsThroughToPromptInsteadOfCrashing()
+    {
+        _mockGraph.FindApplicationByDisplayNameAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<string?>(new InvalidOperationException(
+                "Multiple applications matched display name 'Agent 365 CLI'. Conflicting IDs: 11111111-1111-1111-1111-111111111111, 22222222-2222-2222-2222-222222222222.")));
+        _mockGraph.IsCurrentUserAdminAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(Cli.Models.RoleCheckResult.DoesNotHaveRole));
+
+        var originalIn = Console.In;
+        try
+        {
+            Console.SetIn(new StringReader("\n"));
+            var result = await SetupHelpers.ResolveBootstrapClientAppIdAsync(
+                "12345678-1234-1234-1234-123456789012", _mockGraph, NullLogger.Instance, CancellationToken.None,
+                preferLocalConfig: false);
+
+            result.Should().BeNull(
+                because: "duplicate custom client apps should fall through cleanly to the manual client-app prompt rather than crashing bootstrap");
+        }
+        finally
+        {
+            Console.SetIn(originalIn);
+        }
+    }
+
     // ── First-party default resolution ────────────────────────────────────────
 
     [Fact]

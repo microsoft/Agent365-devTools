@@ -24,6 +24,9 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Services;
 #pragma warning disable CA2000 // Dispose objects before losing scope
 public class GraphApiServiceIsApplicationOwnerTests
 {
+    // Application object IDs must be valid GUIDs before Graph URL interpolation.
+    private const string ValidAppObjectId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
     private readonly ILogger<GraphApiService> _mockLogger;
     private readonly CommandExecutor _mockExecutor;
 
@@ -51,7 +54,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-789";
 
         // Queue response for checking existing owners (user is an owner)
@@ -83,7 +86,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-789";
 
         // Queue response for checking existing owners (user is NOT an owner)
@@ -115,7 +118,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-789";
 
         // Queue response for checking existing owners (empty list)
@@ -147,7 +150,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
 
         // Queue response for /me request
         var meResponse = new { id = "current-user-999" };
@@ -186,7 +189,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
 
         // Queue response for /me request (failure)
         handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Unauthorized)
@@ -209,7 +212,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-abc-123";
 
         // Queue response for checking existing owners (user ID with different casing)
@@ -240,7 +243,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-789";
 
         // Queue response for checking existing owners (failure)
@@ -271,7 +274,7 @@ public class GraphApiServiceIsApplicationOwnerTests
         var service = new GraphApiService(_mockLogger, _mockExecutor, FakeAuth(), handler, loginHintResolver: () => Task.FromResult<string?>(null));
 
         var tenantId = "tenant-123";
-        var appObjectId = "app-obj-456";
+        var appObjectId = ValidAppObjectId;
         var userObjectId = "user-789";
 
         // Queue response for checking existing owners

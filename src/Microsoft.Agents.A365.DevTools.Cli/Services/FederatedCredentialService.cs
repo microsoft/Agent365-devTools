@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Extensions.Logging;
 
@@ -46,14 +47,20 @@ public class FederatedCredentialService
     {
         try
         {
-            _logger.LogDebug("Retrieving federated credentials for blueprint: {ObjectId}", blueprintObjectId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(blueprintObjectId, out var encodedBlueprintId))
+            {
+                _logger.LogError("Invalid blueprint object ID '{ObjectId}': must be a valid GUID.", blueprintObjectId);
+                return new List<FederatedCredentialInfo>();
+            }
+
+            _logger.LogDebug("Retrieving federated credentials for blueprint: {ObjectId}", encodedBlueprintId);
 
             // Try standard endpoint first
             var primaryDoc = await _graphApiService.GraphGetAsync(
                 tenantId,
-                $"/beta/applications/{blueprintObjectId}/federatedIdentityCredentials",
+                $"/beta/applications/{encodedBlueprintId}/federatedIdentityCredentials",
                 cancellationToken,
-                scopes: [AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope]);
+                scopes: AuthenticationConstants.BlueprintDeleteScopes);
 
             JsonDocument? doc;
             if (primaryDoc != null && primaryDoc.RootElement.TryGetProperty("value", out var valueCheck) && valueCheck.GetArrayLength() > 0)
@@ -67,100 +74,169 @@ public class FederatedCredentialService
                 _logger.LogDebug("Standard endpoint returned no credentials or failed, trying Agent Blueprint fallback endpoint");
                 doc = await _graphApiService.GraphGetAsync(
                     tenantId,
-                    $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{blueprintObjectId}/federatedIdentityCredentials",
+                    $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{encodedBlueprintId}/federatedIdentityCredentials",
                     cancellationToken,
-                    scopes: [AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope]);
+                    scopes: AuthenticationConstants.BlueprintDeleteScopes);
             }
 
             if (doc == null)
             {
-                _logger.LogDebug("No federated credentials found for blueprint: {ObjectId}", blueprintObjectId);
+                _logger.LogDebug("No federated credentials found for blueprint: {ObjectId}", encodedBlueprintId);
                 return new List<FederatedCredentialInfo>();
             }
 
             using (doc)
             {
-                var root = doc.RootElement;
-                if (!root.TryGetProperty("value", out var valueElement))
-                {
-                    return new List<FederatedCredentialInfo>();
-                }
-
-                var credentials = new List<FederatedCredentialInfo>();
-                foreach (var item in valueElement.EnumerateArray())
-                {
-                    try
-                    {
-                        // Use TryGetProperty to handle missing fields gracefully
-                        if (!item.TryGetProperty("id", out var idElement) || string.IsNullOrWhiteSpace(idElement.GetString()))
-                        {
-                            _logger.LogWarning("Skipping federated credential with missing or empty 'id' field");
-                            continue;
-                        }
-
-                        if (!item.TryGetProperty("name", out var nameElement) || string.IsNullOrWhiteSpace(nameElement.GetString()))
-                        {
-                            _logger.LogWarning("Skipping federated credential with missing or empty 'name' field");
-                            continue;
-                        }
-
-                        if (!item.TryGetProperty("issuer", out var issuerElement) || string.IsNullOrWhiteSpace(issuerElement.GetString()))
-                        {
-                            _logger.LogWarning("Skipping federated credential with missing or empty 'issuer' field");
-                            continue;
-                        }
-
-                        if (!item.TryGetProperty("subject", out var subjectElement) || string.IsNullOrWhiteSpace(subjectElement.GetString()))
-                        {
-                            _logger.LogWarning("Skipping federated credential with missing or empty 'subject' field");
-                            continue;
-                        }
-
-                        var id = idElement.GetString();
-                        var name = nameElement.GetString();
-                        var issuer = issuerElement.GetString();
-                        var subject = subjectElement.GetString();
-
-                        var audiences = new List<string>();
-                        if (item.TryGetProperty("audiences", out var audiencesElement))
-                        {
-                            foreach (var audience in audiencesElement.EnumerateArray())
-                            {
-                                var audienceValue = audience.GetString();
-                                if (!string.IsNullOrWhiteSpace(audienceValue))
-                                {
-                                    audiences.Add(audienceValue);
-                                }
-                            }
-                        }
-
-                        credentials.Add(new FederatedCredentialInfo
-                        {
-                            Id = id,
-                            Name = name,
-                            Issuer = issuer,
-                            Subject = subject,
-                            Audiences = audiences
-                        });
-                    }
-                    catch (Exception itemEx)
-                    {
-                        // Log individual credential parsing errors but continue processing remaining credentials
-                        _logger.LogWarning(itemEx, "Failed to parse federated credential entry, skipping");
-                    }
-                }
-
+                var credentials = ParseCredentials(doc.RootElement);
                 _logger.LogDebug("Found {Count} federated credential(s) for blueprint: {ObjectId}",
-                    credentials.Count, blueprintObjectId);
-
+                    credentials.Count, encodedBlueprintId);
                 return credentials;
-            } // end using (doc)
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to retrieve federated credentials for blueprint: {ObjectId}", blueprintObjectId);
             return new List<FederatedCredentialInfo>();
         }
+    }
+
+    private async Task<(bool Succeeded, List<FederatedCredentialInfo> Credentials, bool UsedBlueprintRoute)>
+        TryListFederatedCredentialsForDeletionAsync(
+            string tenantId,
+            string encodedBlueprintId,
+            CancellationToken cancellationToken)
+    {
+        var standardEndpoint = $"/beta/applications/{encodedBlueprintId}/federatedIdentityCredentials";
+        var blueprintEndpoint = $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{encodedBlueprintId}/federatedIdentityCredentials";
+
+        var standardResponse = await _graphApiService.GraphGetWithResponseAsync(
+            tenantId,
+            standardEndpoint,
+            scopes: AuthenticationConstants.BlueprintDeleteScopes,
+            ct: cancellationToken);
+
+        using (var primaryDoc = standardResponse.Json)
+        {
+            if (standardResponse.IsSuccess && primaryDoc is not null)
+            {
+                var primaryCreds = ParseCredentials(primaryDoc.RootElement);
+                if (primaryCreds.Count > 0)
+                {
+                    _logger.LogDebug("Standard endpoint returned {Count} credential(s)", primaryCreds.Count);
+                    return (true, primaryCreds, false);
+                }
+            }
+        }
+
+        // Standard route returned empty, 404/400, or an error (e.g. 403 on standard route where blueprint route may work).
+        var standardHadNonRouteError = !standardResponse.IsSuccess &&
+                                       standardResponse.StatusCode is not (400 or 404);
+
+        _logger.LogDebug(
+            "Standard endpoint returned HTTP {StatusCode} with no credentials; checking Agent Blueprint endpoint",
+            standardResponse.StatusCode);
+
+        var fallbackResponse = await _graphApiService.GraphGetWithResponseAsync(
+            tenantId,
+            blueprintEndpoint,
+            scopes: AuthenticationConstants.BlueprintDeleteScopes,
+            ct: cancellationToken);
+
+        using (var fallbackDoc = fallbackResponse.Json)
+        {
+            if (fallbackResponse.IsSuccess && fallbackDoc is not null)
+            {
+                var fallbackCreds = ParseCredentials(fallbackDoc.RootElement);
+                _logger.LogDebug("Agent Blueprint endpoint returned {Count} credential(s)", fallbackCreds.Count);
+                return (true, fallbackCreds, true);
+            }
+        }
+
+        // Never mask a primary 403/5xx enumeration failure behind a fallback 404.
+        if (standardHadNonRouteError || fallbackResponse.StatusCode != 404)
+        {
+            var failingStatus = fallbackResponse.StatusCode != 404
+                ? fallbackResponse.StatusCode
+                : standardResponse.StatusCode;
+            _logger.LogError(
+                "Failed to enumerate federated credentials for blueprint {ObjectId} (standard HTTP {StandardCode}, blueprint HTTP {BlueprintCode}).",
+                encodedBlueprintId, standardResponse.StatusCode, fallbackResponse.StatusCode);
+            if (failingStatus == 403)
+            {
+                _logger.LogWarning("Ensure the signed-in account owns the blueprint or has AgentIdentityBlueprint.ReadWrite.All.");
+            }
+            return (false, new List<FederatedCredentialInfo>(), true);
+        }
+
+        // Both routes confirmed empty/not found (200 empty or 404).
+        return (true, new List<FederatedCredentialInfo>(), true);
+    }
+
+    private List<FederatedCredentialInfo> ParseCredentials(JsonElement root)
+    {
+        var credentials = new List<FederatedCredentialInfo>();
+        if (!root.TryGetProperty("value", out var valueElement) || valueElement.ValueKind != JsonValueKind.Array)
+        {
+            return credentials;
+        }
+
+        foreach (var item in valueElement.EnumerateArray())
+        {
+            try
+            {
+                if (!item.TryGetProperty("id", out var idElement) || string.IsNullOrWhiteSpace(idElement.GetString()))
+                {
+                    _logger.LogWarning("Skipping federated credential with missing or empty 'id' field");
+                    continue;
+                }
+
+                if (!item.TryGetProperty("name", out var nameElement) || string.IsNullOrWhiteSpace(nameElement.GetString()))
+                {
+                    _logger.LogWarning("Skipping federated credential with missing or empty 'name' field");
+                    continue;
+                }
+
+                if (!item.TryGetProperty("issuer", out var issuerElement) || string.IsNullOrWhiteSpace(issuerElement.GetString()))
+                {
+                    _logger.LogWarning("Skipping federated credential with missing or empty 'issuer' field");
+                    continue;
+                }
+
+                if (!item.TryGetProperty("subject", out var subjectElement) || string.IsNullOrWhiteSpace(subjectElement.GetString()))
+                {
+                    _logger.LogWarning("Skipping federated credential with missing or empty 'subject' field");
+                    continue;
+                }
+
+                var audiences = new List<string>();
+                if (item.TryGetProperty("audiences", out var audiencesElement) && audiencesElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var audience in audiencesElement.EnumerateArray())
+                    {
+                        var audienceValue = audience.GetString();
+                        if (!string.IsNullOrWhiteSpace(audienceValue))
+                        {
+                            audiences.Add(audienceValue);
+                        }
+                    }
+                }
+
+                credentials.Add(new FederatedCredentialInfo
+                {
+                    Id = idElement.GetString(),
+                    Name = nameElement.GetString(),
+                    Issuer = issuerElement.GetString(),
+                    Subject = subjectElement.GetString(),
+                    Audiences = audiences
+                });
+            }
+            catch (Exception itemEx)
+            {
+                _logger.LogWarning(itemEx, "Failed to parse federated credential entry, skipping");
+            }
+        }
+
+        return credentials;
     }
 
     /// <summary>
@@ -240,8 +316,18 @@ public class FederatedCredentialService
     {
         try
         {
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(blueprintObjectId, out var encodedBlueprintId))
+            {
+                _logger.LogError("Invalid blueprint object ID '{ObjectId}': must be a valid GUID.", blueprintObjectId);
+                return new FederatedCredentialCreateResult
+                {
+                    Success = false,
+                    ErrorMessage = "Blueprint object ID must be a valid GUID."
+                };
+            }
+
             _logger.LogDebug("Creating federated credential: {Name} for blueprint: {ObjectId}", 
-                name, blueprintObjectId);
+                name, encodedBlueprintId);
 
             var payload = new
             {
@@ -254,8 +340,8 @@ public class FederatedCredentialService
             // Try both standard and Agent Blueprint-specific endpoints
             var endpoints = new[]
             {
-                $"/beta/applications/{blueprintObjectId}/federatedIdentityCredentials",
-                $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{blueprintObjectId}/federatedIdentityCredentials"
+                $"/beta/applications/{encodedBlueprintId}/federatedIdentityCredentials",
+                $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{encodedBlueprintId}/federatedIdentityCredentials"
             };
 
             foreach (var endpoint in endpoints)
@@ -390,53 +476,84 @@ public class FederatedCredentialService
     /// <param name="credentialId">The federated credential ID to delete</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>True if deleted successfully or not found, false otherwise</returns>
-    public async Task<bool> DeleteFederatedCredentialAsync(
+    public Task<bool> DeleteFederatedCredentialAsync(
         string tenantId,
         string blueprintObjectId,
         string credentialId,
         CancellationToken cancellationToken = default)
+        => DeleteFederatedCredentialAsync(tenantId, blueprintObjectId, credentialId, preferBlueprintRoute: true, cancellationToken);
+
+    internal async Task<bool> DeleteFederatedCredentialAsync(
+        string tenantId,
+        string blueprintObjectId,
+        string credentialId,
+        bool preferBlueprintRoute,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            _logger.LogDebug("Deleting federated credential: {CredentialId} from blueprint: {ObjectId}", 
-                credentialId, blueprintObjectId);
-
-            var ficScope = AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope;
-
-            // Try the standard endpoint first
-            var endpoint = $"/beta/applications/{blueprintObjectId}/federatedIdentityCredentials/{credentialId}";
-
-            var success = await _graphApiService.GraphDeleteAsync(
-                tenantId,
-                endpoint,
-                cancellationToken,
-                treatNotFoundAsSuccess: true,
-                scopes: [ficScope]);
-
-            if (success)
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(blueprintObjectId, out var encodedBlueprintId))
             {
-                _logger.LogDebug("Successfully deleted federated credential using standard endpoint: {CredentialId}", credentialId);
+                _logger.LogError("Invalid blueprint object ID '{ObjectId}': must be a valid GUID.", blueprintObjectId);
+                return false;
+            }
+
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(credentialId, out var encodedCredentialId))
+            {
+                _logger.LogError("Invalid federated credential ID '{CredentialId}': must be a valid GUID.", credentialId);
+                return false;
+            }
+
+            _logger.LogDebug("Deleting federated credential: {CredentialId} from blueprint: {ObjectId}",
+                encodedCredentialId, encodedBlueprintId);
+
+            var blueprintEndpoint = $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{encodedBlueprintId}/federatedIdentityCredentials/{encodedCredentialId}";
+            var standardEndpoint = $"/beta/applications/{encodedBlueprintId}/federatedIdentityCredentials/{encodedCredentialId}";
+            var primaryEndpoint = preferBlueprintRoute ? blueprintEndpoint : standardEndpoint;
+            var fallbackEndpoint = preferBlueprintRoute ? standardEndpoint : blueprintEndpoint;
+
+            // Only try the alternate route on 404/400 (route mismatch); never let an alternate 404 mask a 403/5xx failure.
+            var primaryResponse = await _graphApiService.GraphDeleteWithResponseAsync(
+                tenantId,
+                primaryEndpoint,
+                cancellationToken,
+                scopes: AuthenticationConstants.BlueprintDeleteScopes);
+
+            if (primaryResponse.IsSuccess)
+            {
+                _logger.LogDebug("Successfully deleted federated credential using primary endpoint: {CredentialId}", encodedCredentialId);
                 return true;
             }
 
-            // Try fallback endpoint for agent blueprint
-            _logger.LogDebug("Standard endpoint failed, trying fallback endpoint for agent blueprint");
-            endpoint = $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{blueprintObjectId}/federatedIdentityCredentials/{credentialId}";
-
-            success = await _graphApiService.GraphDeleteAsync(
-                tenantId,
-                endpoint,
-                cancellationToken,
-                treatNotFoundAsSuccess: true,
-                scopes: [ficScope]);
-
-            if (success)
+            if (primaryResponse.StatusCode is 400 or 404)
             {
-                _logger.LogDebug("Successfully deleted federated credential using fallback endpoint: {CredentialId}", credentialId);
-                return true;
+                _logger.LogDebug(
+                    "Primary endpoint returned HTTP {StatusCode}; trying alternate endpoint for federated credential deletion",
+                    primaryResponse.StatusCode);
+
+                var fallbackResponse = await _graphApiService.GraphDeleteWithResponseAsync(
+                    tenantId,
+                    fallbackEndpoint,
+                    cancellationToken,
+                    scopes: AuthenticationConstants.BlueprintDeleteScopes);
+
+                if (fallbackResponse.IsSuccess || fallbackResponse.StatusCode == 404)
+                {
+                    _logger.LogDebug("Successfully deleted (or confirmed absent) federated credential using alternate endpoint: {CredentialId}", encodedCredentialId);
+                    return true;
+                }
+
+                _logger.LogWarning(
+                    "Failed to delete federated credential {CredentialId} on alternate endpoint (HTTP {StatusCode}).",
+                    encodedCredentialId, fallbackResponse.StatusCode);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Failed to delete federated credential {CredentialId} on primary endpoint (HTTP {StatusCode}); not falling back to alternate route.",
+                    encodedCredentialId, primaryResponse.StatusCode);
             }
 
-            _logger.LogWarning("Failed to delete federated credential using both endpoints: {CredentialId}", credentialId);
             _logger.LogWarning("Federated credential deletion failed. This typically means the signed-in user is not the owner of the blueprint application.");
             _logger.LogWarning("If you own the blueprint, re-run 'a365 cleanup'. Otherwise, remove it manually via Entra portal > App registrations > (blueprint app) > Certificates and secrets > Federated credentials.");
             return false;
@@ -462,10 +579,22 @@ public class FederatedCredentialService
     {
         try
         {
-            _logger.LogInformation("Retrieving federated credentials for deletion from blueprint: {ObjectId}", blueprintObjectId);
-            
-            var credentials = await GetFederatedCredentialsAsync(tenantId, blueprintObjectId, cancellationToken);
-            
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(blueprintObjectId, out var encodedBlueprintId))
+            {
+                _logger.LogError("Invalid blueprint object ID '{ObjectId}': must be a valid GUID.", blueprintObjectId);
+                return false;
+            }
+
+            _logger.LogInformation("Retrieving federated credentials for deletion from blueprint: {ObjectId}", encodedBlueprintId);
+
+            var (enumerated, credentials, usedBlueprintRoute) = await TryListFederatedCredentialsForDeletionAsync(
+                tenantId, encodedBlueprintId, cancellationToken);
+
+            if (!enumerated)
+            {
+                return false;
+            }
+
             if (credentials.Count == 0)
             {
                 _logger.LogInformation("No federated credentials found to delete");
@@ -473,7 +602,7 @@ public class FederatedCredentialService
             }
 
             _logger.LogInformation("Found {Count} federated credential(s) to delete", credentials.Count);
-            
+
             bool allSuccess = true;
             foreach (var credential in credentials)
             {
@@ -484,11 +613,12 @@ public class FederatedCredentialService
                 }
 
                 _logger.LogInformation("Deleting federated credential: {Name}", credential.Name ?? credential.Id);
-                
+
                 var deleted = await DeleteFederatedCredentialAsync(
                     tenantId,
-                    blueprintObjectId,
+                    encodedBlueprintId,
                     credential.Id,
+                    preferBlueprintRoute: usedBlueprintRoute,
                     cancellationToken);
 
                 if (deleted)

@@ -63,8 +63,15 @@ public class CleanupCommandTests
         // a real "az account show" process during test setup.
         // Pass a TestHttpMessageHandler (returns 404 when queue empty) instead of null to avoid
         // real HTTPS calls to graph.microsoft.com — the handler returns immediately, no network needed.
+        var mockAuthService = Substitute.For<IAuthenticationService>();
+        mockAuthService.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("test-token"));
+
         var mockGraphLogger = Substitute.For<ILogger<GraphApiService>>();
-        _graphApiService = new GraphApiService(mockGraphLogger, _mockExecutor, Substitute.For<IAuthenticationService>(), new TestHttpMessageHandler(), _mockTokenProvider,
+        _graphApiService = new GraphApiService(mockGraphLogger, _mockExecutor, mockAuthService, new TestHttpMessageHandler(), _mockTokenProvider,
             loginHintResolver: () => Task.FromResult<string?>(null));
         
         // Create AgentBlueprintService wrapping GraphApiService
@@ -476,8 +483,11 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert -- command succeeds overall
-        result.Should().Be(0);
+        // Assert -- blueprint deletion warns and continues, but failed child user deletion
+        // leaves an orphaned resource and must return exit code 1 (Rule 4).
+        // Requirement change: previously asserted exit 0; updated so failed child deletions fail CI/scripts.
+        result.Should().Be(1,
+            because: "failed child agentic user deletion leaves an orphaned resource in Entra ID and must return a non-zero exit code");
 
         // Blueprint is still deleted despite the instance failure
         await spyService.Received(1).DeleteAgentBlueprintAsync(
@@ -534,8 +544,9 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        result.Should().Be(0);
+        // Assert - Rule 4 requires non-zero exit code when mandatory blueprint deletion fails.
+        result.Should().Be(1,
+            because: "mandatory blueprint deletion failed and the blueprint still exists in Entra ID");
 
         await spyService.Received(1).DeleteAgentUserAsync(
             config.TenantId, "user-id-1", Arg.Any<CancellationToken>());
@@ -567,9 +578,10 @@ public class CleanupCommandTests
     {
         return new Agent365Config
         {
-            TenantId = "test-tenant-id",
+            TenantId = "12345678-1234-1234-1234-123456789012",
             MessagingEndpoint = "https://test-bot.example.com/api/messages",
-            AgentBlueprintId = "test-blueprint-id",
+            // Locally read blueprint/agent IDs must be valid GUIDs before Graph deletion.
+            AgentBlueprintId = "11111111-2222-3333-4444-555555555555",
             AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
             AgenticUserId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42",
             AgentDescription = "test-agent-description"
@@ -762,12 +774,12 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithEndpointOnlyAndNoBlueprintId_ShouldLogError()
     {
-        // Arrange
+        // Arrange - locally read IDs must be valid GUIDs so this test exercises missing blueprint ID.
         var config = new Agent365Config
         {
-            TenantId = "test-tenant-id",
-            AgenticAppId = "test-identity-id",
-            AgenticUserId = "test-user-id",
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgenticUserId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42",
             AgentDescription = "test-agent-description"
             // No AgentBlueprintId set
         };
@@ -779,8 +791,9 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        Assert.Equal(0, result); // Command completes but doesn't delete anything
+        // Assert - Requirement change: previously asserted exit 0; Rule 4 requires non-zero exit on configuration error.
+        result.Should().Be(1,
+            because: "missing blueprint ID prevents --endpoint-only from deleting anything and must return exit code 1");
 
         // Verify no deletion operations were called (because blueprint ID is missing)
         await _mockBackendConfigurator.DidNotReceive().ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
@@ -842,13 +855,13 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithEndpointOnlyAndWhitespaceBlueprint_ShouldLogError()
     {
-        // Arrange
+        // Arrange - locally read IDs must be valid GUIDs so this test exercises whitespace blueprint ID.
         var config = new Agent365Config
         {
-            TenantId = "test-tenant-id",
+            TenantId = "12345678-1234-1234-1234-123456789012",
             AgentBlueprintId = "   ", // Whitespace-only blueprint ID
-            AgenticAppId = "test-identity-id",
-            AgenticUserId = "test-user-id",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgenticUserId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42",
             AgentDescription = "test-agent-description"
         };
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
@@ -859,8 +872,9 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        Assert.Equal(0, result);
+        // Assert - Requirement change: previously asserted exit 0; Rule 4 requires non-zero exit on invalid/missing blueprint ID.
+        result.Should().Be(1,
+            because: "whitespace-only blueprint ID is invalid for --endpoint-only and must return exit code 1");
 
         // Verify no deletion operations were called since blueprint ID is invalid
         await _mockBackendConfigurator.DidNotReceive().ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
@@ -952,16 +966,17 @@ public class CleanupCommandTests
     [Fact]
     public async Task ExecuteAllCleanup_WhenAgenticAppIdEmpty_DeletesLinkedSpDiscoveredFromEntra()
     {
-        // Arrange
+        // Arrange - blueprint/SP IDs must be valid GUIDs.
         var config = new Agent365Config
         {
-            TenantId = "test-tenant-id",
-            AgentBlueprintId = "test-blueprint-id",
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintId = "11111111-2222-3333-4444-555555555555",
             AgenticAppId = null  // Not in config — Entra discovery path must pick it up
         };
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
 
-        var linkedInstance = new AgentInstanceInfo { IdentitySpId = "sp-entra-id", DisplayName = "Entra SP" };
+        const string entraSpId = "aaaa1111-2222-3333-4444-555555555555";
+        var linkedInstance = new AgentInstanceInfo { IdentitySpId = entraSpId, DisplayName = "Entra SP" };
         var stubbedBlueprintService = CreateStubbedBlueprintService(
             instances: new List<AgentInstanceInfo> { linkedInstance },
             deleteIdentityResult: true,
@@ -981,7 +996,7 @@ public class CleanupCommandTests
         // Requirement: when AgenticAppId is absent from config, the Entra-discovery path must locate
         // and delete linked identity SPs — previously they were silently skipped.
         await stubbedBlueprintService.Received(1).DeleteAgentIdentityAsync(
-            config.TenantId, "sp-entra-id", Arg.Any<CancellationToken>());
+            config.TenantId, entraSpId, Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -992,17 +1007,18 @@ public class CleanupCommandTests
     [Fact]
     public async Task ExecuteAllCleanup_WhenSpInBothConfigAndEntra_DeletesIdentityOnlyOnce()
     {
-        // Arrange
+        // Arrange - blueprint/SP IDs must be valid GUIDs.
+        const string configSpId = "bbbb1111-2222-3333-4444-555555555555";
         var config = new Agent365Config
         {
-            TenantId = "test-tenant-id",
-            AgentBlueprintId = "test-blueprint-id",
-            AgenticAppId = "sp-config-id"  // Same ID as Entra result below
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintId = "11111111-2222-3333-4444-555555555555",
+            AgenticAppId = configSpId  // Same ID as Entra result below
         };
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
 
         // Entra returns the same SP that is already in config — dedup must prevent double-delete.
-        var linkedInstance = new AgentInstanceInfo { IdentitySpId = "sp-config-id", DisplayName = "Config SP" };
+        var linkedInstance = new AgentInstanceInfo { IdentitySpId = configSpId, DisplayName = "Config SP" };
         var stubbedBlueprintService = CreateStubbedBlueprintService(
             instances: new List<AgentInstanceInfo> { linkedInstance },
             deleteIdentityResult: true,
@@ -1022,7 +1038,7 @@ public class CleanupCommandTests
         // Requirement: deletedIdentityIds dedup must prevent double-deletes when the same SP appears
         // in both config.AgenticAppId and GetAgentInstancesForBlueprintAsync results.
         await stubbedBlueprintService.Received(1).DeleteAgentIdentityAsync(
-            config.TenantId, "sp-config-id", Arg.Any<CancellationToken>());
+            config.TenantId, configSpId, Arg.Any<CancellationToken>());
     }
 
     /// <summary>
@@ -1032,11 +1048,11 @@ public class CleanupCommandTests
     [Fact]
     public async Task ExecuteAllCleanup_WhenEntraQueryThrows_CleanupContinuesNonfatally()
     {
-        // Arrange
+        // Arrange - blueprint ID must be a valid GUID.
         var config = new Agent365Config
         {
-            TenantId = "test-tenant-id",
-            AgentBlueprintId = "test-blueprint-id",
+            TenantId = "12345678-1234-1234-1234-123456789012",
+            AgentBlueprintId = "11111111-2222-3333-4444-555555555555",
             AgenticAppId = null
         };
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
@@ -1107,5 +1123,393 @@ public class CleanupCommandTests
         {
             Console.SetIn(originalIn);
         }
+    }
+
+    // -- --agent-name validation, uniqueness, ownership, and local ID guards --
+
+    [Theory]
+    [InlineData("cleanup", "")]
+    [InlineData("cleanup", "   ")]
+    [InlineData("cleanup", "agent\r\nname")]
+    [InlineData("cleanup", "agent\0name")]
+    [InlineData("cleanup blueprint", "agent\tname")]
+    [InlineData("cleanup instance", "   ")]
+    [InlineData("cleanup azure", "")]
+    public async Task CleanupCommands_WithInvalidOrBlankAgentName_ReturnExitCode1(string subcommand, string badAgentName)
+    {
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, _agentBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService, resolver);
+
+        var argv = subcommand.Split(' ').Concat(["--agent-name", badAgentName]).ToArray();
+        var exitCode = await command.InvokeAsync(argv);
+
+        exitCode.Should().Be(1,
+            because: "empty, whitespace, or control-character --agent-name values must be rejected with exit code 1");
+        await resolver.DidNotReceiveWithAnyArgs().ResolveAsync(default, default, default!, default, default);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cleanup_WithAgentName_WhenOwnershipIsNull_FailsClosedWithExitCode1(bool passYesFlag)
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.IsApplicationOwnerByAppIdAsync(tenantId, blueprintId, Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(Task.FromResult<bool?>(null));
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph, resolver);
+
+        var argv = passYesFlag
+            ? new[] { "cleanup", "--agent-name", "Target", "--yes" }
+            : new[] { "cleanup", "--agent-name", "Target" };
+        var exitCode = await command.InvokeAsync(argv);
+
+        exitCode.Should().Be(1,
+            because: "indeterminate (null) ownership checks must fail closed even when --yes is passed unless --skip-ownership-check is explicitly specified");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Cleanup_WithAgentName_WhenBlueprintObjectIdPresent_PassesExactOwnershipScopesToIsApplicationOwnerAsync()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintAppId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintAppId,
+            AgentBlueprintObjectId = blueprintObjectId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        string[]? capturedScopes = null;
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.IsApplicationOwnerAsync(
+                tenantId,
+                blueprintObjectId,
+                userObjectId: null,
+                Arg.Any<CancellationToken>(),
+                Arg.Do<IEnumerable<string>?>(s => capturedScopes = s?.ToArray()))
+            .Returns(Task.FromResult<bool?>(false));
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph, resolver);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--agent-name", "Target", "--yes"]);
+
+        exitCode.Should().Be(1);
+        capturedScopes.Should().Equal(
+            [Cli.Constants.AuthenticationConstants.ApplicationReadAllScope, Cli.Constants.AuthenticationConstants.UserReadScope],
+            because: "the object-ID ownership branch must explicitly request Application.Read.All and User.Read instead of falling back to User.Read only");
+    }
+
+    [Fact]
+    public async Task CleanupInstance_WithAgentName_EnforcesOwnershipCheckAndSupportsSkipFlag()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        const string identitySpId = "37fc1c47-5eda-46ca-93b2-76baba49e605";
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintId,
+            AgenticAppId = identitySpId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.IsApplicationOwnerByAppIdAsync(tenantId, blueprintId, Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(Task.FromResult<bool?>(null));
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph, resolver);
+
+        var blockedExit = await command.InvokeAsync(["cleanup", "instance", "--agent-name", "Target", "--yes"]);
+        blockedExit.Should().Be(1,
+            because: "cleanup instance --agent-name must also verify blueprint ownership and fail closed on null");
+        await spyBlueprintService.DidNotReceive().DeleteAgentIdentityAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+
+        var allowedExit = await command.InvokeAsync(["cleanup", "instance", "--agent-name", "Target", "--yes", "--skip-ownership-check"]);
+        allowedExit.Should().Be(0,
+            because: "--skip-ownership-check allows tenant admins to run cleanup instance --agent-name");
+        await spyBlueprintService.Received(1).DeleteAgentIdentityAsync(
+            tenantId, identitySpId, Arg.Any<CancellationToken>());
+        await _mockExecutor.DidNotReceive().ExecuteAsync(
+            "az", Arg.Is<string>(a => a.Contains("ad app delete")),
+            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task CleanupInstance_WhenIdentityDeleteFails_ReturnsExitCode1()
+    {
+        var config = CreateValidConfig();
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+        var spyBlueprintService = CreateStubbedBlueprintService(deleteIdentityResult: false, deleteUserResult: true);
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "instance", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "Rule 4 requires non-zero exit code when instance identity deletion fails");
+    }
+
+    [Fact]
+    public async Task CleanupInstance_DeletesAgenticUserBeforeAgentIdentity()
+    {
+        var config = CreateValidConfig();
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+        var callOrder = new List<string>();
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        spyBlueprintService.DeleteAgentUserAsync(config.TenantId, config.AgenticUserId!, Arg.Any<CancellationToken>())
+            .Returns(_ => { callOrder.Add("user"); return Task.FromResult(true); });
+        spyBlueprintService.DeleteAgentIdentityAsync(config.TenantId, config.AgenticAppId!, Arg.Any<CancellationToken>())
+            .Returns(_ => { callOrder.Add("identity"); return Task.FromResult(true); });
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "instance", "--yes"]);
+
+        exitCode.Should().Be(0);
+        callOrder.Should().Equal(["user", "identity"],
+            because: "deleting the agentic user before the agent identity prevents orphaning the user");
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenAgentInstanceDeleteFails_PreservesFailedInstanceIdInSavedStateAndExits1()
+    {
+        const string instanceId = "aaaaaaaa-1111-2222-3333-444444444444";
+        const string objectId = "99999999-8888-7777-6666-555555555555";
+        var config = CreateValidConfig();
+        config.AgentInstanceId = instanceId;
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.DeleteAgentInstanceAsync(config.TenantId, instanceId, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(false));
+        mockGraph.ResolveApplicationObjectIdByAppIdWithStatusAsync(config.TenantId, config.AgentBlueprintId!, Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.Found, objectId, StatusCode: 200));
+
+        var spyBlueprintService = CreateStubbedBlueprintService(deleteBlueprintResult: true);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        // Requirement change: previously asserted exit 0; Rule 4 requires exit code 1 when any child deletion fails.
+        exitCode.Should().Be(1,
+            because: "failed child AgentInstanceId deletion must exit non-zero so operators and scripts detect incomplete cleanup");
+        config.AgentInstanceId.Should().Be(instanceId,
+            because: "an AgentInstanceId whose Graph deletion failed must not be wiped from local config");
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(503)]
+    public async Task CleanupBlueprint_WhenObjectIdLookupFails_ReturnsExitCode1WithoutDeletingOrWipingConfig(int statusCode)
+    {
+        var config = CreateValidConfig();
+        var originalBlueprintId = config.AgentBlueprintId!;
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.ResolveApplicationObjectIdByAppIdWithStatusAsync(config.TenantId, originalBlueprintId, Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed,
+                StatusCode: statusCode,
+                ErrorMessage: $"HTTP {statusCode}"));
+
+        var spyBlueprintService = CreateStubbedBlueprintService(deleteBlueprintResult: true);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "HTTP 403/503 during directory object-ID resolution must fail closed instead of substituting appId into /applications/{id}");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        config.AgentBlueprintId.Should().Be(originalBlueprintId,
+            because: "local blueprint configuration must be preserved when object-ID resolution fails");
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_UsesBlueprintObjectId_NotAppId_WhenObjectIdIsKnown()
+    {
+        const string objectId = "99999999-8888-7777-6666-555555555555";
+        var config = CreateValidConfig();
+        config.AgentBlueprintObjectId = objectId;
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var spyBlueprintService = CreateStubbedBlueprintService(deleteBlueprintResult: true);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        exitCode.Should().Be(0);
+        await spyBlueprintService.Received(1).DeleteAgentBlueprintAsync(
+            config.TenantId, objectId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Cleanup_WithAgentName_WhenCallerIsNotOwner_AbortsWithExitCode1WithoutDeleting()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.IsApplicationOwnerByAppIdAsync(tenantId, blueprintId, Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(Task.FromResult<bool?>(false));
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph, resolver);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "--agent-name", "Target", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "--agent-name deletion must abort when Microsoft Graph confirms the caller is not an owner");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WithAgentName_WhenCallerIsNotOwner_AbortsWithExitCode1WithoutDeleting()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintDisplayName = "Target Blueprint",
+            AgentBlueprintId = blueprintId
+        };
+
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        resolver.ResolveAsync("Target", Arg.Any<string?>(), Arg.Any<FileInfo>(), isCleanupMode: true, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Agent365Config?>(config));
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.IsApplicationOwnerByAppIdAsync(tenantId, blueprintId, Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
+            .Returns(Task.FromResult<bool?>(false));
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph, resolver);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--agent-name", "Target", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "cleanup blueprint --agent-name must abort before querying or deleting when the caller is not an owner");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WithNonGuidBlueprintIdInConfig_AbortsWithExitCode1WithoutDeleting()
+    {
+        var config = CreateValidConfig();
+        config.AgentBlueprintId = "../malicious-id";
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var spyBlueprintService = CreateStubbedBlueprintService();
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        exitCode.Should().Be(1,
+            because: "all locally read IDs must be validated as GUIDs before Graph deletion");
+        await spyBlueprintService.DidNotReceive().DeleteAgentBlueprintAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 }

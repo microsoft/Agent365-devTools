@@ -1,10 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
+using System.Net.Http;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.Services;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -13,13 +17,13 @@ using Xunit;
 namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Commands;
 
 /// <summary>
-/// Tests for <see cref="AzRestS2SRunner"/> — the <c>az rest</c>-based replacement for
-/// <c>PowerShellS2SRunner</c>. Mocks <see cref="CommandExecutor"/> so we can assert the
-/// exact az invocations and verify idempotency (existing (resourceId, appRoleId)
-/// assignment on the blueprint SP → no fresh POST).
+/// Tests for <see cref="AzRestS2SRunner"/>.
+/// Graph HTTP calls execute in-process with the exact validated Bearer token acquired
+/// from the tenant-bound Azure CLI session rather than shelling out to <c>az rest</c>.
 /// </summary>
 public class AzRestS2SRunnerTests
 {
+    private const string TenantId = "00000000-0000-0000-0000-000000000099";
     private const string BlueprintSpId = "11111111-1111-1111-1111-111111111111";
     private const string ResourceSpId = "22222222-2222-2222-2222-222222222222";
     private const string OtelWriteRoleId = "44444444-4444-4444-4444-444444444444";
@@ -37,7 +41,8 @@ public class AzRestS2SRunnerTests
             blueprintSpObjectId: "not-a-guid",
             specs: new[] { ObsSpec() },
             _logger,
-            ct: default);
+            ct: default,
+            expectedTenantId: TenantId);
 
         attempted.Should().BeFalse(because: "the GUID guard must reject invalid input before any az invocation");
         succeeded.Should().BeFalse();
@@ -48,7 +53,6 @@ public class AzRestS2SRunnerTests
     [Fact]
     public async Task NoS2SSpecs_ReturnsNotAttempted()
     {
-        // Spec carries only delegated scopes; the S2S runner has no work to do.
         var specs = new[]
         {
             new ResourcePermissionSpec(ObsAppId, "Observability API",
@@ -58,7 +62,7 @@ public class AzRestS2SRunnerTests
         };
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, specs, _logger, ct: default);
+            _executor, BlueprintSpId, specs, _logger, ct: default, expectedTenantId: TenantId);
 
         attempted.Should().BeFalse(because: "no specs with AppRoleScopes means there's nothing for the S2S runner to assign");
         succeeded.Should().BeFalse();
@@ -78,9 +82,9 @@ public class AzRestS2SRunnerTests
         };
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, specs, _logger, ct: default);
+            _executor, BlueprintSpId, specs, _logger, ct: default, expectedTenantId: TenantId);
 
-        attempted.Should().BeFalse(because: "role values are interpolated into the resource SP lookup filter and the request body; the allowlist must reject anything outside [A-Za-z0-9._-]");
+        attempted.Should().BeFalse(because: "role values must pass the [A-Za-z0-9._-] allowlist before any token or Graph call");
         succeeded.Should().BeFalse();
         await _executor.DidNotReceive().ExecuteAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
@@ -99,7 +103,7 @@ public class AzRestS2SRunnerTests
         };
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, specs, _logger, ct: default);
+            _executor, BlueprintSpId, specs, _logger, ct: default, expectedTenantId: TenantId);
 
         attempted.Should().BeFalse(because: "ResourceAppId reaches the OData $filter and must pass the GUID allowlist before any az invocation");
         succeeded.Should().BeFalse();
@@ -110,116 +114,160 @@ public class AzRestS2SRunnerTests
     [Fact]
     public async Task ExistingAssignmentsGetFails_ReturnsAttemptedAndFailed()
     {
-        // The very first GET (existing assignments on the blueprint SP) errors out.
-        // We cannot reason about idempotency without it, so the runner must short-circuit
-        // with Attempted=true so the orchestrator's Action Required path surfaces the failure.
-        StubExistingAssignmentsGet(failure: true);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("Forbidden") });
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeFalse(because: "the initial GET drives every per-role idempotency decision; if it fails we cannot safely proceed");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task ResourceSpNotFoundInTenant_ReturnsAttemptedAndFailed()
     {
-        // GET existing assignments → empty (fine).
-        // GET resource SP → empty value array.
-        StubExistingAssignmentsGet(emptyValue: true);
-        StubResourceSpWithAppRolesLookup(returnsEmpty: true);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeFalse(because: "no resource SP means we cannot resolve the appRoleId, and we must not attempt to POST against a non-existent resource");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task ExistingAssignmentAlreadyPresent_NoPostIssued()
     {
-        // The blueprint SP already has (ResourceSpId, OtelWriteRoleId) assigned.
-        // Runner must skip the POST and report success.
-        StubExistingAssignmentsGet(existingResourceId: ResourceSpId, existingAppRoleId: OtelWriteRoleId);
-        StubResourceSpWithAppRolesLookup(returnsEmpty: false);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"resourceId\":\"{ResourceSpId}\",\"appRoleId\":\"{OtelWriteRoleId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse(ResourceSpWithRoleJson(publishRole: true)));
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeTrue(because: "the requested role is already assigned — re-issuing the POST would return 4xx and waste a round-trip");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        succeeded.Should().BeTrue(because: "the requested role is already assigned - re-issuing POST would return 4xx");
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task NoExistingAssignment_PostedWithRoleBody()
     {
-        // Blueprint SP has no existing assignments. Runner POSTs the new appRoleAssignment.
-        StubExistingAssignmentsGet(emptyValue: true);
-        StubResourceSpWithAppRolesLookup(returnsEmpty: false);
-
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method POST") && s.Contains($"/servicePrincipals/{BlueprintSpId}/appRoleAssignments")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0 }));
+        var jwt = StubValidAzSession(audience: "https://graph.example");
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(JsonResponse(ResourceSpWithRoleJson(publishRole: true)));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Created));
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
             _executor, BlueprintSpId, new[] { ObsSpec() }, _logger,
-            ct: default, graphBaseUrl: "https://graph.example");
+            ct: default, graphBaseUrl: "https://graph.example", expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue();
-        await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("https://graph.example/v1.0")
-                && s.Contains("--method POST") && s.Contains($"/servicePrincipals/{BlueprintSpId}/appRoleAssignments")),
+        sentRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Post &&
+            r.RequestUri!.ToString() == $"https://graph.example/v1.0/servicePrincipals/{BlueprintSpId}/appRoleAssignments" &&
+            r.Headers.Authorization!.Parameter == jwt,
+            because: "the Graph POST must be bound directly to the validated token and normalized Graph host");
+        await _executor.DidNotReceive().ExecuteAsync(
+            "az", Arg.Is<string>(s => s.StartsWith("rest ", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task RoleNotPublishedOnResource_ReturnsFailureForThatSpec()
     {
-        // Resource SP exists but does not publish the requested role value.
-        StubExistingAssignmentsGet(emptyValue: true);
-        StubResourceSpWithAppRolesLookup(returnsEmpty: false, publishRole: false);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(JsonResponse(ResourceSpWithRoleJson(publishRole: false)));
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeFalse(because: "if the resource SP doesn't publish the requested role we cannot assign it; this is the operator's misconfiguration, not a runner failure mode we can recover from");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        succeeded.Should().BeFalse(because: "if the resource SP doesn't publish the requested role we cannot assign it");
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task AzPostExitsNonZero_OverallFails()
     {
-        // POST returns exit 1. Runner reports failure so the orchestrator's Action Required
-        // path surfaces the recovery URL.
-        StubExistingAssignmentsGet(emptyValue: true);
-        StubResourceSpWithAppRolesLookup(returnsEmpty: false);
-
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method POST")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "Insufficient privileges to complete the operation." }));
+        StubValidAzSession();
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(JsonResponse(ResourceSpWithRoleJson(publishRole: true)));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent("Insufficient privileges to complete the operation.")
+        });
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeFalse(because: "az exited non-zero — the assignment was not created, so we must surface a failure so the orchestrator's Action Required path takes over");
+        succeeded.Should().BeFalse(because: "HTTP 403 means the assignment was not created, so the orchestrator's Action Required path must take over");
+    }
+
+    [Fact]
+    public async Task ExistingAssignmentsGetTimesOutOrThrows_ReturnsAttemptedAndFailed()
+    {
+        StubValidAzSession();
+        using var handler = new TimeoutHttpMessageHandler();
+
+        var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
+
+        attempted.Should().BeTrue();
+        succeeded.Should().BeFalse(
+            because: "a timeout or exception during the initial S2S GET must return (true, false) so manual-steps fallback still runs");
+    }
+
+    private sealed class TimeoutHttpMessageHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => throw new TaskCanceledException("Simulated Graph timeout");
+    }
+
+    [Fact]
+    public async Task ExpiredFallbackToken_AbortsBeforeIssuingAnyGraphRequest()
+    {
+        StubAzAccount(TenantId);
+        var expiredJwt = TestJwtHelper.CreateJwt(
+            tid: TenantId,
+            aud: GraphApiConstants.BaseUrl,
+            exp: DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds());
+        StubAzToken(expiredJwt);
+        var sent = false;
+        using var handler = new CapturingHttpMessageHandler(_ => sent = true);
+
+        var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
+
+        attempted.Should().BeTrue();
+        succeeded.Should().BeFalse(because: "an expired fallback JWT must be rejected before issuing any Graph S2S grant call");
+        sent.Should().BeFalse();
     }
 
     [Fact]
@@ -240,8 +288,6 @@ public class AzRestS2SRunnerTests
     [Fact]
     public void TryExtractFirstSpIdAndAppRoles_RoleLookupIsCaseInsensitive()
     {
-        // App role values are spelled with mixed case in Entra ("Agent365.Observability.OtelWrite"),
-        // but our spec strings should resolve regardless of case differences from the SP record.
         var json =
             "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[" +
                 "{\"id\":\"" + OtelWriteRoleId + "\",\"value\":\"agent365.observability.otelwrite\"}" +
@@ -270,17 +316,11 @@ public class AzRestS2SRunnerTests
     [Fact]
     public void TryExtractFirstSpIdAndAppRoles_SpWithNoAppRoles_ReturnsIdAndEmptyMap()
     {
-        // A resource SP that exists but has not published any app roles. SP id is still returned
-        // so the caller can log a precise "role not published" message rather than a generic miss.
         var json = "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[]}]}";
         var (spId, roles) = AzRestS2SRunner.TryExtractFirstSpIdAndAppRoles(json);
         spId.Should().Be(ResourceSpId);
         roles.Should().BeEmpty();
     }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Test scaffolding
-    // ─────────────────────────────────────────────────────────────────────────
 
     private static ResourcePermissionSpec ObsSpec() =>
         new(ObsAppId,
@@ -289,66 +329,41 @@ public class AzRestS2SRunnerTests
             SetInheritable: false,
             AppRoleScopes: new[] { OtelWriteRole });
 
-    /// <summary>
-    /// Stubs the very first GET — <c>/servicePrincipals/{blueprintSpId}/appRoleAssignments</c>.
-    /// Pass <paramref name="failure"/>=true to simulate a non-zero exit; pass
-    /// <paramref name="emptyValue"/>=true for an empty value array; otherwise the response
-    /// contains exactly one assignment with <paramref name="existingResourceId"/> and
-    /// <paramref name="existingAppRoleId"/>.
-    /// </summary>
-    private void StubExistingAssignmentsGet(
-        bool failure = false,
-        bool emptyValue = false,
-        string? existingResourceId = null,
-        string? existingAppRoleId = null)
-    {
-        CommandResult result;
-        if (failure)
-        {
-            result = new CommandResult { ExitCode = 1, StandardError = "Forbidden" };
-        }
-        else if (emptyValue)
-        {
-            result = new CommandResult { ExitCode = 0, StandardOutput = "{\"value\":[]}" };
-        }
-        else
-        {
-            var json = "{\"value\":[{\"resourceId\":\"" + existingResourceId + "\",\"appRoleId\":\"" + existingAppRoleId + "\"}]}";
-            result = new CommandResult { ExitCode = 0, StandardOutput = json };
-        }
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json) };
 
-        _executor
-            .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains($"/servicePrincipals/{BlueprintSpId}/appRoleAssignments") && s.Contains("--method GET")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(result));
+    private static string ResourceSpWithRoleJson(bool publishRole) =>
+        publishRole
+            ? "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[{\"id\":\"" + OtelWriteRoleId + "\",\"value\":\"" + OtelWriteRole + "\"}]}]}"
+            : "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[]}]}";
+
+    private string StubValidAzSession(string audience = GraphApiConstants.BaseUrl)
+    {
+        var jwt = TestJwtHelper.CreateValidGraphJwt(TenantId, audience);
+        StubAzAccount(TenantId);
+        StubAzToken(jwt);
+        return jwt;
     }
 
-    /// <summary>
-    /// Stubs the per-spec resource SP lookup — <c>/servicePrincipals?$filter=appId eq '...'&amp;$select=id,appRoles</c>.
-    /// When <paramref name="publishRole"/> is true (default) the response includes the OtelWrite role;
-    /// false simulates a misconfigured resource that hasn't published the requested role.
-    /// </summary>
-    private void StubResourceSpWithAppRolesLookup(bool returnsEmpty, bool publishRole = true)
+    private void StubAzAccount(string tenantId)
     {
-        string json;
-        if (returnsEmpty)
-        {
-            json = "{\"value\":[]}";
-        }
-        else if (publishRole)
-        {
-            json = "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[{\"id\":\"" + OtelWriteRoleId + "\",\"value\":\"" + OtelWriteRole + "\"}]}]}";
-        }
-        else
-        {
-            json = "{\"value\":[{\"id\":\"" + ResourceSpId + "\",\"appRoles\":[]}]}";
-        }
-
         _executor
             .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains("/servicePrincipals?") && s.Contains($"appId eq '{ObsAppId}'") && s.Contains("$select=id,appRoles")),
+                Arg.Is<string>(s => s.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
                 Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = json }));
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = $"{{\"tenantId\":\"{tenantId}\",\"user\":{{\"name\":\"admin@contoso.com\"}}}}"
+            }));
+    }
+
+    private void StubAzToken(string jwt)
+    {
+        _executor
+            .ExecuteAsync("az",
+                Arg.Is<string>(s => s.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = jwt }));
     }
 }

@@ -1,10 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
+using System.Net.Http;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.Services;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -13,13 +17,13 @@ using Xunit;
 namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Commands;
 
 /// <summary>
-/// Tests for <see cref="AzRestConsentRunner"/> — the <c>az rest</c>-based replacement for
-/// the deprecated <c>PowerShellConsentRunner</c>. Mocks <see cref="CommandExecutor"/> so we
-/// can assert the exact az invocations (URL, method, headers) and verify idempotency
-/// (existing AllPrincipals grant with the requested scopes already merged → no PATCH/POST).
+/// Tests for <see cref="AzRestConsentRunner"/>.
+/// After validating the active az tenant and JWT tid/aud/exp via <see cref="CommandExecutor"/>,
+/// Graph HTTP calls execute in-process with that exact validated Bearer token (no az rest TOCTOU replay).
 /// </summary>
 public class AzRestConsentRunnerTests
 {
+    private const string TenantId = "00000000-0000-0000-0000-000000000099";
     private const string BlueprintSpId = "11111111-1111-1111-1111-111111111111";
     private const string ResourceSpId = "22222222-2222-2222-2222-222222222222";
     private const string ExistingGrantId = "33333333-3333-3333-3333-333333333333";
@@ -36,7 +40,8 @@ public class AzRestConsentRunnerTests
             blueprintSpObjectId: "not-a-guid",
             specs: new[] { ObsSpec() },
             _logger,
-            ct: default);
+            ct: default,
+            expectedTenantId: TenantId);
 
         attempted.Should().BeFalse(because: "the GUID guard must reject invalid input before any az invocation");
         succeeded.Should().BeFalse();
@@ -47,7 +52,6 @@ public class AzRestConsentRunnerTests
     [Fact]
     public async Task NoDelegatedSpecs_ReturnsNotAttempted()
     {
-        // Spec carries only S2S roles; the consent runner has no work to do.
         var specs = new[]
         {
             new ResourcePermissionSpec(ObsAppId, "Observability API",
@@ -57,7 +61,7 @@ public class AzRestConsentRunnerTests
         };
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, specs, _logger, ct: default);
+            _executor, BlueprintSpId, specs, _logger, ct: default, expectedTenantId: TenantId);
 
         attempted.Should().BeFalse(because: "no delegated specs means there's nothing for the consent runner to grant");
         succeeded.Should().BeFalse();
@@ -74,9 +78,9 @@ public class AzRestConsentRunnerTests
         };
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, specs, _logger, ct: default);
+            _executor, BlueprintSpId, specs, _logger, ct: default, expectedTenantId: TenantId);
 
-        attempted.Should().BeFalse(because: "scope values are interpolated into the OData filter and request body; the allowlist must reject anything outside [A-Za-z0-9._-]");
+        attempted.Should().BeFalse(because: "scope values must pass the [A-Za-z0-9._-] allowlist before any token or Graph call");
         succeeded.Should().BeFalse();
         await _executor.DidNotReceive().ExecuteAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
@@ -85,109 +89,107 @@ public class AzRestConsentRunnerTests
     [Fact]
     public async Task ResourceSpNotFoundInTenant_ReturnsAttemptedAndFailed()
     {
-        // GET resource SP → empty value array. No write should be attempted.
-        StubResourceSpLookup(returnsEmpty: true);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeFalse(because: "no resource SP means we cannot anchor the oauth2PermissionGrant; the operator must provision the SP first");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST") || s.Contains("--method PATCH")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post || r.Method == HttpMethod.Patch);
     }
 
     [Fact]
     public async Task ExistingGrantAlreadyHasRequestedScopes_NoWriteIssued()
     {
-        // GET resource SP → found. GET existing grant → already has the requested scope.
-        // Runner must not PATCH (idempotent) and must report success.
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(existingScope: ConfigConstants.ObservabilityApiOtelWriteScope);
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ExistingGrantId}\",\"scope\":\"{ConfigConstants.ObservabilityApiOtelWriteScope}\"}}]}}"));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeTrue(because: "existing grant already covers the requested scope set — re-issuing the PATCH would be a no-op and waste a round-trip");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST") || s.Contains("--method PATCH")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        succeeded.Should().BeTrue(because: "existing grant already covers the requested scope set - re-issuing PATCH would be a no-op");
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post || r.Method == HttpMethod.Patch);
     }
 
     [Fact]
     public async Task ExistingGrantWithSubsetOfScopes_PatchedWithMergedScopeSet()
     {
-        // Existing grant covers a different scope. The runner must PATCH with the union.
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(existingScope: "SomeOtherScope");
-
-        // PATCH succeeds.
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method PATCH") && s.Contains($"oauth2PermissionGrants/{ExistingGrantId}")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0 }));
+        var jwt = StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ExistingGrantId}\",\"scope\":\"SomeOtherScope\"}}]}}"));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue();
-        // PATCH on the existing grant id, not a fresh POST.
-        await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method PATCH") && s.Contains($"oauth2PermissionGrants/{ExistingGrantId}")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Patch &&
+            r.RequestUri!.AbsolutePath.EndsWith($"/oauth2PermissionGrants/{ExistingGrantId}", StringComparison.Ordinal) &&
+            r.Headers.Authorization!.Parameter == jwt,
+            because: "fallback PATCH must send the exact validated Bearer token in-process");
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task NoExistingGrant_PostedWithNewGrantBody()
     {
-        // GET existing grant returns an empty value array → fresh POST.
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(empty: true);
-
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method POST") && s.Contains("/oauth2PermissionGrants")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0 }));
+        var jwt = StubValidAzSession(audience: "https://graph.example");
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Created));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
             _executor, BlueprintSpId, new[] { ObsSpec() }, _logger,
-            ct: default, graphBaseUrl: "https://graph.example");
+            ct: default, graphBaseUrl: "https://graph.example", expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue();
-        await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("https://graph.example/v1.0/oauth2PermissionGrants")
-                && s.Contains("--method POST") && !s.Contains($"/{ExistingGrantId}")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Post &&
+            r.RequestUri!.ToString() == "https://graph.example/v1.0/oauth2PermissionGrants" &&
+            r.Headers.Authorization!.Parameter == jwt,
+            because: "fallback POST must bind directly to the validated token and normalized sovereign Graph host");
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Patch);
         await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method PATCH")),
+            "az", Arg.Is<string>(s => s.StartsWith("rest ", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task AzPostExitsNonZero_OverallFails()
     {
-        // POST returns exit 1 with stderr. Runner reports failure and the caller's existing
-        // Action Required path surfaces the recovery URL.
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(empty: true);
-
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method POST")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "Insufficient privileges to complete the operation." }));
+        StubValidAzSession();
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse("{\"value\":[]}"));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent("Insufficient privileges to complete the operation.")
+        });
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeFalse(because: "az exited non-zero — the grant was not created, so we must surface a failure so the orchestrator's Action Required path takes over");
+        succeeded.Should().BeFalse(because: "HTTP 403 means the grant was not created, so the orchestrator's Action Required path must take over");
     }
 
     [Fact]
@@ -195,7 +197,7 @@ public class AzRestConsentRunnerTests
     {
         var json = "{\"value\":[{\"id\":\"" + ResourceSpId + "\"},{\"id\":\"another\"}]}";
         AzRestConsentRunner.TryExtractFirstId(json).Should().Be(ResourceSpId,
-            because: "the runner only needs the first match; az's $filter=appId eq '...' query is uniquely keyed");
+            because: "the runner only needs the first match; the $filter=appId eq '...' query is uniquely keyed");
     }
 
     [Theory]
@@ -230,59 +232,105 @@ public class AzRestConsentRunnerTests
     [Fact]
     public async Task NonGuidResourceSpId_DoesNotQueryGrants()
     {
-        StubResourceSpLookup(returnsEmpty: false, resourceSpId: "not-a-guid");
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse("{\"value\":[{\"id\":\"not-a-guid\"}]}"));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
-        succeeded.Should().BeFalse(because: "a resource SP id from Graph that is not a GUID must not be placed on the az command line");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("oauth2PermissionGrants")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        succeeded.Should().BeFalse(because: "a resource SP id from Graph that is not a GUID must not be interpolated into downstream queries");
+        sentRequests.Should().NotContain(r => r.RequestUri!.ToString().Contains("oauth2PermissionGrants"));
     }
 
     [Fact]
     public async Task UnsafeExistingGrantId_DoesNotPatch()
     {
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(existingScope: "SomeOtherScope", grantId: "abc\" & other & \"");
+        StubValidAzSession();
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse("{\"value\":[{\"id\":\"abc\\\" & other & \\\"\",\"scope\":\"SomeOtherScope\"}]}"));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeFalse(because: "a grant id outside [A-Za-z0-9._-] must not be placed in the PATCH URL");
-        await _executor.DidNotReceive().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method PATCH") || s.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().NotContain(r => r.Method == HttpMethod.Patch || r.Method == HttpMethod.Post);
     }
 
     [Fact]
     public async Task Base64UrlExistingGrantId_IsPatched()
     {
-        // Real oauth2PermissionGrant ids are base64url and contain '-' and '_'.
+        StubValidAzSession();
         const string grantId = "R2gA-_xZ8k6abc_DEF-123";
-        StubResourceSpLookup(returnsEmpty: false);
-        StubExistingGrantLookup(existingScope: "SomeOtherScope", grantId: grantId);
-        _executor
-            .ExecuteAsync("az", Arg.Is<string>(s => s.Contains("--method PATCH")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0 }));
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{ResourceSpId}\"}}]}}"));
+        handler.QueueResponse(JsonResponse($"{{\"value\":[{{\"id\":\"{grantId}\",\"scope\":\"SomeOtherScope\"}}]}}"));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default);
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue(because: "base64url grant ids are valid and existing grants must still be updated");
-        await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("--method PATCH") && s.Contains($"oauth2PermissionGrants/{grantId}")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        sentRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Patch &&
+            r.RequestUri!.AbsolutePath.EndsWith($"/oauth2PermissionGrants/{grantId}", StringComparison.Ordinal));
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Test scaffolding
-    // ─────────────────────────────────────────────────────────────────────────
+    [Fact]
+    public async Task MissingExpectedTenantId_ReturnsNotAttempted_WithoutRunningAz()
+    {
+        var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default, expectedTenantId: null);
+
+        attempted.Should().BeFalse(because: "fallback calls must be bound to an explicit valid tenant ID");
+        succeeded.Should().BeFalse();
+        await _executor.DidNotReceive().ExecuteAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ActiveAzTenantMismatch_AbortsBeforeIssuingAnyGraphRequest()
+    {
+        const string wrongTenantId = "99999999-9999-9999-9999-999999999999";
+        StubAzAccount(wrongTenantId);
+        var sent = false;
+        using var handler = new CapturingHttpMessageHandler(_ => sent = true);
+
+        var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
+
+        attempted.Should().BeTrue();
+        succeeded.Should().BeFalse(because: "fallback grants must be blocked when the active az CLI tenant differs from the setup tenant");
+        sent.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TokenWithWrongAudience_AbortsBeforeIssuingAnyGraphRequest()
+    {
+        StubAzAccount(TenantId);
+        StubAzToken(TestJwtHelper.CreateValidGraphJwt(TenantId, audience: "https://management.azure.com"));
+        var sent = false;
+        using var handler = new CapturingHttpMessageHandler(_ => sent = true);
+
+        var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
+            _executor, BlueprintSpId, new[] { ObsSpec() }, _logger, ct: default,
+            expectedTenantId: TenantId, httpMessageHandler: handler);
+
+        attempted.Should().BeTrue();
+        succeeded.Should().BeFalse(because: "a token whose aud claim does not match Microsoft Graph must be rejected before issuing Graph calls");
+        sent.Should().BeFalse();
+    }
 
     private static ResourcePermissionSpec ObsSpec() =>
         new(ObsAppId,
@@ -290,33 +338,36 @@ public class AzRestConsentRunnerTests
             new[] { ConfigConstants.ObservabilityApiOtelWriteScope },
             SetInheritable: false);
 
-    private void StubResourceSpLookup(bool returnsEmpty, string resourceSpId = ResourceSpId)
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json) };
+
+    private string StubValidAzSession(string audience = GraphApiConstants.BaseUrl)
     {
-        var json = returnsEmpty
-            ? "{\"value\":[]}"
-            : $"{{\"value\":[{{\"id\":\"{resourceSpId}\"}}]}}";
-        _executor
-            .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains("/servicePrincipals?") && s.Contains($"appId eq '{ObsAppId}'")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = json }));
+        var jwt = TestJwtHelper.CreateValidGraphJwt(TenantId, audience);
+        StubAzAccount(TenantId);
+        StubAzToken(jwt);
+        return jwt;
     }
 
-    private void StubExistingGrantLookup(string? existingScope = null, bool empty = false, string grantId = ExistingGrantId)
+    private void StubAzAccount(string tenantId)
     {
-        string json;
-        if (empty)
-        {
-            json = "{\"value\":[]}";
-        }
-        else
-        {
-            json = "{\"value\":[{\"id\":\"" + grantId.Replace("\"", "\\\"") + "\",\"scope\":\"" + (existingScope ?? string.Empty) + "\"}]}";
-        }
         _executor
             .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains("oauth2PermissionGrants?") && s.Contains($"clientId eq '{BlueprintSpId}'")),
+                Arg.Is<string>(s => s.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
                 Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = json }));
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = $"{{\"tenantId\":\"{tenantId}\",\"user\":{{\"name\":\"admin@contoso.com\"}}}}"
+            }));
+    }
+
+    private void StubAzToken(string jwt)
+    {
+        _executor
+            .ExecuteAsync("az",
+                Arg.Is<string>(s => s.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = jwt }));
     }
 }

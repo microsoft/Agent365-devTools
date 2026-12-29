@@ -1699,6 +1699,413 @@ public class GraphApiServiceTests
             because: "OData requires single quotes in string literals to be escaped by doubling: ' → ''");
     }
 
+    [Fact]
+    public async Task FindApplicationByDisplayNameAsync_UrlEncodesQueryDelimitersInFilter()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        using var handler = new CapturingHttpMessageHandler(req => capturedRequest = req);
+        var service = CreateServiceWithHandler(handler);
+
+        await service.FindApplicationByDisplayNameAsync("tenant-id", "Agent & Co #1");
+
+        capturedRequest.Should().NotBeNull();
+        var rawQuery = capturedRequest!.RequestUri!.Query;
+        rawQuery.Should().NotContain("$top=1",
+            because: "all matching applications must be enumerated to detect duplicate display names rather than silently taking the first");
+        rawQuery.Should().Contain("%26",
+            because: "'&' inside displayName must be URL-encoded so it cannot inject extra Graph query parameters");
+        rawQuery.Should().Contain("%23",
+            because: "'#' inside displayName must be URL-encoded so it cannot truncate the Graph query string");
+    }
+
+    [Fact]
+    public async Task FindApplicationByDisplayNameAsync_WhenMultipleApplicationsMatch_ThrowsListingConflictingIds()
+    {
+        const string appId1 = "11111111-1111-1111-1111-111111111111";
+        const string appId2 = "22222222-2222-2222-2222-222222222222";
+        using var handler = new TestHttpMessageHandler();
+        var service = CreateServiceWithHandler(handler);
+
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""
+            {
+              "value": [
+                { "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "appId": "{{appId1}}" },
+                { "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "appId": "{{appId2}}" }
+              ]
+            }
+            """)
+        });
+
+        var act = () => service.FindApplicationByDisplayNameAsync("tenant-id", "Dup Blueprint");
+
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage($"*{appId1}*{appId2}*",
+                because: "lookup must never blindly select the first match when multiple applications share a display name");
+    }
+
+    [Fact]
+    public async Task DeleteAgentRegistrationAsync_AcceptsTenantPrefixedOpaqueId_AndRequestsExplicitMinimalScope()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string regId = "T_AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        IEnumerable<string>? capturedScopes = null;
+        HttpRequestMessage? capturedRequest = null;
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                tenantId,
+                Arg.Do<IEnumerable<string>>(s => capturedScopes = s.ToArray()),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>())
+            .Returns("scoped-token");
+
+        using var handler = new CapturingHttpMessageHandler(req => capturedRequest = req);
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            FakeAuth(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+
+        var deleted = await service.DeleteAgentRegistrationAsync(tenantId, regId);
+
+        deleted.Should().BeTrue();
+        capturedScopes.Should().Equal([AuthenticationConstants.AgentRegistrationReadWriteAllScope],
+            because: "DeleteAgentRegistrationAsync must request only AgentRegistration.ReadWrite.All instead of .default");
+        capturedRequest!.RequestUri!.AbsolutePath.Should().EndWith($"/beta/copilot/agentRegistrations/{regId}",
+            because: "opaque tenant-prefixed registration IDs (T_<guid>) must be preserved verbatim and URL-encoded");
+    }
+
+    [Theory]
+    [InlineData("../other")]
+    [InlineData("T_11111111-1111-1111-1111-111111111111?foo=bar")]
+    [InlineData("T_11111111 with space")]
+    public async Task GraphDeleteAndLookupHelpers_RejectUnsafeIds_WithoutSendingHttpRequests(string invalidId)
+    {
+        var requestSent = false;
+        using var handler = new CapturingHttpMessageHandler(_ => requestSent = true);
+        var service = CreateServiceWithTokenProvider(handler);
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+
+        (await service.DeleteAgentRegistrationAsync(tenantId, invalidId)).Should().BeFalse(
+            because: "path, query, and whitespace characters in registrationId must be rejected before Graph DELETE");
+        (await service.AgentRegistrationExistsAsync(tenantId, invalidId)).Should().BeNull(
+            because: "AgentRegistrationExistsAsync must enforce the same opaque registration ID allowlist as DeleteAgentRegistrationAsync");
+        (await service.DeleteAgentInstanceAsync(tenantId, invalidId)).Should().BeFalse(
+            because: "instanceId must be validated as a GUID before Graph DELETE");
+        (await service.DeleteEntraAppAsync(tenantId, invalidId)).Should().BeFalse(
+            because: "applicationObjectId must be validated as a GUID before Graph DELETE");
+        requestSent.Should().BeFalse(
+            because: "malformed IDs must never produce outbound Graph HTTP requests");
+    }
+
+    [Fact]
+    public async Task RegisterAgentInstanceAsyncV2_AndExists_RequestExplicitAgentRegistrationScope_NeverDefault()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string regId = "T_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        var capturedScopeCalls = new List<string[]>();
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                tenantId,
+                Arg.Do<IEnumerable<string>>(s => capturedScopeCalls.Add(s.ToArray())),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>())
+            .Returns("scoped-token");
+
+        using var handler = new TestHttpMessageHandler();
+        // 1. GET /v1.0/me for RegisterAgentInstanceAsyncV2
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"id":"99999999-9999-9999-9999-999999999999"}""")
+        });
+        // 2. POST /beta/copilot/agentRegistrations
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new StringContent($$"""{"id":"{{regId}}"}""")
+        });
+        // 3. GET /beta/copilot/agentRegistrations/{regId}
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""{"id":"{{regId}}"}""")
+        });
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            FakeAuth(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null))
+        {
+            CustomClientAppId = "f54280f4-395e-4ea8-9e48-bf2d4952aa14"
+        };
+
+        var (createdId, _) = await service.RegisterAgentInstanceAsyncV2(
+            tenantId,
+            "Test Agent",
+            "desc",
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            null);
+        var exists = await service.AgentRegistrationExistsAsync(tenantId, regId);
+
+        createdId.Should().Be(regId);
+        exists.Should().BeTrue();
+        capturedScopeCalls.Should().NotContain(call => call.Any(s => s.Contains(".default", StringComparison.OrdinalIgnoreCase)),
+            because: "agent registration Graph calls must request explicit minimal scopes rather than .default");
+        capturedScopeCalls.Count(call => call.SequenceEqual([AuthenticationConstants.AgentRegistrationReadWriteAllScope])).Should().Be(2,
+            because: "both RegisterAgentInstanceAsyncV2 POST and AgentRegistrationExistsAsync GET must explicitly request AgentRegistration.ReadWrite.All");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(AuthenticationConstants.WellKnownClientAppId)]
+    public async Task DeleteEntraAppAsync_AlwaysUsesExplicitAmbientAuth_EvenWhenCustomClientAppIdConfigured(string? customClientAppId)
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string appObjectId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        var authService = FakeAuth();
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            authService,
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null))
+        {
+            CustomClientAppId = customClientAppId
+        };
+
+        var deleted = await service.DeleteEntraAppAsync(tenantId, appObjectId);
+
+        deleted.Should().BeTrue();
+        await tokenProvider.DidNotReceive().GetMgGraphAccessTokenAsync(
+            Arg.Any<string>(),
+            Arg.Any<IEnumerable<string>>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<string?>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<string?>());
+        await authService.Received(1).GetAccessTokenAsync(
+            Arg.Any<string>(),
+            tenantId,
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<IEnumerable<string>?>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<string?>());
+    }
+
+    [Fact]
+    public async Task FindApplicationByDisplayNameWithDetailsAsync_WhenCustomClientAppIdIsNull_UsesAmbientAuthDuringDiscovery()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string objectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string appId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        var authService = FakeAuth();
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""{"value":[{"id":"{{objectId}}","appId":"{{appId}}"}]}""")
+        });
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            authService,
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+
+        var result = await service.FindApplicationByDisplayNameWithDetailsAsync(tenantId, "Agent 365 CLI");
+
+        result.IsSuccess.Should().BeTrue();
+        result.Match.Should().NotBeNull();
+        result.Match!.AppId.Should().Be(appId);
+        result.Match.ObjectId.Should().Be(objectId);
+        await tokenProvider.DidNotReceive().GetMgGraphAccessTokenAsync(
+            Arg.Any<string>(),
+            Arg.Any<IEnumerable<string>>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<string?>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<string?>());
+        await authService.Received(1).GetAccessTokenAsync(
+            Arg.Any<string>(),
+            tenantId,
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<IEnumerable<string>?>(),
+            Arg.Any<bool>(),
+            Arg.Any<string?>(),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<string?>());
+    }
+
+    [Fact]
+    public async Task ResolveApplicationObjectIdByAppIdWithStatusAsync_GuardsScopesOnCustomClientAppId_AndDistinguishesOutcomes()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string appIdAmbient = "11111111-1111-1111-1111-111111111111";
+        const string appIdCustom = "22222222-2222-2222-2222-222222222222";
+        const string appIdNotFound = "33333333-3333-3333-3333-333333333333";
+        const string appIdForbidden = "44444444-4444-4444-4444-444444444444";
+        const string appIdUnavailable = "55555555-5555-5555-5555-555555555555";
+        const string objectId1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string objectId2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        IEnumerable<string>? capturedScopes = null;
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                tenantId,
+                Arg.Do<IEnumerable<string>>(s => capturedScopes = s.ToArray()),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>())
+            .Returns("scoped-token");
+        var authService = FakeAuth();
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($$"""{"value":[{"id":"{{objectId1}}"}]}""") });
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($$"""{"value":[{"id":"{{objectId2}}"}]}""") });
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"value":[]}""") });
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"Authorization_RequestDenied"}}""") });
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("""{"error":{"code":"Service_Unavailable"}}""") });
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            authService,
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null),
+            retryHelper: new RetryHelper(NullLogger.Instance, maxRetries: 1, baseDelaySeconds: 0));
+
+        // 1. CustomClientAppId == null -> ambient auth, no tokenProvider call.
+        var ambientFound = await service.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appIdAmbient);
+        ambientFound.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.Found);
+        ambientFound.ObjectId.Should().Be(objectId1);
+        capturedScopes.Should().BeNull(
+            because: "initial discovery with null CustomClientAppId must retain ambient auth rather than invoking the token provider");
+
+        // 2. CustomClientAppId != null -> requests Application.Read.All.
+        service.CustomClientAppId = AuthenticationConstants.WellKnownClientAppId;
+        var customFound = await service.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appIdCustom);
+        customFound.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.Found);
+        customFound.ObjectId.Should().Be(objectId2);
+        capturedScopes.Should().Equal([AuthenticationConstants.ApplicationReadAllScope],
+            because: "when CustomClientAppId is configured, object-ID lookup must explicitly request Application.Read.All");
+
+        // 3. Empty collection -> NotFound.
+        var notFound = await service.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appIdNotFound);
+        notFound.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.NotFound);
+
+        // 4. HTTP 403 and HTTP 503 -> LookupFailed (never collapsed to NotFound).
+        var forbidden = await service.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appIdForbidden);
+        forbidden.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed);
+        forbidden.StatusCode.Should().Be(403);
+
+        var unavailable = await service.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appIdUnavailable);
+        unavailable.Status.Should().Be(GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed);
+        unavailable.StatusCode.Should().Be(503);
+    }
+
+    [Fact]
+    public async Task FindApplicationByDisplayNameWithDetailsAsync_PreservesObjectIdRequestsApplicationReadAllAndDistinguishesHttpErrors()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string objectId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string appId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        IEnumerable<string>? capturedScopes = null;
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                tenantId,
+                Arg.Do<IEnumerable<string>>(s => capturedScopes = s.ToArray()),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<string?>())
+            .Returns("app-read-token");
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""{"value":[{"id":"{{objectId}}","appId":"{{appId}}"}]}""")
+        });
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent("""{"error":{"code":"Authorization_RequestDenied"}}""")
+        });
+
+        var service = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            FakeAuth(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null))
+        {
+            CustomClientAppId = AuthenticationConstants.WellKnownClientAppId
+        };
+
+        var found = await service.FindApplicationByDisplayNameWithDetailsAsync(tenantId, "My Blueprint");
+        found.IsSuccess.Should().BeTrue();
+        found.Match.Should().NotBeNull();
+        found.Match!.AppId.Should().Be(appId);
+        found.Match.ObjectId.Should().Be(objectId,
+            because: "blueprint deletion and FIC routes require directory object ID (id), not appId");
+        service.TryGetCachedApplicationObjectId(tenantId, appId, out var cachedOid).Should().BeTrue();
+        cachedOid.Should().Be(objectId);
+        capturedScopes.Should().Equal([AuthenticationConstants.ApplicationReadAllScope],
+            because: "display-name lookup must request Application.Read.All instead of falling back to User.Read");
+
+        var errorResult = await service.FindApplicationByDisplayNameWithDetailsAsync(tenantId, "My Blueprint");
+        errorResult.IsSuccess.Should().BeFalse(
+            because: "HTTP 403 must be distinguished from a successful empty search result");
+        errorResult.StatusCode.Should().Be(403);
+    }
+
     private static GraphApiService CreateServiceWithHandler(HttpMessageHandler handler)
     {
         var logger = Substitute.For<ILogger<GraphApiService>>();
