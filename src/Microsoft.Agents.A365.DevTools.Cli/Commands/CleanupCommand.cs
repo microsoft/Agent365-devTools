@@ -395,7 +395,7 @@ public class CleanupCommand
                     logger.LogInformation("Blueprint already deleted; retrying remaining child resource(s):");
                 }
 
-                if (!hasBlueprintId && !string.IsNullOrWhiteSpace(config.AgenticUserId))
+                if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
                 {
                     logger.LogInformation("");
                     logger.LogInformation("Will also delete Agent User: {UserId}", config.AgenticUserId);
@@ -439,23 +439,26 @@ public class CleanupCommand
                 }
 
                 var userDeleteSucceeded = true;
-                var deletedConfigUserFromInstances = false;
+                var deletedConfiguredUserId = string.Empty;
+                var deletedConfiguredIdentityId = string.Empty;
                 var identityDeleteSucceeded = true;
                 var registrationDeleteSucceeded = true;
                 var instanceDeleteSucceeded = true;
 
-                // On retry after blueprint deletion, remove any retained agentic user before the identity SP.
-                if (!hasBlueprintId && !string.IsNullOrWhiteSpace(config.AgenticUserId))
+                // Delete configured agentic user before the identity SP on both initial runs and retries.
+                if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
                 {
-                    logger.LogInformation("Deleting retained agentic user {UserId}...", config.AgenticUserId);
+                    var configuredUserId = config.AgenticUserId;
+                    logger.LogInformation("Deleting agentic user {UserId}...", configuredUserId);
                     var userDeleted = await agentBlueprintService.DeleteAgentUserAsync(
                         config.TenantId,
-                        config.AgenticUserId,
+                        configuredUserId,
                         ct);
 
                     if (userDeleted)
                     {
                         logger.LogInformation("Agentic user deleted");
+                        deletedConfiguredUserId = configuredUserId;
                         config.AgenticUserId = string.Empty;
                         if (canSaveLocalState)
                             await configService.SaveStateAsync(config);
@@ -463,20 +466,22 @@ public class CleanupCommand
                     else
                     {
                         userDeleteSucceeded = false;
-                        logger.LogWarning("Failed to delete agentic user {UserId} -- will continue with cleanup", config.AgenticUserId);
+                        logger.LogWarning("Failed to delete agentic user {UserId} -- will continue with cleanup", configuredUserId);
                     }
                 }
 
                 if (!string.IsNullOrWhiteSpace(config.AgenticAppId))
                 {
-                    logger.LogInformation("Deleting agent identity service principal {SpId}...", config.AgenticAppId);
+                    var configuredIdentityId = config.AgenticAppId;
+                    logger.LogInformation("Deleting agent identity service principal {SpId}...", configuredIdentityId);
                     var identityDeleted = await agentBlueprintService.DeleteAgentIdentityAsync(
                         config.TenantId,
-                        config.AgenticAppId);
+                        configuredIdentityId);
 
                     if (identityDeleted)
                     {
                         logger.LogInformation("Agent identity service principal deleted");
+                        deletedConfiguredIdentityId = configuredIdentityId;
                         config.AgenticAppId = string.Empty;
                         if (canSaveLocalState)
                             await configService.SaveStateAsync(config);
@@ -557,8 +562,9 @@ public class CleanupCommand
 
                 foreach (var instance in instances)
                 {
-                    // Delete agentic user before identity SP
-                    if (!string.IsNullOrWhiteSpace(instance.AgentUserId))
+                    // Delete agentic user before identity SP (skip if already deleted as the configured user above).
+                    if (!string.IsNullOrWhiteSpace(instance.AgentUserId) &&
+                        !string.Equals(instance.AgentUserId, deletedConfiguredUserId, StringComparison.OrdinalIgnoreCase))
                     {
                         logger.LogInformation("Deleting agentic user {UserId} for instance {DisplayName}...",
                             instance.AgentUserId, instance.DisplayName ?? instance.IdentitySpId);
@@ -575,22 +581,19 @@ public class CleanupCommand
                             {
                                 userDeleteSucceeded = false;
                             }
-                            else if (string.IsNullOrWhiteSpace(config.AgenticUserId) &&
-                                     CommandArgumentGuard.TryCanonicalizeGuid(instance.AgentUserId, out var failedUserGuid))
-                            {
-                                config.AgenticUserId = failedUserGuid;
-                                userDeleteSucceeded = false;
-                            }
                         }
                         else
                         {
                             logger.LogInformation("Agentic user deleted");
-                            if (string.Equals(config.AgenticUserId, instance.AgentUserId, StringComparison.OrdinalIgnoreCase))
-                                deletedConfigUserFromInstances = true;
                         }
                     }
 
-                    // Delete identity SP
+                    // Delete identity SP (skip if already deleted as the configured identity above).
+                    if (string.Equals(instance.IdentitySpId, deletedConfiguredIdentityId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
                     logger.LogInformation("Deleting agent identity SP {SpId} for instance {DisplayName}...",
                         instance.IdentitySpId, instance.DisplayName ?? instance.IdentitySpId);
 
@@ -602,12 +605,6 @@ public class CleanupCommand
                     {
                         logger.LogWarning("Failed to delete agent identity SP {SpId} -- will continue", instance.IdentitySpId);
                         failedResources[IdentitySpsKey].Add(instance.IdentitySpId);
-                        if (string.IsNullOrWhiteSpace(config.AgenticAppId) &&
-                            CommandArgumentGuard.TryCanonicalizeGuid(instance.IdentitySpId, out var failedSpGuid))
-                        {
-                            config.AgenticAppId = failedSpGuid;
-                            identityDeleteSucceeded = false;
-                        }
                     }
                     else
                     {
@@ -694,8 +691,11 @@ public class CleanupCommand
                 // while preserving the blueprint.
                 PrintOrphanSummary(logger, failedResources);
 
-                // Clear configuration after successful blueprint deletion, preserving any ID whose delete failed.
-                config.AgentBlueprintId = string.Empty;
+                // Clear configuration after successful blueprint deletion; retain AgentBlueprintId as a
+                // rediscovery key whenever any discovered linked instance or user failed to delete.
+                var retainBlueprintIdForRediscovery = HasOrphanedResources(failedResources);
+                if (!retainBlueprintIdForRediscovery)
+                    config.AgentBlueprintId = string.Empty;
                 config.AgentBlueprintObjectId = string.Empty;
                 config.AgentBlueprintServicePrincipalObjectId = string.Empty;
                 config.AgentBlueprintClientSecret = string.Empty;
@@ -705,7 +705,7 @@ public class CleanupCommand
                     config.AgentRegistrationId = string.Empty;
                 if (instanceDeleteSucceeded)
                     config.AgentInstanceId = string.Empty;
-                if (userDeleteSucceeded && (!hasBlueprintId || deletedConfigUserFromInstances))
+                if (userDeleteSucceeded)
                     config.AgenticUserId = string.Empty;
                 config.ResourceConsents.Clear();
 

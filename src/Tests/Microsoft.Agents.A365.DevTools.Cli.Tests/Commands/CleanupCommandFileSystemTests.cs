@@ -511,6 +511,137 @@ public class CleanupCommandFileSystemTests
     }
 
     [Fact]
+    public async Task CleanupBlueprint_WithConfiguredAgenticUser_DeletesUserBeforeIdentityOnInitialRun()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string clientAppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+        const string agenticUserId = "cccccccc-1111-2222-3333-444444444444";
+        const string agenticAppId = "dddddddd-1111-2222-3333-444444444444";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        await File.WriteAllTextAsync(Path.Combine(scope.WorkingDirectory, "a365.config.json"), $$"""
+        {
+          "tenantId": "{{tenantId}}",
+          "clientAppId": "{{clientAppId}}",
+          "agentIdentityDisplayName": "UserFirst Identity",
+          "agentBlueprintDisplayName": "UserFirst Blueprint",
+          "agentDescription": "UserFirst"
+        }
+        """);
+        var generatedConfigPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(generatedConfigPath, $$"""
+        {
+          "agentBlueprintId": "{{blueprintId}}",
+          "agentBlueprintObjectId": "{{blueprintObjectId}}",
+          "agenticUserId": "{{agenticUserId}}",
+          "agenticAppId": "{{agenticAppId}}"
+        }
+        """);
+
+        var callOrder = new List<string>();
+        var spyBlueprintService = BuildAgentBlueprintService();
+        spyBlueprintService.DeleteAgentUserAsync(tenantId, agenticUserId, Arg.Any<CancellationToken>())
+            .Returns(ci => { callOrder.Add("user"); return Task.FromResult(true); });
+        spyBlueprintService.DeleteAgentIdentityAsync(tenantId, agenticAppId, Arg.Any<CancellationToken>())
+            .Returns(ci => { callOrder.Add("identity"); return Task.FromResult(true); });
+        spyBlueprintService.DeleteAgentBlueprintAsync(tenantId, blueprintObjectId, Arg.Any<CancellationToken>())
+            .Returns(ci => { callOrder.Add("blueprint"); return Task.FromResult(true); });
+
+        var realConfigService = new ConfigService(NullLogger<ConfigService>.Instance);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, realConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, _graphApiService);
+
+        var exitCode = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        exitCode.Should().Be(0,
+            because: "deleting configured user, identity, and blueprint should succeed on the initial run");
+        callOrder.Should().ContainInOrder("user", "identity", "blueprint");
+        var afterJson = await File.ReadAllTextAsync(generatedConfigPath);
+        afterJson.Should().NotContain(agenticUserId,
+            because: "the deleted configured agentic user ID must be cleared from local state");
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenTwoLinkedIdentitiesFail_RetainsBlueprintIdForRediscoveryAndRetriesBoth()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string clientAppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        const string blueprintObjectId = "99999999-2222-3333-4444-555555555555";
+        const string sp1 = "11111111-aaaa-bbbb-cccc-111111111111";
+        const string sp2 = "22222222-aaaa-bbbb-cccc-222222222222";
+
+        using var scope = new IsolatedConfigDirectoryScope();
+        await File.WriteAllTextAsync(Path.Combine(scope.WorkingDirectory, "a365.config.json"), $$"""
+        {
+          "tenantId": "{{tenantId}}",
+          "clientAppId": "{{clientAppId}}",
+          "agentIdentityDisplayName": "TwoFail Identity",
+          "agentBlueprintDisplayName": "TwoFail Blueprint",
+          "agentDescription": "TwoFail"
+        }
+        """);
+        var generatedConfigPath = Path.Combine(scope.WorkingDirectory, "a365.generated.config.json");
+        await File.WriteAllTextAsync(generatedConfigPath, $$"""
+        {
+          "agentBlueprintId": "{{blueprintId}}",
+          "agentBlueprintObjectId": "{{blueprintObjectId}}"
+        }
+        """);
+
+        var mockGraph = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            _mockExecutor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        mockGraph.ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, blueprintId, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new GraphApiService.ApplicationObjectIdLookupResult(
+                GraphApiService.ApplicationObjectIdLookupStatus.NotFound, null, 404, "Not found")));
+
+        var linkedInstances = new List<AgentInstanceInfo>
+        {
+            new() { IdentitySpId = sp1, DisplayName = "Instance 1" },
+            new() { IdentitySpId = sp2, DisplayName = "Instance 2" }
+        };
+        var spyBlueprintService = BuildAgentBlueprintService();
+        spyBlueprintService.GetAgentInstancesForBlueprintAsync(tenantId, blueprintId, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<AgentInstanceInfo>>(linkedInstances));
+        spyBlueprintService.DeleteAgentIdentityAsync(tenantId, sp1, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(false), Task.FromResult(true));
+        spyBlueprintService.DeleteAgentIdentityAsync(tenantId, sp2, Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(false), Task.FromResult(true));
+
+        var realConfigService = new ConfigService(NullLogger<ConfigService>.Instance);
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, realConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyBlueprintService, _mockConfirmationProvider,
+            _federatedCredentialService, _mockAuthValidator, mockGraph);
+
+        // First run: both linked identities fail while blueprint deletes -> exits 1 and retains AgentBlueprintId for rediscovery.
+        var firstExit = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+        firstExit.Should().Be(1,
+            because: "failed linked-identity deletions must return exit code 1");
+
+        var afterFirstJson = await File.ReadAllTextAsync(generatedConfigPath);
+        afterFirstJson.Should().Contain(blueprintId,
+            because: "AgentBlueprintId must be retained as the rediscovery key until all linked child deletions succeed");
+
+        // Second run: rediscovers and deletes both sp1 and sp2, sees blueprint already absent (404), clears AgentBlueprintId.
+        var secondExit = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+        secondExit.Should().Be(0,
+            because: "re-running cleanup blueprint must rediscover and delete every previously failed linked identity");
+
+        await spyBlueprintService.Received(2).DeleteAgentIdentityAsync(tenantId, sp1, Arg.Any<CancellationToken>());
+        await spyBlueprintService.Received(2).DeleteAgentIdentityAsync(tenantId, sp2, Arg.Any<CancellationToken>());
+        var afterSecondJson = await File.ReadAllTextAsync(generatedConfigPath);
+        afterSecondJson.Should().NotContain(blueprintId,
+            because: "AgentBlueprintId must be cleared once all orphaned linked identities have been deleted");
+    }
+
+    [Fact]
     public async Task ExecuteAllCleanup_WhenEntraLinkedIdentityDiscoveryThrows_Exits1AndPreservesLocalConfigs()
     {
         const string tenantId = "12345678-1234-1234-1234-123456789012";

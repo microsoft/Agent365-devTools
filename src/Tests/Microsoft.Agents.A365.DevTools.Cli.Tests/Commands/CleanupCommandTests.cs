@@ -410,10 +410,11 @@ public class CleanupCommandTests
     [Fact]
     public async Task CleanupBlueprint_WithNoInstances_ProceedsAsNormal()
     {
-        // Arrange -- provide directory object ID because blueprint deletion requires a resolved object ID when Graph is unavailable.
+        // Arrange -- model a blueprint with no configured agentic user and provide directory object ID when Graph is unavailable.
         const string expectedBlueprintObjectId = "99999999-2222-3333-4444-555555555555";
         var config = CreateValidConfig();
         config.AgentBlueprintObjectId = expectedBlueprintObjectId;
+        config.AgenticUserId = null;
         var expectedIdentityId = config.AgenticAppId!;
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockBackendConfigurator.ClearBackendConfigurationAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
