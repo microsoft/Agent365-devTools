@@ -97,6 +97,7 @@ jobs:
           echo "Package SHA-256 checksums:"
           cat ../SHA256SUMS.txt
 
+      # Generates an SPDX 2.2 SBOM over build inputs under ./src (excluding test projects).
       - name: Generate SPDX 2.2 SBOM
         env:
           PACKAGE_VERSION: ${{ steps.nbgv.outputs.NuGetPackageVersion }}
