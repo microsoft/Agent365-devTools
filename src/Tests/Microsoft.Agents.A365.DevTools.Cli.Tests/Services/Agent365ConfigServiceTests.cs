@@ -1062,5 +1062,54 @@ public class Agent365ConfigServiceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task TryResolveClientAppIdAsync_WhenAutoPatchedToFirstParty_EmitsPseudonymizedAuditLog()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string spObjectId = "06f722e1-3d94-471e-8758-d965ef268d5d";
+        var originalCwd = Environment.CurrentDirectory;
+        var graph = CreateMockGraphApiService();
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<ConfigService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+        var service = new ConfigService(logger);
+
+        try
+        {
+            await WriteConfigAndChdirAsync(tenantId, clientAppId: null);
+            graph.LookupServicePrincipalByAppIdWithResponseAsync(
+                    tenantId, AuthenticationConstants.WellKnownClientAppId, Arg.Any<CancellationToken>())
+                .Returns(new GraphApiService.ServicePrincipalLookupResult
+                {
+                    IsSuccess = true,
+                    ServicePrincipalId = spObjectId,
+                    StatusCode = 200
+                });
+
+            await service.TryResolveClientAppIdAsync(graph);
+
+            loggedMessages.Should().Contain(m =>
+                    m.Contains("Auto-patched clientAppId in config", StringComparison.Ordinal)
+                    && m.Contains(LogRedactionService.RedactTenantId(tenantId), StringComparison.Ordinal)
+                    && m.Contains(AuthenticationConstants.WellKnownClientAppId, StringComparison.Ordinal)
+                    && m.Contains(LogRedactionService.RedactObjectId(spObjectId), StringComparison.Ordinal),
+                because: "automatic clientAppId patching must emit a structured audit entry with pseudonymized tenant/SP IDs");
+            loggedMessages.Should().NotContain(m => m.Contains(tenantId, StringComparison.OrdinalIgnoreCase),
+                because: "automatic clientAppId patching logs must never record raw tenant IDs");
+            loggedMessages.Should().NotContain(m => m.Contains(spObjectId, StringComparison.OrdinalIgnoreCase),
+                because: "tenant service principal object IDs must be pseudonymized in audit logs");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalCwd;
+        }
+    }
+
     #endregion
 }

@@ -81,7 +81,11 @@ public sealed class ClientAppValidator : IClientAppValidator
                 throw ClientAppValidationException.AppNotFound(clientAppId, tenantId);
             }
 
-            _logger.LogDebug("Found client app: {DisplayName} ({AppId})", appInfo.DisplayName, clientAppId);
+            _logger.LogDebug(
+                "Found client app: {DisplayName} ({AppId}) in tenant {TenantId}",
+                LogRedactionService.RedactAgentName(appInfo.DisplayName),
+                LogRedactionService.RedactObjectId(clientAppId),
+                LogRedactionService.RedactTenantId(tenantId));
 
             // Step 3: Validate permissions in manifest (read-only)
             var missingPermissions = await ValidatePermissionsConfiguredAsync(appInfo, tenantId, ct);
@@ -316,7 +320,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             if (applyFixes && needsWidsClaim && !widsAlreadyApplied)
                 await EnsureWidsOptionalClaimAsync(clientAppId, tenantId, ct);
 
-            _logger.LogDebug("Client app validation successful for {ClientAppId}", clientAppId);
+            _logger.LogDebug(
+                "Client app validation successful (tenant: {TenantId}, clientApp: {ClientAppId})",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(clientAppId));
         }
         catch (ClientAppValidationException)
         {
@@ -360,12 +367,21 @@ public sealed class ClientAppValidator : IClientAppValidator
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            _logger.LogDebug(
+                "First-party service principal verification failed with exception (tenant: {TenantId}, clientApp: {ClientAppId}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(clientAppId));
             throw ClientAppValidationException.FirstPartyServicePrincipalLookupFailed(
                 clientAppId, tenantId, ex.Message);
         }
 
         if (lookup is null || !lookup.IsSuccess)
         {
+            _logger.LogDebug(
+                "First-party service principal verification inconclusive (tenant: {TenantId}, clientApp: {ClientAppId}, status: {StatusCode}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(clientAppId),
+                lookup?.StatusCode ?? 0);
             throw ClientAppValidationException.FirstPartyServicePrincipalLookupFailed(
                 clientAppId,
                 tenantId,
@@ -374,12 +390,18 @@ public sealed class ClientAppValidator : IClientAppValidator
 
         if (string.IsNullOrWhiteSpace(lookup.ServicePrincipalId))
         {
+            _logger.LogDebug(
+                "First-party service principal not provisioned in tenant (tenant: {TenantId}, clientApp: {ClientAppId}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(clientAppId));
             throw ClientAppValidationException.FirstPartyServicePrincipalNotFound(clientAppId, tenantId);
         }
 
         _logger.LogDebug(
-            "First-party service principal {SpId} found for {ClientAppId} — no app-registration mutations will be attempted.",
-            lookup.ServicePrincipalId, clientAppId);
+            "First-party service principal verified (tenant: {TenantId}, clientApp: {ClientAppId}, spId: {SpId}) — no app-registration mutations will be attempted.",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(clientAppId),
+            LogRedactionService.RedactObjectId(lookup.ServicePrincipalId));
 
         // Keep the registration scope separate because Entra can reject a combined request before
         // returning a token whose scp claim identifies the unavailable permission.
@@ -395,8 +417,9 @@ public sealed class ClientAppValidator : IClientAppValidator
             ct);
 
         _logger.LogDebug(
-            "First-party client app validation successful for {ClientAppId} — all required scopes present on delegated tokens.",
-            clientAppId);
+            "First-party client app validation successful (tenant: {TenantId}, clientApp: {ClientAppId}) — all required scopes present on delegated tokens.",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(clientAppId));
     }
 
     private async Task ValidateFirstPartyTokenScopesAsync(

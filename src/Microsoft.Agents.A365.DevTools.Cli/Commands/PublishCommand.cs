@@ -243,9 +243,9 @@ public class PublishCommand
                 if (string.IsNullOrWhiteSpace(shortName))
                     logger.LogWarning("  name.short           - not set; edit manifest.json to provide a short name (30 chars max) before packaging");
                 else if (shortName.Length > 30)
-                    logger.LogWarning("  name.short           - EXCEEDS 30 chars ({Length}), currently: \"{Name}\" -- shorten before packaging", shortName.Length, shortName);
+                    logger.LogWarning("  name.short           - EXCEEDS 30 chars ({Length}), currently: \"{DisplayName}\" -- shorten before packaging", shortName.Length, shortName);
                 else
-                    logger.LogInformation("  name.short           - 30 chars max, currently: \"{Name}\"", shortName);
+                    logger.LogInformation("  name.short           - 30 chars max, currently: \"{DisplayName}\"", shortName);
 
                 logger.LogInformation("  name.full            - displayed in Microsoft 365");
                 logger.LogInformation("  description.short    - 1-2 sentences");

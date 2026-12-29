@@ -602,6 +602,7 @@ public class ConfigService : IConfigService
             if (!string.IsNullOrWhiteSpace(configuredId))
             {
                 bool exists;
+                string? resolvedSpId = null;
                 if (AuthenticationConstants.IsWellKnownFirstPartyClientApp(configuredId))
                 {
                     var lookup = await graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
@@ -609,12 +610,14 @@ public class ConfigService : IConfigService
                     if (lookup is null || !lookup.IsSuccess)
                     {
                         LogInconclusiveClientAppLookup(
+                            tenantId,
                             configuredId,
                             lookup?.FailureReason ?? "Service-principal lookup returned no result.");
                         return;
                     }
 
-                    exists = !string.IsNullOrWhiteSpace(lookup.ServicePrincipalId);
+                    resolvedSpId = lookup.ServicePrincipalId;
+                    exists = !string.IsNullOrWhiteSpace(resolvedSpId);
                 }
                 else
                 {
@@ -623,6 +626,7 @@ public class ConfigService : IConfigService
                     if (applicationLookup is null || !applicationLookup.IsSuccess)
                     {
                         LogInconclusiveClientAppLookup(
+                            tenantId,
                             configuredId,
                             applicationLookup?.FailureReason ?? "Application lookup returned no result.");
                         return;
@@ -633,14 +637,24 @@ public class ConfigService : IConfigService
 
                 if (exists)
                 {
-                    if (AuthenticationConstants.IsWellKnownFirstPartyClientApp(configuredId) &&
+                    var isFirstParty = AuthenticationConstants.IsWellKnownFirstPartyClientApp(configuredId);
+                    if (isFirstParty &&
                         !string.Equals(configuredId, AuthenticationConstants.WellKnownClientAppId, StringComparison.OrdinalIgnoreCase))
                     {
                         await PatchClientAppIdInConfigFileAsync(
                             configPath, AuthenticationConstants.WellKnownClientAppId, ct);
+                        _logger?.LogDebug(
+                            "Normalized clientAppId casing in config (tenant: {TenantId}, clientAppId: {Id}, spId: {SpId}, source: first-party-sp).",
+                            LogRedactionService.RedactTenantId(tenantId),
+                            AuthenticationConstants.WellKnownClientAppId,
+                            LogRedactionService.RedactObjectId(resolvedSpId));
                     }
 
-                    _logger?.LogDebug("Configured clientAppId {Id} is valid.", configuredId);
+                    _logger?.LogDebug(
+                        "Configured clientAppId verified (tenant: {TenantId}, clientAppId: {Id}, source: {Source}).",
+                        LogRedactionService.RedactTenantId(tenantId),
+                        LogRedactionService.RedactObjectId(configuredId),
+                        isFirstParty ? "first-party-sp" : "tenant-app");
                     return;
                 }
 
@@ -659,6 +673,7 @@ public class ConfigService : IConfigService
                 if (firstPartyLookup is null || !firstPartyLookup.IsSuccess)
                 {
                     LogInconclusiveClientAppLookup(
+                        tenantId,
                         AuthenticationConstants.WellKnownClientAppId,
                         firstPartyLookup?.FailureReason ?? "Service-principal lookup returned no result.");
                     return;
@@ -667,6 +682,12 @@ public class ConfigService : IConfigService
                 if (!string.IsNullOrWhiteSpace(firstPartyLookup.ServicePrincipalId))
                 {
                     await PatchClientAppIdInConfigFileAsync(configPath, AuthenticationConstants.WellKnownClientAppId, ct);
+                    _logger?.LogDebug(
+                        "Auto-patched clientAppId in config (tenant: {TenantId}, previousClientAppId: {OldId}, newClientAppId: {NewId}, spId: {SpId}, source: first-party-sp).",
+                        LogRedactionService.RedactTenantId(tenantId),
+                        LogRedactionService.RedactObjectId(configuredId),
+                        AuthenticationConstants.WellKnownClientAppId,
+                        LogRedactionService.RedactObjectId(firstPartyLookup.ServicePrincipalId));
                     _logger?.LogInformation(
                         "clientAppId updated to {NewId} (first-party Agent 365 CLI application). a365.config.json has been updated.",
                         AuthenticationConstants.WellKnownClientAppId);
@@ -681,8 +702,9 @@ public class ConfigService : IConfigService
             if (string.IsNullOrWhiteSpace(resolvedId))
             {
                 _logger?.LogDebug(
-                    "No app named '{Name}' found — client app ID unresolved.",
-                    AuthenticationConstants.WellKnownClientAppDisplayName);
+                    "No app named '{Name}' found in tenant {TenantId} — client app ID unresolved.",
+                    AuthenticationConstants.WellKnownClientAppDisplayName,
+                    LogRedactionService.RedactTenantId(tenantId));
                 return;
             }
 
@@ -694,6 +716,11 @@ public class ConfigService : IConfigService
 
             // Patch clientAppId in the JSON file preserving all other fields.
             await PatchClientAppIdInConfigFileAsync(configPath, resolvedId, ct);
+            _logger?.LogDebug(
+                "Auto-patched clientAppId in config (tenant: {TenantId}, previousClientAppId: {OldId}, newClientAppId: {NewId}, source: display-name).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(configuredId),
+                LogRedactionService.RedactObjectId(resolvedId));
             _logger?.LogInformation(
                 "clientAppId updated to {NewId} (found by display name '{Name}'). a365.config.json has been updated.",
                 resolvedId, AuthenticationConstants.WellKnownClientAppDisplayName);
@@ -712,8 +739,12 @@ public class ConfigService : IConfigService
     /// Reports a client app lookup that could neither confirm nor disprove the app's presence.
     /// The existing configuration is preserved — a failed lookup is not evidence of absence.
     /// </summary>
-    private void LogInconclusiveClientAppLookup(string clientAppId, string reason)
+    private void LogInconclusiveClientAppLookup(string tenantId, string clientAppId, string reason)
     {
+        _logger?.LogDebug(
+            "Client app lookup inconclusive (tenant: {TenantId}, clientAppId: {Id}).",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(clientAppId));
         _logger?.LogWarning(
             "Could not verify client app {Id}; no configuration changes were made. {Reason} " +
             "Run 'a365 setup requirements' for full diagnostics if commands fail.",

@@ -68,8 +68,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 kvp.Value.Dispose(); 
             }
             catch (Exception ex)
-            { 
-                _logger.LogDebug(ex, "Failed to dispose semaphore for key '{Key}' in MicrosoftGraphTokenProvider.", kvp.Key); 
+            {
+                _logger.LogDebug(ex, "Failed to dispose semaphore for key '{Key}' in MicrosoftGraphTokenProvider.", SanitizeCacheKeyForLog(kvp.Key));
             }
         }
 
@@ -109,6 +109,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
         }
 
         var cacheKey = MakeCacheKey(resolvedAuthorityHost, tenantId, validatedScopes, clientAppId, loginHint);
+        var safeCacheKey = MakeSafeCacheKeyForLogging(resolvedAuthorityHost, tenantId, validatedScopes, clientAppId, loginHint);
         var tokenExpirationMinutes = AuthenticationConstants.TokenExpirationBufferMinutes;
 
         // When forceRefresh is requested, evict the cached entry so the acquire path always runs.
@@ -121,7 +122,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
             !string.IsNullOrWhiteSpace(cached.AccessToken))
         {
             _logger.LogDebug("Reusing cached Graph token for key {Key} expiring at {Exp}",
-                cacheKey, cached.ExpiresOnUtc);
+                safeCacheKey, cached.ExpiresOnUtc);
             return cached.AccessToken;
         }
 
@@ -136,7 +137,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 !string.IsNullOrWhiteSpace(cached.AccessToken))
             {
                 _logger.LogDebug("Reusing cached Graph token (post-lock) for key {Key} expiring at {Exp}",
-                    cacheKey, cached.ExpiresOnUtc);
+                    safeCacheKey, cached.ExpiresOnUtc);
                 return cached.AccessToken;
             }
 
@@ -169,6 +170,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 return null;
             }
 
+            var acquiredViaPowerShell = false;
             if (string.IsNullOrWhiteSpace(token))
             {
                 if (!string.Equals(resolvedAuthorityHost, ConfigConstants.DefaultAuthorityHost, StringComparison.OrdinalIgnoreCase)
@@ -208,6 +210,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                         LogResultFailure(result);
                     }
                 }
+
+                acquiredViaPowerShell = !string.IsNullOrWhiteSpace(token);
             }
 
             if (string.IsNullOrWhiteSpace(token))
@@ -231,7 +235,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 _logger.LogWarning(
                     "Graph token returned for tenant {ReturnedTenant} but {RequestedTenant} is required. " +
                     "Clearing cached credentials and retrying...",
-                    returnedTid, tenantId);
+                    returnedTid,
+                    tenantId);
 
                 // Evict in-memory entry so the retry actually calls through to MSAL/PS.
                 _tokenCache.TryRemove(cacheKey, out _);
@@ -262,7 +267,10 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                         forceRefresh: true, useDeviceCode: useDeviceCode);
 
                 if (!string.IsNullOrWhiteSpace(retryToken))
+                {
                     token = retryToken;
+                    acquiredViaPowerShell = false;
+                }
 
                 // Fail fast if the retry also returned the wrong tenant — caching and returning
                 // a known-bad token would produce the same misleading 403s the fix is meant to prevent.
@@ -277,13 +285,34 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
             }
 
             // Cache expiry from JWT exp; if parsing fails, cache short (10 min) to still reduce spam
-            if (!TryGetJwtExpiryUtc(token, out var expUtc))
+            var hasJwtExp = TryGetJwtExpiryUtc(token, out var expUtc);
+            if (!hasJwtExp)
             {
                 expUtc = DateTimeOffset.UtcNow.AddMinutes(10);
                 _logger.LogDebug("Could not parse JWT exp; caching token for a short duration until {Exp}", expUtc);
             }
 
             _tokenCache[cacheKey] = new CachedToken(token, expUtc);
+            var observedUser = JwtHelper.TryDecodeClaim(token, "upn")
+                ?? JwtHelper.TryDecodeClaim(token, "preferred_username")
+                ?? JwtHelper.TryDecodeClaim(token, "unique_name");
+            var observedTenant = JwtHelper.TryDecodeClaim(token, "tid");
+            var observedClientAppId = JwtHelper.TryDecodeClaim(token, "appid")
+                ?? JwtHelper.TryDecodeClaim(token, "azp");
+            var effectiveClientAppId = !string.IsNullOrWhiteSpace(observedClientAppId)
+                ? observedClientAppId
+                : ResolveMsalClientAppId(clientAppId, useDeviceCode)
+                    ?? (acquiredViaPowerShell ? AuthenticationConstants.GraphPowershellClientId : null);
+            _logger.LogDebug(
+                "Graph token issued (requestedTenant: {RequestedTenant}, observedTenant: {TenantId}, requestedLoginHint: {LoginHint}, observedUser: {User}, clientApp: {ClientAppId}, scopes: {Scopes}, expirySource: {ExpirySource}, expiresOn: {Exp:O}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                string.IsNullOrWhiteSpace(observedTenant) ? "unknown" : LogRedactionService.RedactTenantId(observedTenant),
+                LogRedactionService.RedactUserIdentifier(loginHint),
+                string.IsNullOrWhiteSpace(observedUser) ? "unknown" : LogRedactionService.RedactUserIdentifier(observedUser),
+                LogRedactionService.RedactObjectId(effectiveClientAppId),
+                string.Join(", ", validatedScopes),
+                hasJwtExp ? "jwt-exp" : "cache-fallback",
+                expUtc);
             return token;
         }
         finally
@@ -691,6 +720,27 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
             .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
         return $"{authorityHost.ToLowerInvariant()}::{tenantId}::{clientAppId ?? ""}::{scopeKey}::{loginHint ?? ""}";
+    }
+
+    private static string MakeSafeCacheKeyForLogging(
+        string authorityHost, string tenantId, IEnumerable<string> scopes, string? clientAppId, string? loginHint)
+    {
+        var scopeKey = string.Join(" ", scopes
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+        return $"{authorityHost.ToLowerInvariant()}::{LogRedactionService.RedactTenantId(tenantId)}::{LogRedactionService.RedactObjectId(clientAppId)}::{scopeKey}::{LogRedactionService.RedactUserIdentifier(loginHint)}";
+    }
+
+    private static string SanitizeCacheKeyForLog(string cacheKey)
+    {
+        var parts = cacheKey.Split("::");
+        if (parts.Length != 5)
+            return LogRedactionService.SanitizeRuntimeLogLine(cacheKey);
+
+        return $"{parts[0]}::{LogRedactionService.RedactTenantId(parts[1])}::{LogRedactionService.RedactObjectId(parts[2])}::{parts[3]}::{LogRedactionService.RedactUserIdentifier(parts[4])}";
     }
 
     private bool TryGetJwtExpiryUtc(string jwt, out DateTimeOffset expiresOnUtc)

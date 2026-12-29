@@ -367,6 +367,44 @@ public class ClientAppValidatorTests
     }
 
     [Fact]
+    public async Task EnsureValidClientAppAsync_FirstParty_LogsPseudonymizedTenantAndSpId_NeverRawIdentifiers()
+    {
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<ClientAppValidator>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        SetupFirstPartyServicePrincipalLookup(FirstPartyClientAppId, SpObjId);
+        _graphApiService.GetClientAppAccessTokenAsync(
+                ValidTenantId,
+                FirstPartyClientAppId,
+                Arg.Any<IEnumerable<string>>(),
+                Arg.Any<CancellationToken>())
+            .Returns(BuildTokenWithScopes(
+                [.. AuthenticationConstants.BlueprintOperationScopes, AuthenticationConstants.AgentRegistrationReadWriteAllScope]));
+
+        var validator = new ClientAppValidator(logger, _graphApiService);
+
+        await validator.EnsureValidClientAppAsync(FirstPartyClientAppId, ValidTenantId);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("First-party service principal verified", StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactTenantId(ValidTenantId), StringComparison.Ordinal)
+                && m.Contains(FirstPartyClientAppId, StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactObjectId(SpObjId), StringComparison.Ordinal),
+            because: "manager-app provisioned service principal verification must be audited with pseudonymized tenant and SP IDs");
+        loggedMessages.Should().NotContain(m => m.Contains(ValidTenantId, StringComparison.OrdinalIgnoreCase),
+            because: "first-party SP verification logs must never expose raw tenant IDs");
+        loggedMessages.Should().NotContain(m => m.Contains(SpObjId, StringComparison.OrdinalIgnoreCase),
+            because: "first-party SP verification logs must pseudonymize the tenant-specific SP object ID");
+    }
+
+    [Fact]
     public async Task EnsureValidClientAppAsync_FirstParty_WhenServicePrincipalLookupThrows_PreservesFirstPartyGuidance()
     {
         _graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(

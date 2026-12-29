@@ -52,9 +52,10 @@ internal static class NonDwBlueprintSetupOrchestrator
 
         // Use explicitly-passed tokens when available; fall back to a known-correct default.
         // Environment.GetCommandLineArgs() is unreliable in dotnet tool / test hosting scenarios.
-        var cmdArgs = rawArgs is { Length: > 0 }
-            ? string.Join(" ", rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)))
-            : "setup all";
+        var filteredArgs = rawArgs is { Length: > 0 }
+            ? rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)).ToArray()
+            : ["setup", "all"];
+        var cmdArgs = Helpers.CommandStringHelper.FormatArgumentsForConsole(filteredArgs);
         logger.LogInformation("Dry run: a365 {Args} --dry-run", cmdArgs);
         logger.LogInformation("");
 
@@ -312,7 +313,7 @@ internal static class NonDwBlueprintSetupOrchestrator
                     if (!string.IsNullOrWhiteSpace(ctx.Config.AgentBlueprintId))
                     {
                         var identityDisplayName = ctx.Config.AgentIdentityDisplayName ?? "Agent";
-                        ctx.Logger.LogInformation("Agent identity ID not in config. Querying by display name '{Name}'...", identityDisplayName);
+                        ctx.Logger.LogInformation("Agent identity ID not in config. Querying by display name '{DisplayName}'...", identityDisplayName);
                         var foundId = await ctx.BlueprintService.FindExistingAgentIdentityAsync(
                             ctx.Config.TenantId!,
                             ctx.Config.AgentBlueprintId!,

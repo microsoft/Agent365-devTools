@@ -534,8 +534,9 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        result.Should().Be(0);
+        // Assert -- exit-code contract: terminal blueprint deletion failure must exit 1.
+        result.Should().Be(1,
+            because: "blueprint deletion failure is a terminal failure branch and must return exit code 1");
 
         await spyService.Received(1).DeleteAgentUserAsync(
             config.TenantId, "user-id-1", Arg.Any<CancellationToken>());
@@ -1026,11 +1027,11 @@ public class CleanupCommandTests
     }
 
     /// <summary>
-    /// Verifies that when GetAgentInstancesForBlueprintAsync throws, the exception is swallowed
-    /// and the overall cleanup continues — the Entra discovery path is non-fatal.
+    /// Verifies that when GetAgentInstancesForBlueprintAsync throws during full cleanup,
+    /// the error is recorded as a failure and the command exits with code 1.
     /// </summary>
     [Fact]
-    public async Task ExecuteAllCleanup_WhenEntraQueryThrows_CleanupContinuesNonfatally()
+    public async Task ExecuteAllCleanup_WhenEntraQueryThrows_ExitsWithCode1()
     {
         // Arrange
         var config = new Agent365Config
@@ -1064,11 +1065,38 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        result.Should().Be(0, because: "Entra discovery failure is non-fatal; cleanup must complete");
-        // AgenticAppId was empty and Entra query threw — no identity deletion should have occurred.
+        // Assert -- requirement change: linked-identity discovery failure must set hasFailures = true
+        // so cleanup returns exit code 1 and preserves local config rather than reporting clean completion.
+        result.Should().Be(1,
+            because: "failing to discover linked agent identities must fail cleanup and preserve local config so orphaned identities can be retried");
         await stubbedBlueprintService.DidNotReceive().DeleteAgentIdentityAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        _mockLogger.DidNotReceive().Log(
+            LogLevel.Warning,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(o => o.ToString()!.Contains("non-fatal", StringComparison.OrdinalIgnoreCase)),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
+    }
+
+    [Theory]
+    [InlineData("ERROR: AADSTS50020: User account 'alice@contoso.com' from identity provider 'live.com' does not exist in tenant 'Contoso'.", false)]
+    [InlineData("ERROR: AADSTS50020: User account does not exist in tenant (HTTP 404 NotFound).", false)]
+    [InlineData("ERROR: The specified object does not exist.", false)]
+    [InlineData("ERROR: Target could not be found.", false)]
+    [InlineData("ERROR: Request_ResourceNotFound: Resource '6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42' does not exist.", true)]
+    [InlineData("ERROR: ResourceNotFound: The resource was not found.", true)]
+    [InlineData("ERROR: Directory_ObjectNotFound: Object not found in directory.", true)]
+    [InlineData("ERROR: HTTP 404 Not Found", true)]
+    [InlineData("ERROR: (404) NotFound", true)]
+    public void IsAzureResourceNotFound_MatchesOnlyExplicitNotFoundCodesAndExcludesAadsts(
+        string stderr,
+        bool expected)
+    {
+        var result = new CommandResult { ExitCode = 1, StandardError = stderr };
+
+        CleanupCommand.IsAzureResourceNotFound(result).Should().Be(expected,
+            because: "AADSTS authentication errors such as AADSTS50020 contain 'does not exist' and must never be misclassified as already-deleted resources");
     }
 
     /// <summary>
@@ -1107,5 +1135,27 @@ public class CleanupCommandTests
         {
             Console.SetIn(originalIn);
         }
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenInstanceQueryThrows_ExitsWithCode1()
+    {
+        var config = CreateValidConfig();
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+        var spyService = Substitute.ForPartsOf<AgentBlueprintService>(
+            Substitute.For<ILogger<AgentBlueprintService>>(),
+            _graphApiService);
+        spyService.GetAgentInstancesForBlueprintAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<bool>())
+            .Returns<Task<IReadOnlyList<AgentInstanceInfo>>>(_ => throw new InvalidOperationException("Graph unavailable"));
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyService, _mockConfirmationProvider, _federatedCredentialService, _mockAuthValidator);
+
+        var result = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        result.Should().Be(1,
+            because: "aborting blueprint cleanup when the instance query fails is a failure path and must return exit code 1 (Rule 4)");
     }
 }

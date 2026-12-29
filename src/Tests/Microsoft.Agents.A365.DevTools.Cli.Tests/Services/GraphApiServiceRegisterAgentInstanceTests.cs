@@ -399,4 +399,110 @@ public class GraphApiServiceRegisterAgentInstanceTests
             .Should().Contain("/copilot/agentRegistrations/my-reg-id",
                 because: "the request must target the registration by ID, not as a collection query");
     }
+
+    [Fact]
+    public async Task RegisterAgentInstanceAsyncV2_DebugLogsExcludeRawDescriptionAndDisplayName()
+    {
+        const string agentDisplayName = "SecretExecutiveAssistant";
+        const string agentDescription = "ConfidentialPayrollDescription";
+        const string blueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+        const string identityId = "06f722e1-3d94-471e-8758-d965ef268d5d";
+        const string registrationId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new System.Net.Http.HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.StringContent(JsonSerializer.Serialize(new { id = "user-object-id" }))
+        });
+        handler.QueueResponse(new System.Net.Http.HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new System.Net.Http.StringContent(JsonSerializer.Serialize(new
+            {
+                id = registrationId,
+                displayName = agentDisplayName,
+                description = agentDescription
+            }))
+        });
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<GraphApiService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var authService = Substitute.For<IAuthenticationService>();
+        authService.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("fake-graph-token"));
+
+        var service = new GraphApiService(
+            logger, BuildMockExecutor(), authService, handler,
+            tokenProvider: null, loginHintResolver: () => Task.FromResult<string?>(null),
+            agentRegistryRetryDelay: TimeSpan.Zero);
+
+        var (id, alreadyExisted) = await service.RegisterAgentInstanceAsyncV2(
+            tenantId: "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520",
+            displayName: agentDisplayName,
+            description: agentDescription,
+            blueprintId: blueprintId,
+            agentIdentityId: identityId,
+            clientAppId: null);
+
+        id.Should().Be(registrationId);
+        alreadyExisted.Should().BeFalse();
+        loggedMessages.Should().NotContain(m => m.Contains(agentDisplayName, StringComparison.OrdinalIgnoreCase),
+            because: "registration debug logs must project pseudonymized metadata rather than raw displayName JSON");
+        loggedMessages.Should().NotContain(m => m.Contains(agentDescription, StringComparison.OrdinalIgnoreCase),
+            because: "registration debug logs must exclude raw description fields that carry the agent name");
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactAgentName(agentDisplayName), StringComparison.Ordinal),
+            because: "sanitized registration diagnostic logs must retain a deterministic displayName pseudonym");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NoContent, true, "outcome: deleted")]
+    [InlineData(HttpStatusCode.NotFound, true, "outcome: already-absent")]
+    [InlineData(HttpStatusCode.InternalServerError, false, "outcome: failed")]
+    public async Task DeleteAgentRegistrationAsync_DistinguishesDeletedAlreadyAbsentAndFailedInAuditLog(
+        HttpStatusCode statusCode,
+        bool expectedReturn,
+        string expectedAuditOutcome)
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string regId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new System.Net.Http.HttpResponseMessage(statusCode)
+        {
+            Content = new System.Net.Http.StringContent("{}")
+        });
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<GraphApiService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var authService = Substitute.For<IAuthenticationService>();
+        authService.GetAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<IEnumerable<string>?>(), Arg.Any<bool>(), Arg.Any<string?>())
+            .Returns(Task.FromResult("fake-graph-token"));
+
+        var service = new GraphApiService(
+            logger, BuildMockExecutor(), authService, handler,
+            tokenProvider: null, loginHintResolver: () => Task.FromResult<string?>(null),
+            agentRegistryRetryDelay: TimeSpan.Zero);
+
+        var result = await service.DeleteAgentRegistrationAsync(tenantId, regId);
+
+        result.Should().Be(expectedReturn,
+            because: "404 remains idempotent success for callers while non-404 errors return false");
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Agent registration cleanup outcome", StringComparison.Ordinal)
+                && m.Contains(expectedAuditOutcome, StringComparison.Ordinal),
+            because: "forensic audit logs must distinguish confirmed deletions from HTTP 404 already-absent resources and failures");
+    }
 }

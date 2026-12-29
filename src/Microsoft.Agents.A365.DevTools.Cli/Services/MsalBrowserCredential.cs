@@ -563,7 +563,12 @@ public sealed class MsalBrowserCredential : TokenCredential
                         _forceRefresh,
                         cancellationToken);
 
-                    _logger?.LogDebug("Successfully acquired token from cache.");
+                    _logger?.LogDebug(
+                        "Token issued silently from cache (tenant: {TenantId}, clientApp: {ClientAppId}, account: {User}, expiresOn: {ExpiresOn:O}).",
+                        LogRedactionService.RedactTenantId(_tenantId),
+                        LogRedactionService.RedactObjectId(_clientAppId),
+                        LogRedactionService.RedactUserIdentifier(account.Username),
+                        silentResult.ExpiresOn);
                     return silentResult;
                 }
                 catch (MsalUiRequiredException ex)
@@ -591,8 +596,17 @@ public sealed class MsalBrowserCredential : TokenCredential
                     // When a hint is provided, the caller wants a specific identity — fall through
                     // to interactive WAM with the hint so the correct user is authenticated.
                     if (string.IsNullOrWhiteSpace(_loginHint))
+                    {
+                        _logger?.LogDebug(
+                            "Token issued silently via WAM OS account (tenant: {TenantId}, clientApp: {ClientAppId}, expiresOn: {ExpiresOn:O}).",
+                            LogRedactionService.RedactTenantId(_tenantId),
+                            LogRedactionService.RedactObjectId(_clientAppId),
+                            probeResult.ExpiresOn);
                         return probeResult;
-                    _logger?.LogDebug("Login hint set — skipping OS account token, proceeding to interactive WAM for {LoginHint}.", _loginHint);
+                    }
+                    _logger?.LogDebug(
+                        "Login hint set — skipping OS account token, proceeding to interactive WAM for {LoginHint}.",
+                        LogRedactionService.RedactUserIdentifier(_loginHint));
                 }
                 catch (MsalUiRequiredException ex) when (
                     ex.Classification == UiRequiredExceptionClassification.ConsentRequired)
@@ -620,19 +634,33 @@ public sealed class MsalBrowserCredential : TokenCredential
             {
                 // WAM on Windows - native authentication dialog, no browser needed
                 _logger?.LogInformation("Authenticating via Windows Account Manager...");
-                return await _tokenAcquirer.AcquireWamAsync(
+                var wamResult = await _tokenAcquirer.AcquireWamAsync(
                     scopes,
                     account,
                     _loginHint,
                     cancellationToken);
+                _logger?.LogDebug(
+                    "Token issued via WAM sign-in (tenant: {TenantId}, clientApp: {ClientAppId}, loginHint: {LoginHint}, expiresOn: {ExpiresOn:O}).",
+                    LogRedactionService.RedactTenantId(_tenantId),
+                    LogRedactionService.RedactObjectId(_clientAppId),
+                    LogRedactionService.RedactUserIdentifier(_loginHint),
+                    wamResult.ExpiresOn);
+                return wamResult;
             }
 
             // System browser for tenant-owned custom applications.
             _logger?.LogInformation("Opening browser for authentication...");
-            return await _tokenAcquirer.AcquireSystemBrowserAsync(
+            var browserResult = await _tokenAcquirer.AcquireSystemBrowserAsync(
                 scopes,
                 _loginHint,
                 cancellationToken);
+            _logger?.LogDebug(
+                "Token issued via system browser sign-in (tenant: {TenantId}, clientApp: {ClientAppId}, loginHint: {LoginHint}, expiresOn: {ExpiresOn:O}).",
+                LogRedactionService.RedactTenantId(_tenantId),
+                LogRedactionService.RedactObjectId(_clientAppId),
+                LogRedactionService.RedactUserIdentifier(_loginHint),
+                browserResult.ExpiresOn);
+            return browserResult;
         }
         catch (PlatformNotSupportedException ex)
         {
@@ -778,7 +806,12 @@ public sealed class MsalBrowserCredential : TokenCredential
                     cachedAccount,
                     forceRefresh: false,
                     cancellationToken);
-                _logger?.LogDebug("Acquired token silently, skipping device code prompt.");
+                _logger?.LogDebug(
+                    "Token issued silently before device code (tenant: {TenantId}, clientApp: {ClientAppId}, account: {User}, expiresOn: {ExpiresOn:O}).",
+                    LogRedactionService.RedactTenantId(_tenantId),
+                    LogRedactionService.RedactObjectId(_clientAppId),
+                    LogRedactionService.RedactUserIdentifier(cachedAccount.Username),
+                    silentResult.ExpiresOn);
                 return silentResult;
             }
             catch (MsalUiRequiredException)
@@ -809,7 +842,11 @@ public sealed class MsalBrowserCredential : TokenCredential
                 _logger,
                 cancellationToken);
 
-            _logger?.LogDebug("Successfully acquired token via device code authentication.");
+            _logger?.LogDebug(
+                "Token issued via device code sign-in (tenant: {TenantId}, clientApp: {ClientAppId}, expiresOn: {ExpiresOn:O}).",
+                LogRedactionService.RedactTenantId(_tenantId),
+                LogRedactionService.RedactObjectId(_clientAppId),
+                deviceCodeResult.ExpiresOn);
             return deviceCodeResult;
         }
         catch (MsalException msalEx) when (

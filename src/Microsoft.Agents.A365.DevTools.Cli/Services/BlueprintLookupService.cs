@@ -201,10 +201,21 @@ public class BlueprintLookupService
 
             if (selectedMatch is null)
             {
-                var errorMessage = string.IsNullOrWhiteSpace(preferredObjectId)
-                    ? $"Multiple blueprints were found with display name '{displayName}'."
-                    : $"Multiple blueprints were found with display name '{displayName}', but none matched the stored object ID '{preferredObjectId}'.";
-                _logger.LogWarning("{ErrorMessage}", errorMessage);
+                string errorMessage;
+                if (string.IsNullOrWhiteSpace(preferredObjectId))
+                {
+                    errorMessage = $"Multiple blueprints were found with display name '{displayName}'.";
+                    _logger.LogWarning("Multiple blueprints were found with display name '{DisplayName}'.", displayName);
+                }
+                else
+                {
+                    errorMessage = $"Multiple blueprints were found with display name '{displayName}', but none matched the stored object ID '{preferredObjectId}'.";
+                    _logger.LogWarning(
+                        "Multiple blueprints were found with display name '{DisplayName}', but none matched the stored object ID '{StoredObjectId}'.",
+                        displayName,
+                        preferredObjectId);
+                }
+
                 return new BlueprintLookupResult
                 {
                     Found = false,

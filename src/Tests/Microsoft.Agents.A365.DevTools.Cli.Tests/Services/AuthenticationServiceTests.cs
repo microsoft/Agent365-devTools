@@ -1224,5 +1224,153 @@ public class AuthenticationServiceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task GetAccessTokenAsync_KeepsConsoleInfoReadable_AndPseudonymizesDebugAndLocalFileLog()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string upn = "alice.admin@contoso.onmicrosoft.com";
+        var jwt = BuildJwt(new { tid = tenantId, upn });
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-auth-log-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var logPath = Path.Combine(tempDir, "a365.setup.log");
+
+        var debugMessages = new List<string>();
+        var infoMessages = new List<string>();
+        var mockLogger = Substitute.For<ILogger<AuthenticationService>>();
+        mockLogger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci =>
+            {
+                var level = ci.ArgAt<LogLevel>(0);
+                var text = ci.ArgAt<object>(2)?.ToString() ?? string.Empty;
+                if (level == LogLevel.Debug) debugMessages.Add(text);
+                if (level == LogLevel.Information) infoMessages.Add(text);
+            });
+
+        // Requirement update Info-level auth context stays readable on
+        // interactive stdout so operators can verify their active account, while Debug audit logs
+        // and the persisted FileLoggerProvider runtime log pseudonymize UPN and tenant ID.
+        var mockSut = new SequencedAuthenticationService(mockLogger, [new StubTokenCredential(jwt, DateTimeOffset.UtcNow.AddHours(1))]);
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Debug);
+            builder.AddProvider(new FileLoggerProvider(logPath));
+        });
+        var fileSut = new SequencedAuthenticationService(
+            loggerFactory.CreateLogger<AuthenticationService>(),
+            [new StubTokenCredential(jwt, DateTimeOffset.UtcNow.AddHours(1))]);
+
+        try
+        {
+            await mockSut.GetAccessTokenAsync(
+                "https://graph.microsoft.com",
+                tenantId: tenantId,
+                forceRefresh: true,
+                useInteractiveBrowser: true,
+                userId: upn);
+
+            await fileSut.GetAccessTokenAsync(
+                "https://graph.microsoft.com",
+                tenantId: tenantId,
+                forceRefresh: true,
+                useInteractiveBrowser: true,
+                userId: upn);
+
+            var expectedUpnAlias = LogRedactionService.RedactUserIdentifier(upn);
+            var expectedTidAlias = LogRedactionService.RedactTenantId(tenantId);
+
+            infoMessages.Should().Contain(m =>
+                    m.Contains("Authentication context:", StringComparison.Ordinal)
+                    && m.Contains(upn, StringComparison.Ordinal)
+                    && m.Contains(tenantId, StringComparison.Ordinal),
+                because: "interactive Information output must stay readable so operators can confirm the active sign-in account and tenant");
+            debugMessages.Should().Contain(m =>
+                    m.Contains("Token issued for", StringComparison.Ordinal)
+                    && m.Contains($"observedUser: {expectedUpnAlias}", StringComparison.Ordinal)
+                    && m.Contains($"observedTenant: {expectedTidAlias}", StringComparison.Ordinal),
+                because: "Debug token-issuance audit logs must emit deterministic pseudonyms for observed identity");
+            debugMessages.Should().NotContain(m => m.Contains(upn, StringComparison.OrdinalIgnoreCase),
+                because: "Debug logs must never record raw user UPNs or login hints");
+            debugMessages.Should().NotContain(m => m.Contains(tenantId, StringComparison.OrdinalIgnoreCase),
+                because: "Debug logs must never record raw tenant IDs");
+
+            var fileLog = await File.ReadAllTextAsync(logPath);
+            fileLog.Should().Contain("Authentication context:",
+                because: "the local runtime log must retain the auth context security audit event");
+            fileLog.Should().Contain(expectedUpnAlias,
+                because: "FileLoggerProvider must pseudonymize {User} in the local runtime log");
+            fileLog.Should().Contain(expectedTidAlias,
+                because: "FileLoggerProvider must pseudonymize {TenantId} in the local runtime log");
+            fileLog.Should().NotContain(upn,
+                because: "persisted local CLI logs must not record raw UPNs/login hints to the persisted local CLI log");
+            fileLog.Should().NotContain(tenantId,
+                because: "persisted local CLI logs must not record raw tenant IDs to the persisted local CLI log");
+        }
+        finally
+        {
+            mockSut.ClearCache();
+            fileSut.ClearCache();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task GetAccessTokenAsync_WhenTokenClaimsUnreadable_SeparatesRequestedHintFromObservedIdentity()
+    {
+        const string requestedTenant = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string requestedHint = "requested.user@contoso.onmicrosoft.com";
+
+        var infoMessages = new List<string>();
+        var debugMessages = new List<string>();
+        var logger = Substitute.For<ILogger<AuthenticationService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci =>
+            {
+                var level = ci.ArgAt<LogLevel>(0);
+                var text = ci.ArgAt<object>(2)?.ToString() ?? string.Empty;
+                if (level == LogLevel.Information) infoMessages.Add(text);
+                if (level == LogLevel.Debug) debugMessages.Add(text);
+            });
+
+        // Opaque non-JWT token has no readable upn or tid claims.
+        var sut = new SequencedAuthenticationService(
+            logger,
+            [new StubTokenCredential("opaque-token-no-claims", DateTimeOffset.UtcNow.AddHours(1))]);
+
+        try
+        {
+            await sut.GetAccessTokenAsync(
+                "https://graph.microsoft.com",
+                tenantId: requestedTenant,
+                forceRefresh: true,
+                useInteractiveBrowser: true,
+                userId: requestedHint);
+
+            infoMessages.Should().Contain(m =>
+                    m.Contains("Authentication context: API calls will use user (unknown) in tenant (unknown)", StringComparison.Ordinal),
+                because: "AuthenticationService must not claim API calls will use an unverified requested loginHint when JWT claims are unreadable");
+            infoMessages.Should().NotContain(m => m.Contains(requestedHint, StringComparison.OrdinalIgnoreCase),
+                because: "the unverified requested loginHint must not be reported as the active signed-in user");
+            debugMessages.Should().Contain(m =>
+                    m.Contains($"requestedLoginHint: {LogRedactionService.RedactUserIdentifier(requestedHint)}", StringComparison.Ordinal)
+                    && m.Contains("observedUser: unknown", StringComparison.Ordinal)
+                    && m.Contains($"requestedTenant: {LogRedactionService.RedactTenantId(requestedTenant)}", StringComparison.Ordinal)
+                    && m.Contains("observedTenant: unknown", StringComparison.Ordinal),
+                because: "Debug token audit logs must distinguish requested hints from observed token claims");
+        }
+        finally
+        {
+            sut.ClearCache();
+        }
+    }
+
     #endregion
 }

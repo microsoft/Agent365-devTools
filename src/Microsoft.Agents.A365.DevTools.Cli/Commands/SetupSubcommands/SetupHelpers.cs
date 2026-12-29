@@ -513,12 +513,19 @@ internal static class SetupHelpers
         // /applications — to avoid incorrectly falling through to the custom-app creation prompt.
         if (string.IsNullOrWhiteSpace(clientAppId) && graphApiService != null)
         {
-            logger.LogDebug("Checking for the first-party Agent 365 CLI application ({AppId})...",
-                AuthenticationConstants.WellKnownClientAppId);
+            logger.LogDebug(
+                "Checking for the first-party Agent 365 CLI application ({AppId}) in tenant {TenantId}...",
+                AuthenticationConstants.WellKnownClientAppId,
+                LogRedactionService.RedactTenantId(tenantId));
             var firstPartyLookup = await graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
                 tenantId, AuthenticationConstants.WellKnownClientAppId, ct);
             if (firstPartyLookup is null || !firstPartyLookup.IsSuccess)
             {
+                logger.LogDebug(
+                    "Bootstrap first-party service principal lookup failed (tenant: {TenantId}, appId: {AppId}, status: {StatusCode}).",
+                    LogRedactionService.RedactTenantId(tenantId),
+                    AuthenticationConstants.WellKnownClientAppId,
+                    firstPartyLookup?.StatusCode ?? 0);
                 throw ClientAppValidationException.FirstPartyServicePrincipalLookupFailed(
                     AuthenticationConstants.WellKnownClientAppId,
                     tenantId,
@@ -527,10 +534,20 @@ internal static class SetupHelpers
 
             if (!string.IsNullOrWhiteSpace(firstPartyLookup.ServicePrincipalId))
             {
+                logger.LogDebug(
+                    "Bootstrap first-party service principal resolved (tenant: {TenantId}, appId: {AppId}, spId: {SpId}, source: manager-provisioned-sp).",
+                    LogRedactionService.RedactTenantId(tenantId),
+                    AuthenticationConstants.WellKnownClientAppId,
+                    LogRedactionService.RedactObjectId(firstPartyLookup.ServicePrincipalId));
                 logger.LogInformation("Using the first-party Agent 365 CLI application ({AppId}).",
                     AuthenticationConstants.WellKnownClientAppId);
                 return AuthenticationConstants.WellKnownClientAppId;
             }
+
+            logger.LogDebug(
+                "Bootstrap first-party service principal absent (tenant: {TenantId}, appId: {AppId}); falling back to display-name lookup.",
+                LogRedactionService.RedactTenantId(tenantId),
+                AuthenticationConstants.WellKnownClientAppId);
         }
 
         if (string.IsNullOrWhiteSpace(clientAppId) && graphApiService != null)
@@ -541,6 +558,11 @@ internal static class SetupHelpers
                 tenantId,
                 AuthenticationConstants.WellKnownClientAppDisplayName,
                 ct);
+            logger.LogDebug(
+                "Bootstrap display-name lookup completed (tenant: {TenantId}, found: {Found}, clientAppId: {ClientAppId}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                !string.IsNullOrWhiteSpace(clientAppId),
+                LogRedactionService.RedactObjectId(clientAppId));
         }
 
         if (string.IsNullOrWhiteSpace(clientAppId))
@@ -898,7 +920,7 @@ internal static class SetupHelpers
             else if (results.AgentInstanceRegistered)
             {
                 var verb = (results.AgentRegistrationAlreadyExisted ? "reused" : "registered").PadRight(12);
-                logger.LogInformation(DryRunRow("  Agent Registration") + verb + "'{Name}'",
+                logger.LogInformation(DryRunRow("  Agent Registration") + verb + "'{DisplayName}'",
                     results.AgentRegistrationDisplayName ?? "unknown");
                 var sub = new string(' ', DryRunValCol);
                 logger.LogInformation(sub + "Registration ID:  {Id}", results.AgentInstanceId ?? "unknown");
@@ -1036,7 +1058,7 @@ internal static class SetupHelpers
             else if (results.AgentIdentityCreated)
             {
                 var identityVerb = (results.AgentIdentityAlreadyExisted ? "reused" : "created").PadRight(9);
-                logger.LogInformation(DryRunRow(5, "Agent identity") + identityVerb + " '{Name}' (ID: {Id})",
+                logger.LogInformation(DryRunRow(5, "Agent identity") + identityVerb + " '{DisplayName}' (ID: {Id})",
                     results.AgentIdentityDisplayName ?? "unknown", results.AgentIdentityId ?? "unknown");
             }
             else if (results.AgentIdentityFailed)
@@ -1060,7 +1082,7 @@ internal static class SetupHelpers
                 if (results.AgentInstanceRegistered)
                 {
                     var registrationVerb = (results.AgentRegistrationAlreadyExisted ? "reused" : "registered").PadRight(12);
-                    logger.LogInformation(DryRunRow(6, "Agent Registration") + registrationVerb + " '{Name}' (ID: {Id})",
+                    logger.LogInformation(DryRunRow(6, "Agent Registration") + registrationVerb + " '{DisplayName}' (ID: {Id})",
                         results.AgentRegistrationDisplayName ?? "unknown", results.AgentInstanceId ?? "unknown");
                 }
                 else if (results.AgentRegistrationFailed && results.AgentRegistrationFailureIsError)
@@ -1901,7 +1923,8 @@ internal static class SetupHelpers
         var audienceLabel = ConfigConstants.GetBlueprintAudienceLabel(
             ConfigConstants.ResolveBlueprintSignInAudience(blueprintSignInAudience, config?.AgentBlueprintSignInAudience));
 
-        var cmdArgs = string.Join(' ', rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)));
+        var filteredArgs = rawArgs.Where(a => !a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var cmdArgs = CommandStringHelper.FormatArgumentsForConsole(filteredArgs);
         logger.LogInformation("Dry run: a365 {Args} --dry-run", cmdArgs);
         logger.LogInformation("");
         logger.LogInformation("The following steps would be performed.");

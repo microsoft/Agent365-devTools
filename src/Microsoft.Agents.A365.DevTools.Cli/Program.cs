@@ -424,24 +424,9 @@ class Program
     }
 
     /// <summary>
-    /// Detects which command is being executed from command-line arguments.
-    /// Used for command-specific log file naming.
+    /// Detects a recognized root command from the first CLI token for command-specific log naming,
+    /// falling back to a fixed safe name so option values never become log filenames (Rules 3 &amp; 5).
     /// </summary>
-    private static string DetectCommandName(string[] args)
-    {
-        if (args.Length == 0)
-            return "default";
-
-        // First non-option argument is typically the command
-        // Skip arguments starting with - or --
-        var command = args.FirstOrDefault(arg => !arg.StartsWith("-"));
-
-        if (string.IsNullOrWhiteSpace(command))
-            return "default";
-
-        // Normalize command name for file system
-        return command.ToLowerInvariant()
-            .Replace(" ", "-")
-            .Replace("_", "-");
-    }
+    internal static string DetectCommandName(string[] args) =>
+        Constants.CommandNames.ResolveLogCommandName(args);
 }

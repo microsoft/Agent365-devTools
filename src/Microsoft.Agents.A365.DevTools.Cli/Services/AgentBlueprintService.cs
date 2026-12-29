@@ -28,6 +28,14 @@ public class AgentBlueprintService
     }
 
     /// <summary>
+    /// Last Graph delete outcomes observed by blueprint, identity, and user delete methods so
+    /// callers can distinguish confirmed deletions from HTTP 404 (already-absent) responses.
+    /// </summary>
+    internal GraphApiService.GraphDeleteOutcome? LastBlueprintDeleteOutcome { get; private set; }
+    internal GraphApiService.GraphDeleteOutcome? LastIdentityDeleteOutcome { get; private set; }
+    internal GraphApiService.GraphDeleteOutcome? LastUserDeleteOutcome { get; private set; }
+
+    /// <summary>
     /// Gets or sets the custom client app ID to use for Microsoft Graph authentication.
     /// This delegates to the underlying GraphApiService.
     /// </summary>
@@ -99,17 +107,29 @@ public class AgentBlueprintService
 
             var deletePath = $"/beta/applications/{blueprintId}/microsoft.graph.agentIdentityBlueprint";
 
-            // Use GraphDeleteAsync with the special scopes required for blueprint operations
-            var success = await _graphApiService.GraphDeleteAsync(
+            // Use GraphDeleteWithOutcomeAsync so audit logs distinguish deleted vs already-absent (404) vs failed.
+            var outcome = await _graphApiService.GraphDeleteWithOutcomeAsync(
                 tenantId,
                 deletePath,
                 cancellationToken,
                 treatNotFoundAsSuccess: true,
                 scopes: requiredScopes);
+            LastBlueprintDeleteOutcome = outcome;
+            var success = outcome != GraphApiService.GraphDeleteOutcome.Failed;
 
-            if (success)
+            _logger.LogDebug(
+                "Agent blueprint deletion outcome (tenant: {TenantId}, blueprintId: {BlueprintId}, outcome: {Outcome}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(blueprintId),
+                GraphApiService.FormatDeleteOutcome(outcome));
+
+            if (outcome == GraphApiService.GraphDeleteOutcome.Deleted)
             {
                 _logger.LogInformation("Agent blueprint application deleted successfully");
+            }
+            else if (outcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent)
+            {
+                _logger.LogInformation("Agent blueprint application was already absent in Entra ID");
             }
             else
             {
@@ -120,6 +140,7 @@ public class AgentBlueprintService
         }
         catch (Exception ex)
         {
+            LastBlueprintDeleteOutcome = GraphApiService.GraphDeleteOutcome.Failed;
             _logger.LogError(ex, "Exception deleting agent blueprint application");
             return false;
         }
@@ -151,16 +172,24 @@ public class AgentBlueprintService
 
             var deletePath = $"/beta/servicePrincipals/{applicationId}";
 
-            // Use GraphDeleteAsync with the correct scope for agent identity deletion
-            return await _graphApiService.GraphDeleteAsync(
+            // Use GraphDeleteWithOutcomeAsync so audit logs distinguish deleted vs already-absent (404) vs failed.
+            var outcome = await _graphApiService.GraphDeleteWithOutcomeAsync(
                 tenantId,
                 deletePath,
                 cancellationToken,
                 treatNotFoundAsSuccess: true,
                 scopes: requiredScopes);
+            LastIdentityDeleteOutcome = outcome;
+            _logger.LogDebug(
+                "Agent identity deletion outcome (tenant: {TenantId}, applicationId: {ApplicationId}, outcome: {Outcome}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(applicationId),
+                GraphApiService.FormatDeleteOutcome(outcome));
+            return outcome != GraphApiService.GraphDeleteOutcome.Failed;
         }
         catch (Exception ex)
         {
+            LastIdentityDeleteOutcome = GraphApiService.GraphDeleteOutcome.Failed;
             _logger.LogError(ex, "Exception deleting agent identity application");
             return false;
         }
@@ -364,7 +393,7 @@ public class AgentBlueprintService
     }
 
     /// <summary>
-    /// Deletes an agentic user from Entra ID using the agentUsers beta endpoint.
+    /// Deletes an agentic user from Entra ID using the Microsoft Graph agentUser beta endpoint.
     /// </summary>
     /// <param name="tenantId">The tenant ID for authentication.</param>
     /// <param name="agentUserId">The object ID of the agentic user to delete.</param>
@@ -379,25 +408,36 @@ public class AgentBlueprintService
         {
             _logger.LogInformation("Deleting agentic user: {AgentUserId}", agentUserId);
 
-            var requiredScopes = new[] { AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope };
-            var deletePath = $"/beta/agentUsers/{agentUserId}";
+            var requiredScopes = new[] { AuthenticationConstants.AgentIdUserReadWriteAllScope };
+            var deletePath = $"/beta/users/microsoft.graph.agentUser/{agentUserId}";
 
-            var success = await _graphApiService.GraphDeleteAsync(
+            var outcome = await _graphApiService.GraphDeleteWithOutcomeAsync(
                 tenantId,
                 deletePath,
                 cancellationToken,
                 treatNotFoundAsSuccess: true,
                 scopes: requiredScopes);
+            LastUserDeleteOutcome = outcome;
+            var success = outcome != GraphApiService.GraphDeleteOutcome.Failed;
 
-            if (success)
+            if (outcome == GraphApiService.GraphDeleteOutcome.Deleted)
                 _logger.LogInformation("Agentic user deleted successfully");
+            else if (outcome == GraphApiService.GraphDeleteOutcome.AlreadyAbsent)
+                _logger.LogInformation("Agentic user was already absent in Entra ID");
             else
                 _logger.LogError("Failed to delete agentic user: {AgentUserId}", agentUserId);
+
+            _logger.LogDebug(
+                "Agentic user deletion outcome (tenant: {TenantId}, agentUserId: {AgentUserId}, outcome: {Outcome}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(agentUserId),
+                GraphApiService.FormatDeleteOutcome(outcome));
 
             return success;
         }
         catch (Exception ex)
         {
+            LastUserDeleteOutcome = GraphApiService.GraphDeleteOutcome.Failed;
             _logger.LogError(ex, "Exception deleting agentic user: {AgentUserId}", agentUserId);
             return false;
         }

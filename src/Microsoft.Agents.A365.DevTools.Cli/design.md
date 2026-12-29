@@ -425,7 +425,7 @@ Because the two permission layers require different roles, the CLI supports a tw
 
 The entry point handles:
 
-1. **Logging Configuration** - `Microsoft.Extensions.Logging` with clean console and file sinks (per-command log file under `%LocalAppData%`)
+1. **Logging Configuration** - `Microsoft.Extensions.Logging` with clean console and file sinks (per-command log file under `%LocalAppData%`). Local file logs redact secrets and tokens completely and replace tenant IDs, UPNs, agent names, object IDs, and OS usernames with deterministic 8-hex SHA-256 pseudonyms (`tid:`, `upn:`, `agent:`, `obj:`, `user:`) for local correlation (not keyed encryption); `a365 logs export` exports only recognized command logs with session-scoped aliases for external sharing.
 2. **Service Resolution** - Services are registered in a DI container (ServiceCollection/ServiceProvider) and passed to `CreateCommand` factory methods
 3. **Command Registration** - `System.CommandLine` `RootCommand` with subcommands added via `AddCommand`
 4. **Exception Handling** - `CommandLineBuilder` middleware + `ExceptionHandler` for user-friendly messages
