@@ -6,6 +6,7 @@ using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
 using System.CommandLine;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -226,6 +227,7 @@ public class PublishCommand
                     return;
                 }
 
+                Dictionary<string, byte[]> snapshotBytes;
                 if (!Directory.Exists(manifestDir))
                 {
                     logger.LogInformation("Extracting manifest templates...");
@@ -235,6 +237,16 @@ public class PublishCommand
                     {
                         logger.LogError("Failed to extract manifest templates from embedded resources.");
                         return;
+                    }
+
+                    snapshotBytes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var fileName in ArtifactIntegrityHelper.ManifestSourceFileNames)
+                    {
+                        var filePath = Path.Combine(manifestDir, fileName);
+                        if (File.Exists(filePath))
+                        {
+                            snapshotBytes[fileName] = await File.ReadAllBytesAsync(filePath, ct);
+                        }
                     }
                 }
                 else
@@ -261,32 +273,46 @@ public class PublishCommand
                             return;
                         }
                     }
+
+                    snapshotBytes = new Dictionary<string, byte[]>(priorIntegrity.CapturedFileContents, StringComparer.OrdinalIgnoreCase);
                 }
 
-                if (!File.Exists(agenticUserManifestPath))
+                if (!snapshotBytes.ContainsKey("agenticUserTemplateManifest.json"))
                 {
                     if (!manifestTemplateService.EnsureTemplateFile(manifestDir, "agenticUserTemplateManifest.json"))
                     {
                         logger.LogError("Failed to extract agenticUserTemplateManifest.json from embedded resources.");
                         return;
                     }
+
+                    snapshotBytes["agenticUserTemplateManifest.json"] = await File.ReadAllBytesAsync(agenticUserManifestPath, ct);
                 }
 
-                if (!File.Exists(manifestPath))
+                if (!snapshotBytes.TryGetValue("manifest.json", out var capturedManifestBytes))
                 {
                     logger.LogError("Manifest not found: {Path}", manifestPath);
                     return;
                 }
 
-                var updatedManifest = await UpdateManifestFileAsync(displayName, blueprintId, manifestPath);
-                var updatedAgenticUserManifest = await UpdateAgenticUserManifestTemplateFileAsync(blueprintId, agenticUserManifestPath);
+                // Transform the verified/approved in-memory snapshot and hash those exact output bytes
+                // so intervening edits to manifests or icons cannot slip into the baseline unapproved.
+                var updatedManifest = UpdateManifestJson(displayName, blueprintId, DecodeUtf8WithoutBom(capturedManifestBytes));
+                var updatedAgenticUserManifest = UpdateAgenticUserManifestJson(
+                    blueprintId,
+                    DecodeUtf8WithoutBom(snapshotBytes["agenticUserTemplateManifest.json"]));
                 var updatedManifestNode = JsonNode.Parse(updatedManifest);
                 var shortName = GetManifestStringValue(updatedManifestNode?["name"]?["short"]);
 
-                await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, updatedManifest, logger, cancellationToken: ct);
-                await FileSecurityHelper.WriteAllTextRestrictedAsync(agenticUserManifestPath, updatedAgenticUserManifest, logger, cancellationToken: ct);
-                await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
-                    manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct);
+                var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+                var updatedManifestBytes = utf8NoBom.GetBytes(updatedManifest);
+                var updatedAgenticUserBytes = utf8NoBom.GetBytes(updatedAgenticUserManifest);
+
+                await FileSecurityHelper.WriteAllBytesRestrictedAsync(manifestPath, updatedManifestBytes, logger, ct);
+                await FileSecurityHelper.WriteAllBytesRestrictedAsync(agenticUserManifestPath, updatedAgenticUserBytes, logger, ct);
+                snapshotBytes["manifest.json"] = updatedManifestBytes;
+                snapshotBytes["agenticUserTemplateManifest.json"] = updatedAgenticUserBytes;
+                await ArtifactIntegrityHelper.WriteManifestChecksumsFromBytesAsync(
+                    manifestDir, blueprintId, snapshotBytes, logger, ct);
 
                 logger.LogInformation("Manifest updated: {Path}", manifestPath);
                 logger.LogInformation("");
@@ -423,8 +449,8 @@ public class PublishCommand
 
         FileSecurityHelper.RestrictFilePermissions(manifestPath, logger);
         FileSecurityHelper.RestrictFilePermissions(agenticUserManifestPath, logger);
-        await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
-            manifestDir, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, logger, ct).ConfigureAwait(false);
+        await ArtifactIntegrityHelper.WriteManifestChecksumsFromBytesAsync(
+            manifestDir, blueprintId, postEditIntegrity.VerifiedFileContents, logger, ct).ConfigureAwait(false);
         return true;
     }
 
@@ -456,10 +482,11 @@ public class PublishCommand
         logger.LogInformation("Run without --dry-run to write the manifest files and create the zip.");
     }
 
-    private static async Task<string> UpdateManifestFileAsync(string? displayName, string blueprintId, string manifestPath)
+    private static string DecodeUtf8WithoutBom(byte[] bytes)
     {
-        var manifestText = await File.ReadAllTextAsync(manifestPath);
-        return UpdateManifestJson(displayName, blueprintId, manifestText);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        return Encoding.UTF8.GetString(bytes);
     }
 
     private static string UpdateManifestJson(string? displayName, string blueprintId, string manifestText)
@@ -515,12 +542,6 @@ public class PublishCommand
            valueNode.TryGetValue<string>(out var value)
             ? value
             : null;
-
-    private static async Task<string> UpdateAgenticUserManifestTemplateFileAsync(string blueprintId, string agenticUserManifestPath)
-    {
-        var contents = await File.ReadAllTextAsync(agenticUserManifestPath);
-        return UpdateAgenticUserManifestJson(blueprintId, contents);
-    }
 
     private static string UpdateAgenticUserManifestJson(string blueprintId, string contents)
     {

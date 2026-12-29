@@ -3,6 +3,7 @@
 
 using System.IO.Compression;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Agents.A365.DevTools.Cli.Helpers;
@@ -208,7 +209,14 @@ public class ManifestTemplateService
                     priorIntegrity.FailureReason);
             }
 
-            var manifestText = await File.ReadAllTextAsync(manifestPath);
+            var snapshotBytes = new Dictionary<string, byte[]>(priorIntegrity.CapturedFileContents, StringComparer.OrdinalIgnoreCase);
+            if (!snapshotBytes.TryGetValue("manifest.json", out var capturedManifestBytes))
+            {
+                _logger.LogError("Manifest file not found at {Path}", manifestPath);
+                return false;
+            }
+
+            var manifestText = DecodeUtf8WithoutBom(capturedManifestBytes);
             var manifestNode = JsonNode.Parse(manifestText) ?? new JsonObject();
 
             // Update top-level id
@@ -254,30 +262,35 @@ public class ManifestTemplateService
                 webInfo["resource"] = $"api://{blueprintId}";
             }
 
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             var updatedManifest = manifestNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, updatedManifest, _logger);
+            var updatedManifestBytes = utf8NoBom.GetBytes(updatedManifest);
+            await FileSecurityHelper.WriteAllBytesRestrictedAsync(manifestPath, updatedManifestBytes, _logger);
+            snapshotBytes["manifest.json"] = updatedManifestBytes;
             _logger.LogInformation("Updated manifest.json with blueprint ID: {Id}", blueprintId);
 
-            // Update agenticUserTemplateManifest.json
+            // Update agenticUserTemplateManifest.json from the captured snapshot
             var templateManifestPath = Path.Combine(workingDirectory, "agenticUserTemplateManifest.json");
-            if (!File.Exists(templateManifestPath))
+            if (!snapshotBytes.TryGetValue("agenticUserTemplateManifest.json", out var capturedTemplateBytes))
             {
                 _logger.LogError("Template manifest file not found at {Path}", templateManifestPath);
                 return false;
             }
 
-            var templateText = await File.ReadAllTextAsync(templateManifestPath);
+            var templateText = DecodeUtf8WithoutBom(capturedTemplateBytes);
             var templateNode = JsonNode.Parse(templateText) ?? new JsonObject();
 
             // Update agentIdentityBlueprintId (this replaces the old webApplicationInfo.id logic)
             templateNode["agentIdentityBlueprintId"] = blueprintId;
 
             var updatedTemplate = templateNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            await FileSecurityHelper.WriteAllTextRestrictedAsync(templateManifestPath, updatedTemplate, _logger);
+            var updatedTemplateBytes = utf8NoBom.GetBytes(updatedTemplate);
+            await FileSecurityHelper.WriteAllBytesRestrictedAsync(templateManifestPath, updatedTemplateBytes, _logger);
+            snapshotBytes["agenticUserTemplateManifest.json"] = updatedTemplateBytes;
             _logger.LogInformation("Updated agenticUserTemplateManifest.json with agentIdentityBlueprintId: {Id}", blueprintId);
 
-            await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(
-                workingDirectory, blueprintId, ArtifactIntegrityHelper.ManifestSourceFileNames, _logger);
+            await ArtifactIntegrityHelper.WriteManifestChecksumsFromBytesAsync(
+                workingDirectory, blueprintId, snapshotBytes, _logger);
 
             return true;
         }
@@ -286,6 +299,13 @@ public class ManifestTemplateService
             _logger.LogError(ex, "Failed to update manifest identifiers");
             return false;
         }
+    }
+
+    private static string DecodeUtf8WithoutBom(byte[] bytes)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        return Encoding.UTF8.GetString(bytes);
     }
 
     /// <summary>

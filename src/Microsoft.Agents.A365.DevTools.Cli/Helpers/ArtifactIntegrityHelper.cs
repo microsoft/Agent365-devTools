@@ -60,6 +60,12 @@ public sealed class ManifestIntegrityResult
     /// reused directly for zip packaging to eliminate verify-then-read TOCTOU races.
     /// </summary>
     internal Dictionary<string, byte[]> VerifiedFileContents { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Exact manifest source file bytes captured at the start of verification, including when
+    /// an intentional modification is subsequently approved for re-baselining.
+    /// </summary>
+    internal Dictionary<string, byte[]> CapturedFileContents { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -201,6 +207,47 @@ public static class ArtifactIntegrityHelper
         ArgumentNullException.ThrowIfNull(fileNames);
 
         var metadata = BuildChecksumMetadata(manifestDirectory, agentBlueprintId, fileNames);
+        var checksumPath = Path.Combine(manifestDirectory, ChecksumFileName);
+        var json = JsonSerializer.Serialize(metadata, SerializerOptions);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(checksumPath, json, logger, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        return metadata;
+    }
+
+    /// <summary>
+    /// Writes owner-only SHA-256 checksum metadata directly from an in-memory snapshot of allowlisted
+    /// artifact bytes, avoiding re-reading files from disk after verification or approval.
+    /// </summary>
+    internal static async Task<ManifestChecksumMetadata> WriteManifestChecksumsFromBytesAsync(
+        string manifestDirectory,
+        string? agentBlueprintId,
+        IReadOnlyDictionary<string, byte[]> fileContents,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(manifestDirectory);
+        ArgumentNullException.ThrowIfNull(fileContents);
+
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (fileName, bytes) in fileContents)
+        {
+            if (!IsAllowedArtifactFileName(fileName))
+            {
+                throw new ArgumentException($"Artifact file name '{fileName}' is not an allowed manifest artifact.", nameof(fileContents));
+            }
+
+            files[fileName] = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        }
+
+        var metadata = new ManifestChecksumMetadata
+        {
+            Algorithm = ExpectedAlgorithm,
+            AgentBlueprintId = agentBlueprintId,
+            UpdatedAtUtc = DateTime.UtcNow,
+            Files = files
+        };
+
         var checksumPath = Path.Combine(manifestDirectory, ChecksumFileName);
         var json = JsonSerializer.Serialize(metadata, SerializerOptions);
         await FileSecurityHelper.WriteAllTextRestrictedAsync(checksumPath, json, logger, cancellationToken: cancellationToken)
@@ -491,6 +538,11 @@ public static class ArtifactIntegrityHelper
             }
 
             VerifyManifestBlueprintIds(capturedFiles, authoritativeBlueprintId, result);
+        }
+
+        foreach (var (fileName, bytes) in capturedFiles)
+        {
+            result.CapturedFileContents[fileName] = bytes;
         }
 
         if (result.IsValid)

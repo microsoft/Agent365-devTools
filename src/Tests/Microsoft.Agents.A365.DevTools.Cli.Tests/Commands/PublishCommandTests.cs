@@ -804,4 +804,61 @@ public class PublishCommandTests : IDisposable
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
         }
     }
+
+    [Fact]
+    public async Task PublishCommand_WhenIconMutatedDuringConfirmation_RejectsInterveningEditAndAbortsPackaging()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var manifestDir = Path.Combine(tempDir, "manifest");
+        Directory.CreateDirectory(manifestDir);
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+
+        try
+        {
+            _manifestTemplateService.ExtractTemplates(manifestDir).Should().BeTrue();
+            (await _manifestTemplateService.UpdateManifestIdentifiersAsync(manifestDir, blueprintId, "Original Agent")).Should().BeTrue();
+
+            // Simulate an intentional edit to manifest.json that will require confirmation.
+            var manifestPath = Path.Combine(manifestDir, "manifest.json");
+            var edited = (await File.ReadAllTextAsync(manifestPath)).Replace("Original Agent", "Approved Edit");
+            await File.WriteAllTextAsync(manifestPath, edited);
+
+            var colorIconPath = Path.Combine(manifestDir, "color.png");
+            var originalIconHash = ArtifactIntegrityHelper.ComputeFileSha256(colorIconPath);
+
+            // While confirmation is open, an intervening process tampers with color.png on disk.
+            var confirmationProvider = Substitute.For<IConfirmationProvider>();
+            confirmationProvider.ConfirmAsync(Arg.Any<string>()).Returns(async _ =>
+            {
+                await File.WriteAllBytesAsync(colorIconPath, [0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00, 0xDE, 0xAD]);
+                return true;
+            });
+
+            _configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(new Agent365Config
+            {
+                AgentBlueprintId = blueprintId,
+                AgentBlueprintDisplayName = "Approved Edit",
+                TenantId = "12345678-1234-1234-1234-123456789012",
+                DeploymentProjectPath = tempDir
+            });
+
+            var root = new RootCommand();
+            root.AddCommand(PublishCommand.CreateCommand(
+                _logger, _configService, _manifestTemplateService, confirmationProvider: confirmationProvider));
+
+            var exitCode = await root.InvokeAsync(["publish"]);
+
+            exitCode.Should().Be(1,
+                because: "checksum refresh must hash the verified/approved snapshot so an intervening icon edit fails packaging");
+            File.Exists(Path.Combine(manifestDir, "manifest.zip")).Should().BeFalse(
+                because: "packaging must abort rather than silently including an unapproved intervening edit");
+            var checksumJson = await File.ReadAllTextAsync(Path.Combine(manifestDir, ArtifactIntegrityHelper.ChecksumFileName));
+            checksumJson.Should().Contain(originalIconHash,
+                because: "manifest.checksums.json must preserve the approved snapshot hash for unchanged assets");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
 }

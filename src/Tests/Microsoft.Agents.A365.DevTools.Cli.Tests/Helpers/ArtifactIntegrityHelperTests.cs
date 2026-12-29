@@ -302,6 +302,32 @@ public sealed class ArtifactIntegrityHelperTests : IDisposable
             .Should().Be(verifiedManifestSha256);
     }
 
+    [Fact]
+    public async Task WriteManifestChecksumsFromBytesAsync_HashesCapturedSnapshotInsteadOfModifiedDiskFile()
+    {
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+        (await _service.UpdateManifestIdentifiersAsync(_tempDir, blueprintId, "Snapshot Agent")).Should().BeTrue();
+
+        var integrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, expectedBlueprintId: blueprintId);
+        integrity.IsValid.Should().BeTrue();
+        var originalIconHash = Convert.ToHexStringLower(
+            System.Security.Cryptography.SHA256.HashData(integrity.CapturedFileContents["color.png"]));
+
+        // Mutate color.png on disk after snapshot capture, then refresh checksums from captured bytes.
+        await File.WriteAllBytesAsync(Path.Combine(_tempDir, "color.png"), [0x01, 0x02, 0x03, 0x04]);
+        var metadata = await ArtifactIntegrityHelper.WriteManifestChecksumsFromBytesAsync(
+            _tempDir, blueprintId, integrity.CapturedFileContents, _logger);
+
+        metadata.Files["color.png"].Should().Be(originalIconHash,
+            because: "WriteManifestChecksumsFromBytesAsync must hash the verified snapshot bytes rather than re-reading tampered files from disk");
+
+        var recheck = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, expectedBlueprintId: blueprintId);
+        recheck.IsValid.Should().BeFalse(
+            because: "subsequent verification must detect the unapproved post-snapshot icon mutation");
+        recheck.ModifiedFiles.Should().Contain("color.png");
+    }
+
     private sealed class PostVerifyTamperingManifestTemplateService(
         ILogger<ManifestTemplateService> logger,
         string pathToTamper) : ManifestTemplateService(logger)
