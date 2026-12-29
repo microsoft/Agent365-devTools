@@ -360,4 +360,68 @@ public class CommandStringHelperTests
         result.Should().Contain(@"'C:\Users\Example User\a365.config.json'",
             because: "Windows paths containing a drive colon do not start with '-' and must be quoted as a single argument");
     }
+
+    [Fact]
+    public void FormatForDisplayAndConsole_MalformedMissingValueBeforeSecretOption_StillRedactsSecretValue()
+    {
+        const string fixtureOpaqueValue = "synthetic-opaque-secret-42!";
+
+        var displayResult = CommandStringHelper.FormatForDisplay(
+            "a365",
+            ["develop-mcp", "register-external-mcp-server", "--service-tree-id", "--idp-client-secret", fixtureOpaqueValue]);
+        var displayInlineResult = CommandStringHelper.FormatForDisplay(
+            "a365",
+            ["setup", "all", "--agent-name", $"--idp-client-secret={fixtureOpaqueValue}"]);
+        var displayChainedSecretResult = CommandStringHelper.FormatForDisplay(
+            "a365",
+            ["develop-mcp", "--auth-token", "--idp-client-secret", fixtureOpaqueValue]);
+        var consoleChainedSecretResult = CommandStringHelper.FormatForConsole(
+            "a365",
+            ["develop-mcp", "--auth-token", "--idp-client-secret", fixtureOpaqueValue]);
+
+        displayResult.Should().NotContain(fixtureOpaqueValue,
+            because: "a missing value after --service-tree-id must not consume --idp-client-secret and expose its value");
+        displayResult.Should().Contain("--service-tree-id --idp-client-secret <redacted>",
+            because: "malformed option sequences must still recognize and redact the following secret option");
+        displayInlineResult.Should().NotContain(fixtureOpaqueValue,
+            because: "a missing value after --agent-name must not prevent inline --idp-client-secret= redaction");
+        displayInlineResult.Should().Contain("--agent-name --idp-client-secret=<redacted>",
+            because: "inline secret options after a valueless option must still be redacted");
+        displayChainedSecretResult.Should().NotContain(fixtureOpaqueValue,
+            because: "two adjacent secret options with the first missing its value must still redact the second option's value");
+        consoleChainedSecretResult.Should().NotContain(fixtureOpaqueValue,
+            because: "FormatForConsole must also preserve secret masking when two secret flags appear consecutively");
+    }
+
+    [Fact]
+    public void FormatForConsole_OptionsContainingDoubleQuotes_QuotesValuesCleanly()
+    {
+        var result = CommandStringHelper.FormatForConsole(
+            "a365",
+            [
+                "setup", "all",
+                "--agent-name", "Private\"PayrollBot",
+                "--agent-name=Private\"PayrollBot",
+                "--agent-name:Private\"PayrollBot",
+                "-nPrivate\"PayrollBot",
+                "-vnPrivate\"PayrollBot",
+                "--agent-name=O'Brien\"PayrollBot",
+                "-vnO'Brien\"PayrollBot"
+            ]);
+
+        result.Should().Contain("--agent-name 'Private\"PayrollBot'",
+            because: "values containing double quotes without whitespace must still be quoted so log redactors do not truncate at '\"'");
+        result.Should().Contain("--agent-name='Private\"PayrollBot'",
+            because: "inline '=' options containing double quotes must quote only the value");
+        result.Should().Contain("--agent-name:'Private\"PayrollBot'",
+            because: "inline ':' options containing double quotes must quote only the value");
+        result.Should().Contain("-n'Private\"PayrollBot'",
+            because: "attached -n options containing double quotes must keep -n outside quotes");
+        result.Should().Contain("-vn'Private\"PayrollBot'",
+            because: "bundled attached -vn options containing double quotes must keep -vn outside quotes");
+        result.Should().Contain("--agent-name=\"O'Brien\\\"PayrollBot\"",
+            because: "values containing both apostrophes and double quotes must escape inner double quotes inside double-quoted values");
+        result.Should().Contain("-vn\"O'Brien\\\"PayrollBot\"",
+            because: "bundled attached options containing both quote types must escape inner double quotes");
+    }
 }

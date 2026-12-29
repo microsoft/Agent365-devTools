@@ -1174,4 +1174,98 @@ public class LogRedactionServiceTests
         exported.RedactedContent.Should().Contain("Unrelated mode \"short\": \"ok\", \"full\": \"yes\"",
             because: "unrelated prose containing 'short' or 'full' keys must remain untouched");
     }
+
+    [Fact]
+    public void Redact_HistoricalSearchCredentialDryRunAndUserExistsLines_ScrubsNamesWhilePreservingStructure()
+    {
+        var historicalLog =
+            "[2026-10-01 10:00:00.000] [DBG] Searching for existing blueprint by display name: ConfidentialBoardBot Blueprint...\n" +
+            "[2026-10-01 10:00:01.000] [INF]   Credential Name: payroll-bot-fic\n" +
+            "[2026-10-01 10:00:02.000] [INF] Federated Identity Credential already exists (name: payroll-bot-fic)\n" +
+            "[2026-10-01 10:00:03.000] [INF]   2. Blueprint                    create (multi-tenant): ConfidentialBoardBot Blueprint\n" +
+            "[2026-10-01 10:00:04.000] [INF]   3. Blueprint                    create (single-tenant): O'Brien (West) Blueprint\n" +
+            "[2026-10-01 10:00:05.000] [INF]   2. Blueprint                    reuse: ConfidentialBoardBot Blueprint (ID: 48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[2026-10-01 10:00:06.000] [INF]   3. Blueprint                    create (multi-tenant)\n" +
+            "[2026-10-01 10:00:07.000] [INF]   5. Agent identity               create: ConfidentialBoardBot Identity\n" +
+            "[2026-10-01 10:00:08.000] [INF]   5. Agent identity               reuse: ConfidentialBoardBot Identity (ID: 06f722e1-3d94-471e-8758-d965ef268d5d)\n" +
+            "[2026-10-01 10:00:09.000] [INF]   6. Agent Registration           register: ConfidentialBoardBot Agent\n" +
+            "[2026-10-01 10:00:10.000] [INF]   6. Agent Registration           reuse: ConfidentialBoardBot Agent (ID: 77777777-8888-9999-aaaa-bbbbbbbbbbbb)\n" +
+            "[2026-10-01 10:00:11.000] [INF] User already exists: Payroll Bot User (payrollbot@contoso.onmicrosoft.com)\n" +
+            "[2026-10-01 10:00:12.000] [INF] User already exists: Payroll Bot (West) (payrollbot@contoso.onmicrosoft.com)\n";
+
+        var exported = _sut.Redact(historicalLog, Source);
+
+        exported.RedactedContent.Should().NotContain("ConfidentialBoardBot",
+            because: "historical blueprint search and dry-run plan rows must be scrubbed by logs export");
+        exported.RedactedContent.Should().NotContain("O'Brien",
+            because: "single-tenant dry-run blueprint names with apostrophes and parentheses must be scrubbed completely");
+        exported.RedactedContent.Should().NotContain("payroll-bot-fic",
+            because: "both Credential Name and Federated Identity Credential already exists lines must scrub credential names");
+        exported.RedactedContent.Should().NotContain("Payroll Bot",
+            because: "historical User already exists display names must be scrubbed on export");
+        exported.RedactedContent.Should().NotContain("payrollbot@contoso.onmicrosoft.com",
+            because: "UPNs in User already exists lines must remain redacted");
+
+        exported.RedactedContent.Should().Contain("Searching for existing blueprint by display name: <agent-1>...",
+            because: "Searching for existing blueprint by display name must preserve trailing ellipsis outside the redacted alias");
+        exported.RedactedContent.Should().Contain("Credential Name: <agent-2>",
+            because: "Credential Name lines must preserve the label and replace the credential name");
+        exported.RedactedContent.Should().Contain("Federated Identity Credential already exists (name: <agent-2>)",
+            because: "Federated Identity Credential already exists lines must preserve '(name: ...)' and share the alias with Credential Name");
+        exported.RedactedContent.Should().Contain("2. Blueprint                    create (multi-tenant): <agent-1>",
+            because: "dry-run Blueprint create rows must preserve the '(multi-tenant)' audience label and share the blueprint alias");
+        exported.RedactedContent.Should().Contain("3. Blueprint                    create (single-tenant): <agent-3>",
+            because: "dry-run Blueprint create rows must preserve the '(single-tenant)' audience label");
+        exported.RedactedContent.Should().Contain("2. Blueprint                    reuse: <agent-1> (ID: <id-1>)",
+            because: "dry-run Blueprint reuse rows must preserve the '(ID: ...)' suffix");
+        exported.RedactedContent.Should().Contain("3. Blueprint                    create (multi-tenant)\n",
+            because: "dry-run Blueprint create rows without a display name must remain intact");
+        exported.RedactedContent.Should().Contain("5. Agent identity               create: <agent-4>",
+            because: "dry-run Agent identity create rows must redact the display name");
+        exported.RedactedContent.Should().Contain("5. Agent identity               reuse: <agent-4> (ID: <id-2>)",
+            because: "dry-run Agent identity reuse rows must preserve the redacted ID suffix");
+        exported.RedactedContent.Should().Contain("6. Agent Registration           register: <agent-5>",
+            because: "dry-run Agent Registration register rows must redact the display name");
+        exported.RedactedContent.Should().Contain("6. Agent Registration           reuse: <agent-5> (ID: <id-3>)",
+            because: "dry-run Agent Registration reuse rows must preserve the redacted ID suffix");
+        exported.RedactedContent.Should().Contain("User already exists: <agent-6> (<email-1>)",
+            because: "User already exists lines must redact the display name while preserving the redacted UPN in parentheses");
+        exported.RedactedContent.Should().Contain("User already exists: <agent-7> (<email-1>)",
+            because: "User already exists display names containing parentheses must still separate the name from the trailing UPN");
+    }
+
+    [Fact]
+    public void ManifestNameJson_WithBracesAndEscapedQuotesInValues_RedactsCompactAndMultilineInRuntimeAndExport()
+    {
+        var compact =
+            "{\"name\":{\"short\":\"Payroll \\\" {West}\",\"full\":\"Payroll {West} Full\"},\"description\":{\"short\":\"Keep {desc}\",\"full\":\"Keep full\"}}";
+        var multiline =
+            "{\n" +
+            "  \"name\": {\n" +
+            "    \"short\": \"Payroll {West}\",\n" +
+            "    \"full\": \"Payroll {West} Full\"\n" +
+            "  },\n" +
+            "  \"description\": {\n" +
+            "    \"short\": \"Keep {desc}\"\n" +
+            "  }\n" +
+            "}";
+
+        var runtimeCompact = LogRedactionService.SanitizeRuntimeLogLine(compact);
+        var runtimeMultiline = LogRedactionService.SanitizeRuntimeLogLine(multiline);
+        var exported = _sut.Redact(compact + "\n" + multiline, Source);
+
+        runtimeCompact.Should().NotContain("Payroll",
+            because: "compact manifest JSON with escaped quotes and braces inside name.short/name.full must be redacted");
+        runtimeCompact.Should().Contain("\"description\":{\"short\":\"Keep {desc}\",\"full\":\"Keep full\"}",
+            because: "compact manifest redaction must stop at the true closing brace of the name object");
+        runtimeMultiline.Should().NotContain("Payroll",
+            because: "multiline manifest JSON with braces inside name.short/name.full must keep scanning until the real object closing brace");
+        runtimeMultiline.Should().Contain("\"short\": \"Keep {desc}\"",
+            because: "multiline manifest redaction must preserve description.short after closing the name object");
+
+        exported.RedactedContent.Should().NotContain("Payroll",
+            because: "logs export must scrub manifest names containing braces in both compact and multiline layouts");
+        exported.RedactedContent.Should().Contain("Keep {desc}",
+            because: "logs export must preserve description fields outside the manifest name object");
+    }
 }

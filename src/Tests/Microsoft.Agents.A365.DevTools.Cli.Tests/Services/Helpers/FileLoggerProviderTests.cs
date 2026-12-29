@@ -573,4 +573,101 @@ public class FileLoggerProviderTests : IDisposable
         exportedFromRaw.RedactedContent.Should().Contain("\"short\": \"A brief description of what your agent does.\"",
             because: "logs export must preserve manifest description.short outside the name object");
     }
+
+    [Fact]
+    public void FormatForConsole_OptionsWithDoubleQuotes_ThroughFileLoggerAndLogsExport_PseudonymizeCompletely()
+    {
+        const string doubleQuoteName = "Private\"PayrollBot";
+        const string bothQuotesName = "O'Brien\"PayrollBot";
+
+        var formattedCommands = new[]
+        {
+            CommandStringHelper.FormatForConsole("a365", ["setup", "all", "--agent-name", doubleQuoteName]),
+            CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={doubleQuoteName}"]),
+            CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name:{doubleQuoteName}"]),
+            CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-n{doubleQuoteName}"]),
+            CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{doubleQuoteName}"]),
+            CommandStringHelper.FormatForConsole("a365", ["setup", "all", $"--agent-name={bothQuotesName}"]),
+            CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{bothQuotesName}"])
+        };
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("DoubleQuoteBannerTest");
+            foreach (var cmd in formattedCommands)
+                logger.LogInformation("Running \"{CommandLine}\"...", cmd);
+        }
+
+        var runtimeContent = File.ReadAllText(_logPath);
+        var exportedFromRuntime = new LogRedactionService().Redact(runtimeContent, _logPath);
+        var rawLog = string.Join("\n", formattedCommands.Select(c => $"[INF] Running \"{c}\"..."));
+        var exportedFromRaw = new LogRedactionService().Redact(rawLog, _logPath);
+
+        foreach (var content in new[] { runtimeContent, exportedFromRuntime.RedactedContent, exportedFromRaw.RedactedContent })
+        {
+            content.Should().NotContain("Private",
+                because: "separated, inline, and attached options containing double quotes must never leak any part of the agent name");
+            content.Should().NotContain("PayrollBot",
+                because: "double quotes inside option values must not prematurely terminate redaction and leak the suffix");
+            content.Should().NotContain("O'Brien",
+                because: "option values containing both apostrophes and escaped double quotes must be redacted completely");
+        }
+
+        runtimeContent.Should().Contain(LogRedactionService.RedactAgentName(doubleQuoteName),
+            because: "double-quote agent names must hash to one deterministic pseudonym");
+        runtimeContent.Should().Contain(LogRedactionService.RedactAgentName(bothQuotesName),
+            because: "escaped double-quote agent names must unescape before hashing so they match the canonical pseudonym");
+    }
+
+    [Fact]
+    public void PublishDryRunManifest_WithBracesInAgentName_SanitizesCompactAndMultilineInRuntimeAndExport()
+    {
+        const string shortBraceName = "Payroll {West}";
+        const string fullBraceName = "Payroll {West} Assistant";
+        var multilineManifest = $$"""
+            {
+              "name": {
+                "short": "{{shortBraceName}}",
+                "full": "{{fullBraceName}}"
+              },
+              "description": {
+                "short": "Keep {West} description prose",
+                "full": "Detailed {West} capabilities"
+              }
+            }
+            """;
+        var compactManifest =
+            $$$"""{"name":{"short":"{{{shortBraceName}}}","full":"{{{fullBraceName}}}"},"description":{"short":"Keep {West} description prose","full":"Detailed {West} capabilities"}}""";
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("ManifestBracesTest");
+            logger.LogInformation("DRY RUN: manifest.json (not saved):\n{Json}", multilineManifest);
+            logger.LogDebug("Compact manifest: {Json}", compactManifest);
+        }
+
+        var runtimeContent = File.ReadAllText(_logPath);
+        var exportedFromRuntime = new LogRedactionService().Redact(runtimeContent, _logPath);
+        var rawLog =
+            $"[2026-10-01 10:00:00.000] [INF] DRY RUN: manifest.json (not saved):\n{multilineManifest}\n" +
+            $"[2026-10-01 10:00:01.000] [DBG] Compact manifest: {compactManifest}\n";
+        var exportedFromRaw = new LogRedactionService().Redact(rawLog, _logPath);
+
+        foreach (var content in new[] { runtimeContent, exportedFromRuntime.RedactedContent, exportedFromRaw.RedactedContent })
+        {
+            content.Should().NotContain("Payroll",
+                because: "literal '{' and '}' inside manifest name.short/name.full must not end the JSON object scan early");
+            content.Should().NotContain("Assistant",
+                because: "manifest name.full following a braced name.short must still be redacted in both compact and multiline layouts");
+            content.Should().Contain("Keep {West} description prose",
+                because: "description.short containing braces outside the name object must remain intact");
+            content.Should().Contain("Detailed {West} capabilities",
+                because: "description.full outside the name object must remain intact");
+        }
+
+        runtimeContent.Should().Contain($"\"short\": \"{LogRedactionService.RedactAgentName(shortBraceName)}\"",
+            because: "multiline manifest name.short with braces must produce its deterministic pseudonym");
+        runtimeContent.Should().Contain($"\"full\": \"{LogRedactionService.RedactAgentName(fullBraceName)}\"",
+            because: "multiline manifest name.full with braces must produce its deterministic pseudonym");
+    }
 }

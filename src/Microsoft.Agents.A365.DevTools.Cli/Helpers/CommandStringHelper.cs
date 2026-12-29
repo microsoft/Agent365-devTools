@@ -132,9 +132,16 @@ public static class CommandStringHelper
         {
             if (redactNextSecret)
             {
-                formatted.Add(RedactedValue);
-                redactNextSecret = false;
-                continue;
+                if (IsKnownSecretOptionToken(arg))
+                {
+                    redactNextSecret = false;
+                }
+                else
+                {
+                    formatted.Add(RedactedValue);
+                    redactNextSecret = false;
+                    continue;
+                }
             }
 
             var delimiterIndex = arg.IndexOfAny(['=', ':']);
@@ -171,9 +178,19 @@ public static class CommandStringHelper
         {
             if (nextMode != OptionRedactionMode.None)
             {
-                redactedArgs.Add(ApplyOptionRedaction(nextMode, arg));
-                nextMode = OptionRedactionMode.None;
-                continue;
+                // If the previous option was missing its value and the next token is itself a flag/option,
+                // do not consume that option token as a value (otherwise a following secret option would leak).
+                if ((nextMode != OptionRedactionMode.Secret && IsOptionToken(arg))
+                    || (nextMode == OptionRedactionMode.Secret && IsKnownSecretOptionToken(arg)))
+                {
+                    nextMode = OptionRedactionMode.None;
+                }
+                else
+                {
+                    redactedArgs.Add(ApplyOptionRedaction(nextMode, arg));
+                    nextMode = OptionRedactionMode.None;
+                    continue;
+                }
             }
 
             var delimiterIndex = arg.IndexOfAny(['=', ':']);
@@ -206,8 +223,37 @@ public static class CommandStringHelper
         return string.Join(" ", redactedArgs);
     }
 
+    private static bool IsKnownSecretOptionToken(string arg)
+    {
+        if (SensitiveValueOptions.Contains(arg))
+            return true;
+
+        var delimiterIndex = arg.IndexOfAny(['=', ':']);
+        return delimiterIndex > 0 && SensitiveValueOptions.Contains(arg[..delimiterIndex]);
+    }
+
+    private static bool IsOptionToken(string arg)
+    {
+        if (string.IsNullOrEmpty(arg) || arg[0] != '-')
+            return false;
+
+        if (arg.StartsWith("--", StringComparison.Ordinal) && arg.Length > 2)
+            return true;
+
+        if (GetOptionRedactionMode(arg) != OptionRedactionMode.None)
+            return true;
+
+        var delimiterIndex = arg.IndexOfAny(['=', ':']);
+        if (delimiterIndex > 1 && GetOptionRedactionMode(arg[..delimiterIndex]) != OptionRedactionMode.None)
+            return true;
+
+        return TrySplitBundledAttachedAgentName(arg, out _, out _);
+    }
+
     private static bool NeedsQuoting(string arg) =>
-        arg.Any(char.IsWhiteSpace) || arg.Contains('\'', StringComparison.Ordinal);
+        arg.Any(char.IsWhiteSpace)
+        || arg.Contains('\'', StringComparison.Ordinal)
+        || arg.Contains('"', StringComparison.Ordinal);
 
     private static string QuoteArgumentIfNeeded(string arg)
     {
