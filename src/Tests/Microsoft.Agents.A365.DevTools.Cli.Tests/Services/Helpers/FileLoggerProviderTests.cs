@@ -670,4 +670,41 @@ public class FileLoggerProviderTests : IDisposable
         runtimeContent.Should().Contain($"\"full\": \"{LogRedactionService.RedactAgentName(fullBraceName)}\"",
             because: "multiline manifest name.full with braces must produce its deterministic pseudonym");
     }
+
+    [Fact]
+    public void EmbeddedNewlineInQuotedOptionValue_ThroughFileLoggerAndLogsExport_LeavesZeroRawFragments()
+    {
+        const string multilineName = "Private\nPayroll";
+
+        using (var provider = new FileLoggerProvider(_logPath))
+        {
+            var logger = provider.CreateLogger("NewlineOptionTest");
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["setup", "all", "--agent-name", multilineName]));
+            logger.LogInformation(
+                "Running \"{CommandLine}\"...",
+                CommandStringHelper.FormatForConsole("a365", ["cleanup", $"-vn{multilineName}"]));
+            // Also simulate a raw pre-formatted multiline quoted option value entering the file logger directly.
+            logger.LogInformation("Running \"a365 setup all --agent-name 'Private\nPayroll'\"...");
+        }
+
+        var runtimeContent = File.ReadAllText(_logPath);
+        var exportedFromRuntime = new LogRedactionService().Redact(runtimeContent, _logPath);
+        var rawHistoricalLog =
+            "[2026-10-01 10:00:00.000] [INF] Running \"a365 setup all --agent-name 'Private\nPayroll'\"...\n" +
+            "[2026-10-01 10:00:01.000] [INF] Running \"a365 cleanup -vn\"O'Brien\nPayroll\"\"...\n";
+        var exportedFromRaw = new LogRedactionService().Redact(rawHistoricalLog, _logPath);
+
+        foreach (var content in new[] { runtimeContent, exportedFromRuntime.RedactedContent, exportedFromRaw.RedactedContent })
+        {
+            content.Should().NotContain("Private",
+                because: "the first line of an option value containing an embedded newline must never leak");
+            content.Should().NotContain("Payroll",
+                because: "the continuation line after an embedded newline inside a quoted option value must never leak");
+        }
+
+        exportedFromRaw.RedactedContent.Should().NotContain("O'Brien",
+            because: "double-quoted multiline attached options must also be redacted before line splitting");
+    }
 }

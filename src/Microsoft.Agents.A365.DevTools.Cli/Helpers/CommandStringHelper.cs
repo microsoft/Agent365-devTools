@@ -274,10 +274,17 @@ public static class CommandStringHelper
         return QuoteValue(arg);
     }
 
-    private static string QuoteValue(string value) =>
-        value.Contains('\'', StringComparison.Ordinal)
-            ? $"\"{value.Replace("\"", "\\\"", StringComparison.Ordinal)}\""
-            : $"'{value}'";
+    private static string QuoteValue(string value)
+    {
+        var sanitized = EscapeNewlines(value);
+        return sanitized.Contains('\'', StringComparison.Ordinal)
+            ? $"\"{sanitized.Replace("\"", "\\\"", StringComparison.Ordinal)}\""
+            : $"'{sanitized}'";
+    }
+
+    private static string EscapeNewlines(string value) =>
+        value.Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal);
 
     private static bool IsBundledShortAgentNameOption(string token)
     {

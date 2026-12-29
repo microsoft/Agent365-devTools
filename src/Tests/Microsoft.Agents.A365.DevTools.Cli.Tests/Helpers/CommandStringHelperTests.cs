@@ -424,4 +424,28 @@ public class CommandStringHelperTests
         result.Should().Contain("-vn\"O'Brien\\\"PayrollBot\"",
             because: "bundled attached options containing both quote types must escape inner double quotes");
     }
+
+    [Fact]
+    public void FormatForConsole_OptionValuesWithEmbeddedNewlines_EscapesNewlinesIntoSingleLine()
+    {
+        var result = CommandStringHelper.FormatForConsole(
+            "a365",
+            [
+                "setup", "all",
+                "--agent-name", "Private\nPayroll",
+                "--agent-name=Private\r\nPayroll",
+                "-vnPrivate\nPayroll"
+            ]);
+
+        result.Should().NotContain("\n",
+            because: "embedded newlines in option values must be escaped so console banners stay single-line and cannot split redactor matches");
+        result.Should().NotContain("\r",
+            because: "embedded carriage returns in option values must be escaped");
+        result.Should().Contain(@"--agent-name 'Private\nPayroll'",
+            because: "separated option values with embedded LF must render as literal \\n inside quotes");
+        result.Should().Contain(@"--agent-name='Private\r\nPayroll'",
+            because: "inline option values with embedded CRLF must render as literal \\r\\n inside quotes");
+        result.Should().Contain(@"-vn'Private\nPayroll'",
+            because: "attached short options with embedded LF must keep -vn outside quotes and escape LF");
+    }
 }

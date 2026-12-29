@@ -1268,4 +1268,148 @@ public class LogRedactionServiceTests
         exported.RedactedContent.Should().Contain("Keep {desc}",
             because: "logs export must preserve description fields outside the manifest name object");
     }
+
+    [Fact]
+    public void EmailsAndUpns_WithBangCaretTildeAndPercentEncodedForms_RedactedCompletelyInRuntimeAndExport()
+    {
+        const string bangPlain = "alice!ops@contoso.com";
+        const string bangEncoded = "alice%21ops%40contoso.com";
+        const string caretPlain = "bob^ops@contoso.com";
+        const string caretEncoded = "bob%5Eops%40contoso.com";
+        const string tildePlain = "carol~ops@contoso.com";
+        const string tildeEncoded = "carol%7Eops%40contoso.com";
+
+        var log =
+            $"[INF] Bang: {bangPlain} /users/{bangEncoded}\n" +
+            $"[INF] Caret: {caretPlain} /users/{caretEncoded}\n" +
+            $"[INF] Tilde: {tildePlain} /users/{tildeEncoded}\n";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        foreach (var fragment in new[] { "alice", "bob", "carol", "!ops", "^ops", "~ops", "%21", "%5E", "%7E" })
+        {
+            runtime.Should().NotContain(fragment,
+                because: "local-part characters !, ^, ~ and their percent-encoded forms must be consumed completely without leaving a surviving prefix");
+            exported.RedactedContent.Should().NotContain(fragment,
+                because: "logs export must consume UPNs containing !, ^, ~ and %21/%5E/%7E completely");
+        }
+
+        runtime.Should().Contain($"{LogRedactionService.RedactUserIdentifier(bangPlain)} /users/{LogRedactionService.RedactUserIdentifier(bangPlain)}",
+            because: "raw and percent-encoded ! UPNs must normalize to the same deterministic pseudonym");
+        runtime.Should().Contain($"{LogRedactionService.RedactUserIdentifier(caretPlain)} /users/{LogRedactionService.RedactUserIdentifier(caretPlain)}",
+            because: "raw and percent-encoded ^ UPNs must normalize to the same deterministic pseudonym");
+        runtime.Should().Contain($"{LogRedactionService.RedactUserIdentifier(tildePlain)} /users/{LogRedactionService.RedactUserIdentifier(tildePlain)}",
+            because: "raw and percent-encoded ~ UPNs must normalize to the same deterministic pseudonym");
+
+        exported.EmailsRedacted.Should().Be(3,
+            because: "each raw/percent-encoded pair must collapse to one distinct email alias on export");
+        exported.RedactedContent.Should().Contain("Bang: <email-1> /users/<email-1>",
+            because: "alice!ops@contoso.com and alice%21ops%40contoso.com must share one export alias");
+    }
+
+    [Fact]
+    public void Redact_HistoricalFederatedCredentialServiceMessages_ScrubsAllFourFormatsPreservingSuffixes()
+    {
+        var historicalLog =
+            "[2026-10-01 10:00:00.000] [DBG] Creating federated credential: payroll-bot-fic for blueprint: 48e7c63c-15f8-42ff-9df9-7adb43889e34\n" +
+            "[2026-10-01 10:00:01.000] [INF] Successfully created federated credential: payroll-bot-fic\n" +
+            "[2026-10-01 10:00:02.000] [INF] Federated credential already exists: payroll-bot-fic\n" +
+            "[2026-10-01 10:00:03.000] [DBG] Found existing federated credential: payroll-bot-fic (Subject: 06f722e1-3d94-471e-8758-d965ef268d5d)\n";
+
+        var exported = _sut.Redact(historicalLog, Source);
+
+        exported.RedactedContent.Should().NotContain("payroll-bot-fic",
+            because: "all four historical FederatedCredentialService messages must scrub credential names on export");
+        exported.RedactedContent.Should().Contain("Creating federated credential: <agent-1> for blueprint: <id-1>",
+            because: "Creating federated credential must redact only the name and preserve the 'for blueprint:' suffix");
+        exported.RedactedContent.Should().Contain("Successfully created federated credential: <agent-1>",
+            because: "Successfully created federated credential must share the same alias for the credential name");
+        exported.RedactedContent.Should().Contain("Federated credential already exists: <agent-1>",
+            because: "Federated credential already exists must share the same alias for the credential name");
+        exported.RedactedContent.Should().Contain("Found existing federated credential: <agent-1> (Subject: <id-2>)",
+            because: "Found existing federated credential must preserve the '(Subject: ...)' diagnostic suffix");
+    }
+
+    [Fact]
+    public void TenantContextDomain_PublicHostExemption_RedactsLookalikeDomainsAndPreservesExactAndSubdomains()
+    {
+        var log =
+            "[INF] TenantId: notazure.com\n" +
+            "[INF] TenantId: mygithub.com\n" +
+            "[INF] TenantId: azure.com\n" +
+            "[INF] TenantId: portal.azure.com\n" +
+            "[INF] Tenant config.json\n";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        runtime.Should().NotContain("notazure.com",
+            because: "notazure.com is a distinct tenant domain and must not match the azure.com public-host exemption");
+        runtime.Should().NotContain("mygithub.com",
+            because: "mygithub.com must not match the github.com public-host exemption");
+        runtime.Should().Contain($"TenantId: {LogRedactionService.RedactTenantId("notazure.com")}",
+            because: "lookalike tenant domains must be pseudonymized deterministically in runtime logs");
+        runtime.Should().Contain("TenantId: azure.com",
+            because: "exact public Microsoft hosts must remain preserved");
+        runtime.Should().Contain("TenantId: portal.azure.com",
+            because: "dot-delimited subdomains of public Microsoft hosts must remain preserved");
+        runtime.Should().Contain("Tenant config.json",
+            because: "file extensions like .json must remain excluded from tenant-domain redaction");
+
+        exported.RedactedContent.Should().NotContain("notazure.com",
+            because: "logs export must redact lookalike domains such as notazure.com");
+        exported.RedactedContent.Should().NotContain("mygithub.com",
+            because: "logs export must redact lookalike domains such as mygithub.com");
+        exported.RedactedContent.Should().Contain("TenantId: azure.com",
+            because: "logs export must preserve exact public host azure.com");
+        exported.RedactedContent.Should().Contain("TenantId: portal.azure.com",
+            because: "logs export must preserve dot-delimited subdomain portal.azure.com");
+    }
+
+    [Fact]
+    public void JsonStringEscapes_DecodedBeforeHashingAndAliasing_ProduceIdenticalPseudonymAndExportAlias()
+    {
+        const string plainAgentName = "O'Brien Payroll Bot";
+        const string plainUpn = "o'brien@contoso.com";
+        const string plainTenant = "contoso.onmicrosoft.com";
+
+        var log =
+            $"[INF]   Name: {plainAgentName}\n" +
+            "[DBG] Graph: {\"displayName\":\"O\\u0027Brien Payroll Bot\",\"userPrincipalName\":\"o\\u0027brien@contoso.com\",\"tenantDefaultDomain\":\"contoso\\u002eonmicrosoft.com\"}\n" +
+            "[DBG] Manifest: {\"name\":{\"short\":\"O\\u0027Brien Payroll Bot\",\"full\":\"O\\u0027Brien Payroll Bot\"}}\n" +
+            $"[INF] Plain user: {plainUpn} in {plainTenant}\n" +
+            "[DBG] Malformed: {\"displayName\":\"Bad\\xEscape\"}\n";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        var expectedAgentPseudonym = LogRedactionService.RedactAgentName(plainAgentName);
+        var expectedUpnPseudonym = LogRedactionService.RedactUserIdentifier(plainUpn);
+        var expectedTenantPseudonym = LogRedactionService.RedactTenantId(plainTenant);
+
+        runtime.Should().Contain($"\"displayName\":\"{expectedAgentPseudonym}\"",
+            because: "JSON-escaped O\\u0027Brien must decode before hashing so it matches plain O'Brien");
+        runtime.Should().Contain($"\"short\":\"{expectedAgentPseudonym}\",\"full\":\"{expectedAgentPseudonym}\"",
+            because: "manifest name.short/name.full with JSON unicode escapes must correlate with plain-text pseudonyms");
+        runtime.Should().Contain($"\"userPrincipalName\":\"{expectedUpnPseudonym}\"",
+            because: "JSON-escaped user UPNs must correlate with plain-text user pseudonyms");
+        runtime.Should().Contain($"\"tenantDefaultDomain\":\"{expectedTenantPseudonym}\"",
+            because: "JSON-escaped tenant domains must correlate with plain-text tenant pseudonyms");
+        runtime.Should().NotContain("Bad\\xEscape",
+            because: "malformed JSON escape sequences must fail closed and still be redacted");
+
+        exported.RedactedContent.Should().Contain("Name: <agent-1>",
+            because: "plain-text Name establishes export alias <agent-1>");
+        exported.RedactedContent.Should().Contain("\"displayName\":\"<agent-1>\"",
+            because: "JSON-escaped displayName O\\u0027Brien must map to the exact same <agent-1> export alias");
+        exported.RedactedContent.Should().Contain("\"short\":\"<agent-1>\",\"full\":\"<agent-1>\"",
+            because: "JSON-escaped manifest name.short/name.full must map to the exact same <agent-1> export alias");
+        exported.RedactedContent.Should().Contain("\"userPrincipalName\":\"<email-1>\"",
+            because: "JSON-escaped UPN must map to the same email alias as plain text");
+        exported.RedactedContent.Should().Contain("Plain user: <email-1> in <id-1>",
+            because: "plain UPN and tenant domain must reuse the exact same aliases as their JSON-escaped counterparts");
+        exported.RedactedContent.Should().NotContain("Bad\\xEscape",
+            because: "malformed JSON escapes must fail closed during logs export");
+    }
 }

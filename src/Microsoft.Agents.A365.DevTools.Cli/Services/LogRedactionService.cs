@@ -3,6 +3,7 @@
 
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 
@@ -38,16 +39,16 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Email addresses and Entra UPNs, including B2B guest #EXT# and internal apostrophes (e.g. o'brien@contoso.com).
+    // Email addresses and Entra UPNs, including B2B guest #EXT#, internal apostrophes, and !, ^, ~ local-part chars.
     // Local part is atomic and domain label repetition is RFC-bounded to stay linear-time on pathological inputs.
     private static readonly Regex EmailPattern = new(
-        @"(?<![a-zA-Z0-9._%+\-])(?>[a-zA-Z0-9._%+\-]{1,128})(?>(?:[#'](?>[a-zA-Z0-9._%+\-]{1,64})){0,4})#?@(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
+        @"(?<![a-zA-Z0-9._%+\-!^~])(?>[a-zA-Z0-9._%+\-!^~]{1,128})(?>(?:[#'](?>[a-zA-Z0-9._%+\-!^~]{1,64})){0,4})#?@(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // URL-encoded email addresses / UPNs (%40, %23EXT%23, %27) with bounded domain repetition.
+    // URL-encoded email addresses / UPNs (%40, %23EXT%23, %27, %21, %5E, %7E) with bounded domain repetition.
     private static readonly Regex UrlEncodedEmailPattern = new(
-        @"(?<![a-zA-Z0-9._+\-])(?>[a-zA-Z0-9._+\-]{1,128})(?>(?:(?:%27|%23|%2B|'|#)(?>[a-zA-Z0-9._+\-]{1,64})){0,4})(?:%23|#)?%40(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
+        @"(?<![a-zA-Z0-9._+\-!^~])(?>[a-zA-Z0-9._+\-!^~]{1,128})(?>(?:(?:%21|%23|%27|%2B|%5E|%7E|'|#)(?>[a-zA-Z0-9._+\-!^~]{0,64})){0,6})(?:%23|#)?%40(?>[A-Za-z0-9\-]{1,63}\.){1,16}[A-Za-z]{2,24}\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -214,6 +215,18 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.Compiled,
         RegexTimeout);
 
+    // Pre-split recognizers for raw/historical logs where a quoted CLI option value embeds a literal newline.
+    // Bounded to 256 chars per side and stopped before a new timestamped log line to prevent cross-entry swallowing.
+    private static readonly Regex MultilineCliSecretOptionPattern = new(
+        @"((?:^|\s)--(?:access-token|api-key|auth-token|client-secret|idp-client-secret|password|refresh-token|token)(?:\s+|[=:]))(?:\""((?:\\\""|[^\""\r\n]){0,256}\r?\n(?:(?!\[\d{4}-\d{2}-\d{2}\s)(?:\\\""|[^\""])){0,256})\""|'([^'\r\n]{0,256}\r?\n(?:(?!\[\d{4}-\d{2}-\d{2}\s)[^']){0,256})')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex MultilineCliAgentNameOptionPattern = new(
+        @"((?:^|\s)(?:(?i:--agent-name)(?:\s+|[=:])|-[vy]*n(?:\s+|[=:]|(?![=:\s]))))(?:\""((?:\\\""|[^\""\r\n]){0,256}\r?\n(?:(?!\[\d{4}-\d{2}-\d{2}\s)(?:\\\""|[^\""])){0,256})\""|'([^'\r\n]{0,256}\r?\n(?:(?!\[\d{4}-\d{2}-\d{2}\s)[^']){0,256})')",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
     // Object-ID CLI options in logged command invocations (space, '=', or ':' delimiter)
     private static readonly Regex CliObjectIdOptionPattern = new(
         @"((?:^|\s)--(?:agent-blueprint-id|app-id|resource-app-id|environment-id|service-tree-id)(?:\s+|[=:]))(?:\""([^\""]*)\""|'([^']*)'|([^\s""']+))",
@@ -290,6 +303,12 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.Compiled,
         RegexTimeout);
 
+    // Historical FederatedCredentialService log messages (preserving 'for blueprint:' and '(Subject: ...)' suffixes).
+    private static readonly Regex FederatedCredentialServicePattern = new(
+        @"((?:Creating federated credential|Successfully created federated credential|Federated credential already exists|Found existing federated credential):\s*)([^\r\n]+?)(?=\s+for blueprint:|\s*\(Subject:|\r|\n|$)",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex SetupDryRunRowPattern = new(
         @"((?:\d+\.\s+)?(?:Blueprint|Agent identity|Agent Registration)\s+(?:create(?:\s+\([^)\r\n]+\))?|register|reuse):\s+)([^\r\n]+?)(?=\s*\(ID:|\s*$|\r|\n)",
         RegexOptions.Compiled,
@@ -310,12 +329,21 @@ public sealed class LogRedactionService : ILogRedactionService
         RegexOptions.Compiled,
         RegexTimeout);
 
-    // File extensions / public hostnames excluded from TenantContextDomainPattern
-    private static readonly HashSet<string> NonTenantDomainSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    // File extensions excluded from TenantContextDomainPattern (e.g. "tenant config.json")
+    private static readonly HashSet<string> NonTenantFileExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".json", ".log", ".txt", ".cs", ".md", ".xml", ".yaml", ".yml", ".ps1", ".sh", ".exe", ".dll",
-        "microsoft.com", "azure.com", "github.com", "windows.net", "microsoft.us"
+        ".json", ".log", ".txt", ".cs", ".md", ".xml", ".yaml", ".yml", ".ps1", ".sh", ".exe", ".dll"
     };
+
+    // Public hosts excluded from TenantContextDomainPattern (exact equality or dot-delimited subdomain only)
+    private static readonly string[] PublicNonTenantHosts =
+    [
+        "microsoft.com",
+        "azure.com",
+        "github.com",
+        "windows.net",
+        "microsoft.us"
+    ];
 
     // Sentinel strings that represent absent values rather than real identifiers
     private static readonly HashSet<string> SentinelValues = new(StringComparer.OrdinalIgnoreCase)
@@ -480,8 +508,9 @@ public sealed class LogRedactionService : ILogRedactionService
         if (!input.Contains('\n', StringComparison.Ordinal))
             return SanitizeSingleRuntimeLine(input, preserveGuids, ref manifestNameBraceDepth, stepHook);
 
-        var sb = new StringBuilder(input.Length);
-        foreach (var (line, lineEnding) in SplitLinesPreservingEndings(input))
+        var preprocessed = SanitizeMultilineCliOptions(input, _ => "<redacted>", RedactAgentName);
+        var sb = new StringBuilder(preprocessed.Length);
+        foreach (var (line, lineEnding) in SplitLinesPreservingEndings(preprocessed))
         {
             sb.Append(SanitizeSingleRuntimeLine(line, preserveGuids, ref manifestNameBraceDepth, stepHook));
             sb.Append(lineEnding);
@@ -530,11 +559,17 @@ public sealed class LogRedactionService : ILogRedactionService
         if (!TryRunLineStep(ref output, "json-fields", s =>
             {
                 var r = JsonTenantFieldPattern.Replace(s, m =>
-                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactTenantId(m.Groups[2].Value)}{m.Groups[3].Value}");
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                        ? m.Value
+                        : $"{m.Groups[1].Value}{RedactTenantId(DecodeJsonStringValue(m.Groups[2].Value))}{m.Groups[3].Value}");
                 r = JsonUserFieldPattern.Replace(r, m =>
-                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactUserIdentifier(m.Groups[2].Value)}{m.Groups[3].Value}");
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                        ? m.Value
+                        : $"{m.Groups[1].Value}{RedactUserIdentifier(DecodeJsonStringValue(m.Groups[2].Value))}{m.Groups[3].Value}");
                 r = JsonAgentFieldPattern.Replace(r, m =>
-                    string.IsNullOrWhiteSpace(m.Groups[2].Value) ? m.Value : $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                    string.IsNullOrWhiteSpace(m.Groups[2].Value)
+                        ? m.Value
+                        : $"{m.Groups[1].Value}{RedactAgentName(DecodeJsonStringValue(m.Groups[2].Value))}{m.Groups[3].Value}");
                 return ReplaceManifestNameFields(r, ref localManifestDepth, RedactAgentName);
             }, ref timedOutLines, stepHook))
         {
@@ -552,6 +587,7 @@ public sealed class LogRedactionService : ILogRedactionService
                 r = BlueprintCreatedPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
                 r = SearchingBlueprintByDisplayNamePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
                 r = FederatedCredentialExistsPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
+                r = FederatedCredentialServicePattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
                 r = SetupSummaryRowPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
                 r = SetupDryRunRowPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}");
                 r = UserAlreadyExistsPattern.Replace(r, m => $"{m.Groups[1].Value}{RedactAgentName(m.Groups[2].Value)}{m.Groups[3].Value}");
@@ -765,6 +801,22 @@ public sealed class LogRedactionService : ILogRedactionService
         || AnglePlaceholderPattern.IsMatch(segment)
         || preserveGuids.Contains(segment);
 
+    private static bool IsPublicNonTenantHost(string domain)
+    {
+        foreach (var host in PublicNonTenantHosts)
+        {
+            if (domain.Equals(host, StringComparison.OrdinalIgnoreCase)
+                || (domain.Length > host.Length
+                    && domain.EndsWith(host, StringComparison.OrdinalIgnoreCase)
+                    && domain[domain.Length - host.Length - 1] == '.'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool ShouldRedactTenantContextDomain(string candidate)
     {
         if (string.IsNullOrWhiteSpace(candidate)
@@ -775,13 +827,50 @@ public sealed class LogRedactionService : ILogRedactionService
             return false;
         }
 
-        foreach (var suffix in NonTenantDomainSuffixes)
+        foreach (var ext in NonTenantFileExtensions)
         {
-            if (candidate.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            if (candidate.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
                 return false;
         }
 
-        return true;
+        return !IsPublicNonTenantHost(candidate);
+    }
+
+    // Decodes JSON string escape sequences (e.g. \u0027 -> ') so JSON-escaped values produce the same
+    // deterministic pseudonym and export alias as plain-text occurrences.
+    private static string DecodeJsonStringValue(string raw)
+    {
+        if (!raw.Contains('\\', StringComparison.Ordinal))
+            return raw;
+
+        try
+        {
+            return JsonSerializer.Deserialize<string>($"\"{raw}\"") ?? raw;
+        }
+        catch (JsonException)
+        {
+            // Fail closed: fall back to the raw captured text so malformed escapes are still redacted.
+            return raw;
+        }
+    }
+
+    private static string SanitizeMultilineCliOptions(
+        string input,
+        Func<string, string> secretTransform,
+        Func<string, string> agentTransform)
+    {
+        if (!input.Contains('\n', StringComparison.Ordinal))
+            return input;
+
+        try
+        {
+            var output = MultilineCliSecretOptionPattern.Replace(input, m => ReplaceCliOptionValue(m, secretTransform));
+            return MultilineCliAgentNameOptionPattern.Replace(output, m => ReplaceCliOptionValue(m, agentTransform));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return input;
+        }
     }
 
     private static string SafeUnescapeDataString(string value)
@@ -820,11 +909,25 @@ public sealed class LogRedactionService : ILogRedactionService
         // Build the preserve-GUID set line-by-line so one pathological line cannot lose diagnostic IDs on other lines.
         var preserveGuids = CollectPreservedDiagnosticGuids(logContent);
 
+        // Scrub any raw/historical quoted CLI option values spanning literal newlines before line-by-line processing.
+        int preSplitTokenCount = tokenCount;
+        var preprocessedContent = SanitizeMultilineCliOptions(
+            logContent,
+            val =>
+            {
+                if (AnglePlaceholderPattern.IsMatch(val))
+                    return val;
+                preSplitTokenCount++;
+                return "<redacted>";
+            },
+            val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
+        tokenCount = preSplitTokenCount;
+
         // Process body line-by-line so a single RegexMatchTimeoutException replaces only that line or token
         // instead of discarding the entire exported diagnostic log.
         var manifestNameBraceDepth = 0;
-        var bodyBuilder = new StringBuilder(logContent.Length);
-        foreach (var (line, lineEnding) in SplitLinesPreservingEndings(logContent))
+        var bodyBuilder = new StringBuilder(preprocessedContent.Length);
+        foreach (var (line, lineEnding) in SplitLinesPreservingEndings(preprocessedContent))
         {
             var redactedLine = RedactSingleUnit(
                 line, emailMap, guidMap, agentMap, usernameMap, preserveGuids,
@@ -972,7 +1075,7 @@ public sealed class LogRedactionService : ILogRedactionService
         JsonManifestShortOrFullFieldPattern.Replace(input, m =>
             string.IsNullOrWhiteSpace(m.Groups[2].Value)
                 ? m.Value
-                : $"{m.Groups[1].Value}{transform(m.Groups[2].Value)}{m.Groups[3].Value}");
+                : $"{m.Groups[1].Value}{transform(DecodeJsonStringValue(m.Groups[2].Value))}{m.Groups[3].Value}");
 
     private static string RedactSingleUnit(
         string input,
@@ -1054,15 +1157,15 @@ public sealed class LogRedactionService : ILogRedactionService
                     var r = JsonTenantFieldPattern.Replace(s, m =>
                         string.IsNullOrWhiteSpace(m.Groups[2].Value)
                             ? m.Value
-                            : $"{m.Groups[1].Value}{GetOrAddTenantAlias(m.Groups[2].Value, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                            : $"{m.Groups[1].Value}{GetOrAddTenantAlias(DecodeJsonStringValue(m.Groups[2].Value), guidMap, preserveGuids)}{m.Groups[3].Value}");
                     r = JsonUserFieldPattern.Replace(r, m =>
                         string.IsNullOrWhiteSpace(m.Groups[2].Value)
                             ? m.Value
-                            : $"{m.Groups[1].Value}{GetOrAddEmailAlias(m.Groups[2].Value, emailMap)}{m.Groups[3].Value}");
+                            : $"{m.Groups[1].Value}{GetOrAddEmailAlias(DecodeJsonStringValue(m.Groups[2].Value), emailMap)}{m.Groups[3].Value}");
                     r = JsonAgentFieldPattern.Replace(r, m =>
                         string.IsNullOrWhiteSpace(m.Groups[2].Value)
                             ? m.Value
-                            : $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                            : $"{m.Groups[1].Value}{GetOrAddAgentAlias(DecodeJsonStringValue(m.Groups[2].Value), agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
                     return ReplaceManifestNameFields(r, ref localManifestDepth, val => GetOrAddAgentAlias(val, agentMap, guidMap, preserveGuids));
                 }, ref timedOutLines, stepHook))
             {
@@ -1093,6 +1196,8 @@ public sealed class LogRedactionService : ILogRedactionService
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
                     r = FederatedCredentialExistsPattern.Replace(r, m =>
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
+                    r = FederatedCredentialServicePattern.Replace(r, m =>
+                        $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}");
                     r = SetupSummaryRowPattern.Replace(r, m =>
                         $"{m.Groups[1].Value}{GetOrAddAgentAlias(m.Groups[2].Value, agentMap, guidMap, preserveGuids)}{m.Groups[3].Value}");
                     r = SetupDryRunRowPattern.Replace(r, m =>
