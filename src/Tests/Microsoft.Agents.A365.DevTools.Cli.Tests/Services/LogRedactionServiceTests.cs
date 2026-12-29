@@ -1416,17 +1416,17 @@ public class LogRedactionServiceTests
     [Fact]
     public void SanitizeAndRedact_ValuelessSecretOptionFollowedByAnotherSecretOption_RedactsOpaqueSecretValue()
     {
-        const string opaqueSecret = "synthetic-opaque-secret-42!";
-        var line = $"Executing: a365 develop-mcp --auth-token --idp-client-secret {opaqueSecret}";
+        const string fixtureValue = "synthetic-opaque-value-42!";
+        var line = $"Executing: a365 develop-mcp --auth-token --idp-client-secret {fixtureValue}";
 
         var runtime = LogRedactionService.SanitizeRuntimeLogLine(line);
-        var exported = LogRedactionService.Redact(line);
+        var exported = _sut.Redact(line, Source);
 
-        runtime.Should().NotContain(opaqueSecret,
+        runtime.Should().NotContain(fixtureValue,
             because: "a valueless secret flag must not consume the next secret flag and leave its opaque secret value unredacted in runtime logs");
-        runtime.Should().Contain("--idp-client-secret <REDACTED>",
+        runtime.Should().Contain("--idp-client-secret <redacted>",
             because: "the following secret option must still redact its own value");
-        exported.RedactedContent.Should().NotContain(opaqueSecret,
+        exported.RedactedContent.Should().NotContain(fixtureValue,
             because: "logs export must also avoid consuming a subsequent secret flag as the preceding flag's value");
     }
 }
