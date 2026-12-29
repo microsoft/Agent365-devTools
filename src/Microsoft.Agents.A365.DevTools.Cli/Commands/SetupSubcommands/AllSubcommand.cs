@@ -1101,8 +1101,8 @@ internal static class AllSubcommand
         var mcpResourceAppId = ConfigConstants.GetAgent365ToolsResourceAppId(ctx.Config.Environment);
 
         var manifestWarnings = new List<string>();
-        var manifestErrors = await PermissionIntegrityHelper.ValidateToolingManifestFileAsync(
-            mcpManifestPath, ctx.CancellationToken, manifestWarnings, ctx.Logger);
+        var (manifestSnapshot, manifestErrors) = await PermissionIntegrityHelper.LoadAndValidateToolingManifestSnapshotAsync(
+            mcpManifestPath, mcpResourceAppId, ctx.CancellationToken, manifestWarnings, ctx.Logger);
         foreach (var warning in manifestWarnings)
             ctx.Logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
 
@@ -1125,7 +1125,8 @@ internal static class AllSubcommand
             mcpManifestPath,
             mcpResourceAppId,
             ctx.CancellationToken,
-            baselineScope);
+            baselineScope,
+            toolingManifestSnapshot: manifestSnapshot);
         var promptOnExpansion = ctx.ConfirmationProvider is not null &&
             (!ctx.NonInteractive || ctx.ConfirmationProvider is not ConsoleConfirmationProvider);
         var approved = await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
@@ -1149,8 +1150,9 @@ internal static class AllSubcommand
         await PermissionsSubcommand.RemoveStaleCustomPermissionsAsync(
             ctx.Logger, ctx.GraphApiService, ctx.BlueprintService, ctx.Config, desiredCustomIds, ctx.CancellationToken);
 
-        var scopesByAudience = await ManifestHelper.GetScopesByAudienceAsync(mcpManifestPath, excludeLegacyAtg: false, resolvedAtgAppId: mcpResourceAppId);
-        var serverNamesByAudience = await ManifestHelper.GetServerNamesByAudienceAsync(mcpManifestPath, mcpResourceAppId);
+        // Reuse the exact approved in-memory manifest snapshot so concurrent disk edits cannot inject unapproved scopes.
+        var scopesByAudience = manifestSnapshot.ScopesByAudience;
+        var serverNamesByAudience = manifestSnapshot.ServerNamesByAudience;
         // V1-compatible: extract ATG scopes for consent URL helpers (empty for V2-only manifests)
         var mcpScopes = scopesByAudience.TryGetValue(mcpResourceAppId, out var atgScopes) ? atgScopes : Array.Empty<string>();
 

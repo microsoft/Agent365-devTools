@@ -840,6 +840,62 @@ public class SecretProtectionHelperTests
         }
     }
 
+    [Fact]
+    public void ProtectSecret_WhenKeyringProvisioningLockIsContended_NeverWritesKeyringUnlocked()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-lock-contended-{Guid.NewGuid():N}");
+        var tempKeyPath = Path.Combine(tempDir, "secret.key");
+        var lockPath = Path.Combine(tempDir, SecretProtectionHelper.FallbackKeyLockFileName);
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var writeCalled = false;
+            var runner = new FakeProcessRunner((_, args, _) =>
+            {
+                if (args.Count == 1 && args[0] == "-i")
+                {
+                    writeCalled = true;
+                    return (0, string.Empty, string.Empty);
+                }
+
+                // macOS exit 44 = definite NotFound.
+                return (44, string.Empty, "not found");
+            });
+
+            var backend = new SecretProtectionHelper.PlatformSecretProtectionBackend(
+                runner, SecretPlatform.MacOS, tempKeyPath);
+
+            using var fastLockTiming = SecretProtectionHelper.UseTestLockTiming(maxRetries: 3, retryDelayMs: 10);
+            using (var heldLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                // Case 1: no fallback secret.key yet -> must fail closed on lock contention without writing keyring unlocked.
+                var actWithoutFallbackKey = () => SecretProtectionHelper.ProtectSecret("ContendedSecret1", _logger, backend);
+                actWithoutFallbackKey.Should().Throw<IOException>(
+                    because: "when neither the provisioning lock nor an existing fallback key is available, secret protection must fail closed");
+                writeCalled.Should().BeFalse(
+                    because: "OS keyring provisioning must never write a key without holding the exclusive provisioning lock");
+
+                // Case 2: fallback secret.key already exists -> skips unlocked keyring write and uses existing fallback key cleanly.
+                var existingKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                FileSecurityHelper.WriteAllTextRestricted(tempKeyPath, existingKey, _logger);
+
+                var protectedValue = SecretProtectionHelper.ProtectSecret("ContendedSecret2", _logger, backend);
+                protectedValue.Should().StartWith("enc:v1:aesgcm:",
+                    because: "when the provisioning lock is contended and a fallback key exists, protection must fall back without touching the keyring");
+                writeCalled.Should().BeFalse(
+                    because: "OS keyring must never be written when the exclusive provisioning lock could not be acquired");
+                SecretProtectionHelper.UnprotectSecret(protectedValue, isProtected: true, _logger, backend)
+                    .Should().Be("ContendedSecret2");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class ThrowingSecretProtectionBackend : ISecretProtectionBackend
     {
         public SecretPlatform Platform => SecretPlatform.Windows;

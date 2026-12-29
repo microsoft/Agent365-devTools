@@ -141,6 +141,11 @@ public static class ManifestHelper
         }
 
         var jsonContent = await File.ReadAllTextAsync(manifestPath);
+        return ParseManifestJson(jsonContent);
+    }
+
+    internal static (List<JsonElement> servers, HashSet<string> serverNames) ParseManifestJson(string jsonContent)
+    {
         using var manifestDoc = JsonDocument.Parse(jsonContent);
         var manifestRoot = manifestDoc.RootElement;
 
@@ -156,7 +161,7 @@ public static class ManifestHelper
         foreach (var serverElement in serversElement.EnumerateArray())
         {
             servers.Add(serverElement.Clone());
-            
+
             var serverName = ExtractServerName(serverElement);
             if (!string.IsNullOrEmpty(serverName))
             {
@@ -304,6 +309,17 @@ public static class ManifestHelper
         bool excludeLegacyAtg = false,
         string? resolvedAtgAppId = null)
     {
+        string? jsonContent = File.Exists(manifestPath)
+            ? await File.ReadAllTextAsync(manifestPath)
+            : null;
+        return GetScopesByAudienceFromJson(jsonContent, excludeLegacyAtg, resolvedAtgAppId);
+    }
+
+    internal static Dictionary<string, string[]> GetScopesByAudienceFromJson(
+        string? jsonContent,
+        bool excludeLegacyAtg = false,
+        string? resolvedAtgAppId = null)
+    {
         var atgAppId = resolvedAtgAppId ?? McpConstants.WorkIQToolsProdAppId;
         var scopesByAudience = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -315,11 +331,10 @@ public static class ManifestHelper
             "McpServersMetadata.Read.All"
         };
 
-        var parsed = await ReadManifestAsync(manifestPath);
-        if (parsed is null)
+        if (jsonContent is null)
             return ToDictionary(scopesByAudience);
 
-        var (servers, _) = parsed.Value;
+        var (servers, _) = ParseManifestJson(jsonContent);
 
         foreach (var element in servers)
         {
@@ -402,13 +417,22 @@ public static class ManifestHelper
         string manifestPath,
         string? resolvedAtgAppId = null)
     {
+        string? jsonContent = File.Exists(manifestPath)
+            ? await File.ReadAllTextAsync(manifestPath)
+            : null;
+        return GetServerNamesByAudienceFromJson(jsonContent, resolvedAtgAppId);
+    }
+
+    internal static Dictionary<string, List<string>> GetServerNamesByAudienceFromJson(
+        string? jsonContent,
+        string? resolvedAtgAppId = null)
+    {
         var atgAppId = resolvedAtgAppId ?? McpConstants.WorkIQToolsProdAppId;
         var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-        var parsed = await ReadManifestAsync(manifestPath);
-        if (parsed is null) return result;
+        if (jsonContent is null) return result;
 
-        var (servers, _) = parsed.Value;
+        var (servers, _) = ParseManifestJson(jsonContent);
 
         foreach (var element in servers)
         {

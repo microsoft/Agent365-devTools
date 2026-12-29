@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
@@ -13,6 +15,45 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Helpers;
 /// Represents a single added or removed permission entry for a resource application.
 /// </summary>
 public sealed record PermissionChange(string ResourceAppId, string Scope);
+
+/// <summary>
+/// Immutable in-memory snapshot of ToolingManifest.json read once so validation, approval diffing,
+/// baseline persistence, and Graph permission specs all operate on identical data without TOCTOU drift.
+/// </summary>
+public sealed class ToolingManifestSnapshot
+{
+    public ToolingManifestSnapshot(
+        string? rawJson,
+        string? sha256,
+        string resolvedAtgAppId,
+        Dictionary<string, string[]> scopesByAudience,
+        Dictionary<string, List<string>> serverNamesByAudience)
+    {
+        RawJson = rawJson;
+        Sha256 = sha256;
+        ResolvedAtgAppId = resolvedAtgAppId;
+        ScopesByAudience = scopesByAudience;
+        ServerNamesByAudience = serverNamesByAudience;
+    }
+
+    public string? RawJson { get; }
+
+    public string? Sha256 { get; }
+
+    public string ResolvedAtgAppId { get; }
+
+    public Dictionary<string, string[]> ScopesByAudience { get; }
+
+    public Dictionary<string, List<string>> ServerNamesByAudience { get; }
+
+    /// <summary>
+    /// Computes audience-grouped scopes purely from the captured in-memory JSON without re-reading disk.
+    /// </summary>
+    public Dictionary<string, string[]> GetScopesByAudience(bool excludeLegacyAtg) =>
+        excludeLegacyAtg
+            ? ManifestHelper.GetScopesByAudienceFromJson(RawJson, excludeLegacyAtg: true, resolvedAtgAppId: ResolvedAtgAppId)
+            : ScopesByAudience;
+}
 
 /// <summary>
 /// Result of comparing current permission definition files against the persisted integrity baseline.
@@ -359,8 +400,75 @@ public static class PermissionIntegrityHelper
     }
 
     /// <summary>
+    /// Reads ToolingManifest.json once into an immutable snapshot, computes its SHA-256 hash over the exact
+    /// bytes read, validates its schema, and extracts audience scopes and server names from that same snapshot.
+    /// </summary>
+    public static async Task<(ToolingManifestSnapshot Snapshot, List<string> Errors)> LoadAndValidateToolingManifestSnapshotAsync(
+        string manifestPath,
+        string resolvedAtgAppId,
+        CancellationToken cancellationToken = default,
+        List<string>? warnings = null,
+        ILogger? logger = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(manifestPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resolvedAtgAppId);
+
+        if (!File.Exists(manifestPath))
+        {
+            var emptySnapshot = new ToolingManifestSnapshot(
+                rawJson: null,
+                sha256: null,
+                resolvedAtgAppId: resolvedAtgAppId,
+                scopesByAudience: ManifestHelper.GetScopesByAudienceFromJson(null, excludeLegacyAtg: false, resolvedAtgAppId: resolvedAtgAppId),
+                serverNamesByAudience: new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase));
+            return (emptySnapshot, new List<string>());
+        }
+
+        FileSecurityHelper.WarnIfWritableByOthers(manifestPath, logger);
+
+        byte[] rawBytes;
+        try
+        {
+            rawBytes = await File.ReadAllBytesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            var unreadableSnapshot = new ToolingManifestSnapshot(
+                rawJson: null,
+                sha256: null,
+                resolvedAtgAppId: resolvedAtgAppId,
+                scopesByAudience: ManifestHelper.GetScopesByAudienceFromJson(null, excludeLegacyAtg: false, resolvedAtgAppId: resolvedAtgAppId),
+                serverNamesByAudience: new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase));
+            return (unreadableSnapshot, new List<string> { $"Could not read ToolingManifest.json: {ex.Message}" });
+        }
+
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+        using var memoryStream = new MemoryStream(rawBytes, writable: false);
+        using var reader = new StreamReader(memoryStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var rawJson = reader.ReadToEnd();
+
+        var errors = ValidateToolingManifestJson(rawJson, warnings);
+        if (errors.Count > 0)
+        {
+            var invalidSnapshot = new ToolingManifestSnapshot(
+                rawJson: rawJson,
+                sha256: sha256,
+                resolvedAtgAppId: resolvedAtgAppId,
+                scopesByAudience: ManifestHelper.GetScopesByAudienceFromJson(null, excludeLegacyAtg: false, resolvedAtgAppId: resolvedAtgAppId),
+                serverNamesByAudience: new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase));
+            return (invalidSnapshot, errors);
+        }
+
+        var scopesByAudience = ManifestHelper.GetScopesByAudienceFromJson(rawJson, excludeLegacyAtg: false, resolvedAtgAppId: resolvedAtgAppId);
+        var serverNamesByAudience = ManifestHelper.GetServerNamesByAudienceFromJson(rawJson, resolvedAtgAppId: resolvedAtgAppId);
+        var snapshot = new ToolingManifestSnapshot(rawJson, sha256, resolvedAtgAppId, scopesByAudience, serverNamesByAudience);
+        return (snapshot, errors);
+    }
+
+    /// <summary>
     /// Computes current file SHA-256 hashes and permission snapshots and diffs them against <see cref="Agent365Config.PermissionBaseline"/>.
     /// Unrelated sections omitted from <paramref name="scope"/> are carried forward verbatim from the existing baseline.
+    /// When <paramref name="toolingManifestSnapshot"/> is provided, MCP hashing and scope extraction use that in-memory snapshot without re-reading disk.
     /// </summary>
     public static async Task<PermissionIntegrityDiff> EvaluateAsync(
         Agent365Config config,
@@ -368,13 +476,15 @@ public static class PermissionIntegrityHelper
         string? toolingManifestPath,
         string? resolvedAtgAppId = null,
         CancellationToken cancellationToken = default,
-        PermissionBaselineScope scope = PermissionBaselineScope.All)
+        PermissionBaselineScope scope = PermissionBaselineScope.All,
+        ToolingManifestSnapshot? toolingManifestSnapshot = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
         var baseline = config.PermissionBaseline;
         var evaluateCustom = scope.HasFlag(PermissionBaselineScope.Custom);
         var evaluateMcp = scope.HasFlag(PermissionBaselineScope.Mcp);
+        var effectiveAtgAppId = resolvedAtgAppId ?? ConfigConstants.GetAgent365ToolsResourceAppId(config.Environment);
 
         var snapshot = new PermissionIntegrityBaseline
         {
@@ -385,17 +495,21 @@ public static class PermissionIntegrityHelper
                     : null)
                 : baseline?.ConfigFileSha256,
             ToolingManifestSha256 = evaluateMcp
-                ? (!string.IsNullOrWhiteSpace(toolingManifestPath) && File.Exists(toolingManifestPath)
-                    ? ArtifactIntegrityHelper.ComputeFileSha256(toolingManifestPath)
-                    : null)
+                ? (toolingManifestSnapshot is not null
+                    ? toolingManifestSnapshot.Sha256
+                    : (!string.IsNullOrWhiteSpace(toolingManifestPath) && File.Exists(toolingManifestPath)
+                        ? ArtifactIntegrityHelper.ComputeFileSha256(toolingManifestPath)
+                        : null))
                 : baseline?.ToolingManifestSha256,
             KnownCustomPermissions = evaluateCustom
                 ? BuildCustomPermissionsSnapshot(config)
                 : ClonePermissionMap(baseline?.KnownCustomPermissions),
             KnownMcpPermissions = evaluateMcp
-                ? await BuildMcpPermissionsSnapshotAsync(
-                    toolingManifestPath,
-                    resolvedAtgAppId ?? ConfigConstants.GetAgent365ToolsResourceAppId(config.Environment)).ConfigureAwait(false)
+                ? (toolingManifestSnapshot is not null
+                    ? BuildMcpPermissionsSnapshotFromMap(toolingManifestSnapshot.ScopesByAudience, effectiveAtgAppId)
+                    : await BuildMcpPermissionsSnapshotAsync(
+                        toolingManifestPath,
+                        effectiveAtgAppId).ConfigureAwait(false))
                 : ClonePermissionMap(baseline?.KnownMcpPermissions),
             UpdatedAtUtc = DateTime.UtcNow
         };
@@ -648,6 +762,27 @@ public static class PermissionIntegrityHelper
             }
 
             list.Sort(StringComparer.OrdinalIgnoreCase);
+        }
+
+        return snapshot;
+    }
+
+    private static Dictionary<string, List<string>> BuildMcpPermissionsSnapshotFromMap(
+        IReadOnlyDictionary<string, string[]> scopesByAudience,
+        string resolvedAtgAppId)
+    {
+        var normalizedAtgId = resolvedAtgAppId.Trim().ToLowerInvariant();
+        var snapshot = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [normalizedAtgId] = ["McpServersMetadata.Read.All"]
+        };
+
+        foreach (var (audience, scopes) in scopesByAudience)
+        {
+            snapshot[audience.Trim().ToLowerInvariant()] = scopes
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
         return snapshot;

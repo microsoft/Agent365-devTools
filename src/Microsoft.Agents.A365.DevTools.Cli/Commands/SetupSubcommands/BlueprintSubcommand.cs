@@ -494,11 +494,7 @@ internal static class BlueprintSubcommand
                 approvePermissionChanges: approvePermissionChanges,
                 isBootstrap: !string.IsNullOrWhiteSpace(agentName)
                 );
-            if (!blueprintCreationResult.BlueprintCreated ||
-                blueprintCreationResult.CustomPermissionsFailed ||
-                blueprintCreationResult.GraphInheritablePermissionsFailed ||
-                !blueprintCreationResult.GraphPermissionsConfigured ||
-                !string.IsNullOrWhiteSpace(blueprintCreationResult.AdminConsentUrl))
+            if (ShouldFailBlueprintExitCode(blueprintCreationResult))
             {
                 context.ExitCode = 1;
             }
@@ -507,6 +503,14 @@ internal static class BlueprintSubcommand
 
         return command;
     }
+
+    internal static bool ShouldFailBlueprintExitCode(BlueprintCreationResult result) =>
+        !result.BlueprintCreated ||
+        result.CustomPermissionsFailed ||
+        result.GraphInheritablePermissionsFailed ||
+        !result.GraphPermissionsConfigured ||
+        !string.IsNullOrWhiteSpace(result.AdminConsentUrl) ||
+        result.ClientSecretManualActionRequired;
 
     /// <summary>
     /// Validates that mutually exclusive command options are not used together.

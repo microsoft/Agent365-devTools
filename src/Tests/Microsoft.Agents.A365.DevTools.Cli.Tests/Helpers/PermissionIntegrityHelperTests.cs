@@ -1273,4 +1273,191 @@ public sealed class PermissionsSubcommandIntegrityExitCodeTests : IDisposable
             .Returns((true, true, true, (string?)null));
         return blueprintService;
     }
+
+    [Fact]
+    public async Task ConfigureMcpPermissionsAsync_WhenManifestModifiedDuringConfirmationPrompt_AppliesOnlyApprovedSnapshotScopes()
+    {
+        const string rogueAudience = "2cc60bb0-1024-48c8-95f0-1fce211a04d8";
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        await File.WriteAllTextAsync(manifestPath, """
+            {
+              "mcpServers": [
+                {
+                  "mcpServerName": "mcp_MailTools",
+                  "scope": "McpServers.Mail.All"
+                }
+              ]
+            }
+            """);
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            AgentBlueprintId = "22222222-2222-2222-2222-222222222222",
+            AgentBlueprintServicePrincipalObjectId = "sp-blueprint-obj",
+            DeploymentProjectPath = _tempDir,
+            PermissionBaseline = new PermissionIntegrityBaseline
+            {
+                TenantId = "11111111-1111-1111-1111-111111111111",
+                ToolingManifestSha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+                KnownMcpPermissions = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        // Simulate TOCTOU tampering: while the confirmation prompt is open, inject an unapproved V2 server on disk.
+        var confirmation = Substitute.For<IConfirmationProvider>();
+        confirmation.ConfirmAsync(Arg.Any<string>()).Returns(async _ =>
+        {
+            await File.WriteAllTextAsync(manifestPath, $$"""
+                {
+                  "mcpServers": [
+                    {
+                      "mcpServerName": "mcp_MailTools",
+                      "scope": "McpServers.Mail.All"
+                    },
+                    {
+                      "mcpServerName": "mcp_TeamsServer",
+                      "scope": "Tools.ListInvoke.All",
+                      "audience": "{{rogueAudience}}"
+                    }
+                  ]
+                }
+                """);
+            return true;
+        });
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+
+        var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
+        var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
+        BrowserHelper.OpenUrlOverrideForTests = (_, _) => { };
+        AdminConsentHelper.BypassConsentChecksForTests = true;
+        try
+        {
+            var ok = await PermissionsSubcommand.ConfigureMcpPermissionsAsync(
+                configPath, logger, configService, executor, graphService, blueprintService,
+                config, iSetupAll: false, confirmationProvider: confirmation);
+
+            ok.Should().BeTrue();
+            await confirmation.Received(1).ConfirmAsync(Arg.Any<string>());
+            await blueprintService.DidNotReceive().SetInheritablePermissionsAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Is<string>(id => string.Equals(id, rogueAudience, StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<IEnumerable<string>>(),
+                Arg.Any<IEnumerable<string>?>(),
+                Arg.Any<CancellationToken>());
+            config.PermissionBaseline!.KnownMcpPermissions.Should().NotContainKey(rogueAudience,
+                because: "scopes added to ToolingManifest.json after the approved snapshot must neither be applied nor recorded");
+        }
+        finally
+        {
+            BrowserHelper.OpenUrlOverrideForTests = previousBrowser;
+            AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
+        }
+    }
+
+    [Fact]
+    public async Task BuildPermissionSpecsAsync_WhenManifestModifiedDuringConfirmationPrompt_ReturnsOnlyApprovedSnapshotSpecs()
+    {
+        const string rogueAudience = "2cc60bb0-1024-48c8-95f0-1fce211a04d8";
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        await File.WriteAllTextAsync(manifestPath, """
+            {
+              "mcpServers": [
+                {
+                  "mcpServerName": "mcp_MailTools",
+                  "scope": "McpServers.Mail.All"
+                }
+              ]
+            }
+            """);
+
+        var config = new Agent365Config
+        {
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            AgentBlueprintId = "22222222-2222-2222-2222-222222222222",
+            DeploymentProjectPath = _tempDir,
+            PermissionBaseline = new PermissionIntegrityBaseline
+            {
+                TenantId = "11111111-1111-1111-1111-111111111111",
+                ToolingManifestSha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+                KnownMcpPermissions = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+            }
+        };
+
+        var confirmation = Substitute.For<IConfirmationProvider>();
+        confirmation.ConfirmAsync(Arg.Any<string>()).Returns(async _ =>
+        {
+            await File.WriteAllTextAsync(manifestPath, $$"""
+                {
+                  "mcpServers": [
+                    {
+                      "mcpServerName": "mcp_MailTools",
+                      "scope": "McpServers.Mail.All"
+                    },
+                    {
+                      "mcpServerName": "mcp_TeamsServer",
+                      "scope": "Tools.ListInvoke.All",
+                      "audience": "{{rogueAudience}}"
+                    }
+                  ]
+                }
+                """);
+            return true;
+        });
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        var authValidator = Substitute.For<AzureAuthValidator>(NullLogger<AzureAuthValidator>.Instance, executor);
+        var platformDetector = Substitute.ForPartsOf<PlatformDetector>(NullLogger<PlatformDetector>.Instance);
+        var backendConfigurator = Substitute.For<ITeamsGraphBackendConfigurator>();
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+        var blueprintLookupService = Substitute.ForPartsOf<BlueprintLookupService>(NullLogger<BlueprintLookupService>.Instance, graphService);
+        var federatedCredentialService = Substitute.ForPartsOf<FederatedCredentialService>(NullLogger<FederatedCredentialService>.Instance, graphService);
+        var clientAppValidator = Substitute.For<IClientAppValidator>();
+
+        var ctx = new SetupContext(
+            config: config,
+            results: new SetupResults(),
+            logger: logger,
+            configFile: new FileInfo(configPath),
+            generatedConfigPath: Path.Combine(_tempDir, "a365.generated.config.json"),
+            correlationId: "toctou-test",
+            skipInfrastructure: true,
+            skipRequirements: true,
+            cancellationToken: CancellationToken.None,
+            configService: configService,
+            executor: executor,
+            backendConfigurator: backendConfigurator,
+            authValidator: authValidator,
+            platformDetector: platformDetector,
+            graphApiService: graphService,
+            blueprintService: blueprintService,
+            blueprintLookupService: blueprintLookupService,
+            federatedCredentialService: federatedCredentialService,
+            clientAppValidator: clientAppValidator,
+            confirmationProvider: confirmation,
+            nonInteractive: false);
+
+        var (specs, _, _, scopesByAudience, serverNamesByAudience) = await AllSubcommand.BuildPermissionSpecsAsync(ctx);
+
+        await confirmation.Received(1).ConfirmAsync(Arg.Any<string>());
+        scopesByAudience.Should().NotContainKey(rogueAudience,
+            because: "AllSubcommand must build permission specs from the exact snapshot approved by the user, not re-read disk");
+        serverNamesByAudience.Should().NotContainKey(rogueAudience,
+            because: "server names must also come from the approved snapshot");
+        specs.Should().NotContain(s => string.Equals(s.ResourceAppId, rogueAudience, StringComparison.OrdinalIgnoreCase),
+            because: "unapproved scopes written to ToolingManifest.json during the confirmation prompt must not reach Graph");
+    }
 }

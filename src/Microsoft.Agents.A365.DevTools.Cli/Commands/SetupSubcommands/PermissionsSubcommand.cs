@@ -677,8 +677,8 @@ internal static class PermissionsSubcommand
             var atgAppId = ConfigConstants.GetAgent365ToolsResourceAppId(setupConfig.Environment);
 
             var manifestWarnings = new List<string>();
-            var manifestErrors = await PermissionIntegrityHelper.ValidateToolingManifestFileAsync(
-                manifestPath, cancellationToken, manifestWarnings, logger);
+            var (manifestSnapshot, manifestErrors) = await PermissionIntegrityHelper.LoadAndValidateToolingManifestSnapshotAsync(
+                manifestPath, atgAppId, cancellationToken, manifestWarnings, logger);
             foreach (var warning in manifestWarnings)
                 logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
 
@@ -691,7 +691,8 @@ internal static class PermissionsSubcommand
 
             var permDiff = await PermissionIntegrityHelper.EvaluateAsync(
                 setupConfig, configPath, manifestPath, atgAppId, cancellationToken,
-                scope: PermissionBaselineScope.Mcp);
+                scope: PermissionBaselineScope.Mcp,
+                toolingManifestSnapshot: manifestSnapshot);
             var promptOnExpansion = confirmationProvider is not null &&
                 (confirmationProvider is not ConsoleConfirmationProvider || !Console.IsInputRedirected);
             var approved = await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
@@ -706,8 +707,8 @@ internal static class PermissionsSubcommand
                 return false;
             }
 
-            var scopesByAudience = await ManifestHelper.GetScopesByAudienceAsync(
-                manifestPath, excludeLegacyAtg: removeLegacyAtgScopes, resolvedAtgAppId: atgAppId);
+            // Build specs from the same in-memory manifest snapshot that was validated and approved.
+            var scopesByAudience = manifestSnapshot.GetScopesByAudience(excludeLegacyAtg: removeLegacyAtgScopes);
 
             // Validate all scopes are known: V1 pattern, V2 value, or metadata scope
             var unknownScopes = scopesByAudience.Values

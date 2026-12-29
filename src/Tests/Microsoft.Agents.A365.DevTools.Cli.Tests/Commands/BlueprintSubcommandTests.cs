@@ -3,6 +3,7 @@
 
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
+using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -2203,35 +2204,128 @@ public class BlueprintSubcommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task SetupBlueprint_WhenGraphPermissionsFailOrConsentPendingWithoutCustomPermissions_ReturnsExitCode1(
-        bool inheritableSucceeds,
-        bool isAdmin)
+    [InlineData(false, false, false, true, null, false, true)]  // Blueprint not created
+    [InlineData(true, true, false, true, null, false, true)]    // Custom permissions failed
+    [InlineData(true, false, true, true, null, false, true)]    // Graph inheritable permissions failed
+    [InlineData(true, false, false, false, null, false, true)]  // Graph permissions not configured
+    [InlineData(true, false, false, true, "https://login.microsoftonline.com/common/adminconsent", false, true)] // Admin consent pending
+    [InlineData(true, false, false, true, null, true, true)]    // Client secret manual action required
+    [InlineData(true, false, false, true, null, false, false)]  // Everything succeeded
+    public void ShouldFailBlueprintExitCode_EvaluatesEveryFailureConditionIndependently(
+        bool blueprintCreated,
+        bool customPermissionsFailed,
+        bool graphInheritableFailed,
+        bool graphPermissionsConfigured,
+        string? adminConsentUrl,
+        bool clientSecretManualActionRequired,
+        bool expectedFailure)
     {
-        var tempDir = Path.Combine(_secretTempDir, $"graph-exit-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
-        var configPath = Path.Combine(tempDir, "a365.config.json");
-        await File.WriteAllTextAsync(configPath, """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        var result = new BlueprintCreationResult
+        {
+            BlueprintCreated = blueprintCreated,
+            CustomPermissionsFailed = customPermissionsFailed,
+            GraphInheritablePermissionsFailed = graphInheritableFailed,
+            GraphPermissionsConfigured = graphPermissionsConfigured,
+            AdminConsentUrl = adminConsentUrl,
+            ClientSecretManualActionRequired = clientSecretManualActionRequired
+        };
 
+        BlueprintSubcommand.ShouldFailBlueprintExitCode(result).Should().Be(expectedFailure,
+            because: "setup blueprint must return exit code 1 whenever blueprint creation, Graph permissions, custom permissions, admin consent, or client secret creation fails");
+    }
+
+    private sealed class BrokenSecretProtectionBackend : ISecretProtectionBackend
+    {
+        public SecretPlatform Platform => SecretPlatform.Windows;
+        public byte[] ProtectDpapi(byte[] plaintextBytes) => throw new InvalidOperationException("Simulated pre-flight failure");
+        public byte[] UnprotectDpapi(byte[] protectedBytes) => throw new InvalidOperationException("Simulated pre-flight failure");
+        public KeyringReadResult ReadOsKeyringKey(string serviceName, string accountName, ILogger logger) => new(KeyringReadStatus.Error);
+        public bool TryWriteOsKeyringKey(string serviceName, string accountName, string base64Key, ILogger logger) => false;
+        public string GetFallbackKeyFilePath() => throw new InvalidOperationException("Simulated pre-flight failure");
+    }
+
+    #endregion
+}
+
+/// <summary>
+/// Sequential invocation tests for BlueprintSubcommand that change Environment.CurrentDirectory
+/// to an isolated temp folder containing a365.config.json (setup blueprint reads from cwd).
+/// </summary>
+[Collection("ConfigTests")]
+public class BlueprintSubcommandExitCodeInvocationTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _originalCwd;
+    private readonly IDisposable _secretKeyScope;
+    private readonly ILogger _mockLogger;
+    private readonly IConfigService _mockConfigService;
+    private readonly CommandExecutor _mockExecutor;
+    private readonly AzureAuthValidator _mockAuthValidator;
+    private readonly PlatformDetector _mockPlatformDetector;
+    private readonly ITeamsGraphBackendConfigurator _mockBackendConfigurator;
+    private readonly GraphApiService _mockGraphApiService;
+    private readonly AgentBlueprintService _mockBlueprintService;
+    private readonly IClientAppValidator _mockClientAppValidator;
+    private readonly BlueprintLookupService _mockBlueprintLookupService;
+    private readonly FederatedCredentialService _mockFederatedCredentialService;
+
+    public BlueprintSubcommandExitCodeInvocationTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"a365-bp-inv-exit-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+        _originalCwd = Environment.CurrentDirectory;
+        Environment.CurrentDirectory = _tempDir;
+        _secretKeyScope = SecretProtectionHelper.UseTestFallbackKeyPath(Path.Combine(_tempDir, "secret.key"));
+
+        _mockLogger = Substitute.For<ILogger>();
+        _mockConfigService = Substitute.For<IConfigService>();
+        _mockExecutor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        _mockExecutor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new Microsoft.Agents.A365.DevTools.Cli.Services.CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = """{"value":[]}""",
+                StandardError = string.Empty
+            }));
+        _mockAuthValidator = Substitute.For<AzureAuthValidator>(NullLogger<AzureAuthValidator>.Instance, _mockExecutor);
+        _mockPlatformDetector = Substitute.ForPartsOf<PlatformDetector>(Substitute.For<ILogger<PlatformDetector>>());
+        _mockBackendConfigurator = Substitute.For<ITeamsGraphBackendConfigurator>();
+        _mockGraphApiService = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(), _mockExecutor, (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        _mockBlueprintService = Substitute.ForPartsOf<AgentBlueprintService>(Substitute.For<ILogger<AgentBlueprintService>>(), _mockGraphApiService);
+        _mockClientAppValidator = Substitute.For<IClientAppValidator>();
+        _mockBlueprintLookupService = Substitute.ForPartsOf<BlueprintLookupService>(Substitute.For<ILogger<BlueprintLookupService>>(), _mockGraphApiService);
+        _mockFederatedCredentialService = Substitute.ForPartsOf<FederatedCredentialService>(Substitute.For<ILogger<FederatedCredentialService>>(), _mockGraphApiService);
+    }
+
+    public void Dispose()
+    {
+        Environment.CurrentDirectory = _originalCwd;
+        _secretKeyScope.Dispose();
+        if (Directory.Exists(_tempDir))
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+    }
+
+    private void SetupExistingBlueprintGraphMocks(bool inheritableSucceeds, bool isAdmin)
+    {
         var config = new Agent365Config
         {
             TenantId = "11111111-1111-1111-1111-111111111111",
-            ClientAppId = string.Empty,
+            // Well-known first-party client app skips tenant-local delegated consent Graph calls in Phase 2.1.
+            ClientAppId = AuthenticationConstants.WellKnownClientAppId,
             AgentBlueprintDisplayName = "Existing Blueprint",
             AgentBlueprintId = "22222222-2222-2222-2222-222222222222",
             AgentBlueprintObjectId = "obj-blueprint-id",
             AgentBlueprintServicePrincipalObjectId = "sp-blueprint-id",
-            DeploymentProjectPath = tempDir,
+            DeploymentProjectPath = _tempDir,
             CustomBlueprintPermissions = null
         };
 
         _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
         _mockConfigService.SaveStateAsync(Arg.Any<Agent365Config>(), Arg.Any<string>()).Returns(Task.CompletedTask);
-        _mockExecutor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new Microsoft.Agents.A365.DevTools.Cli.Services.CommandResult { ExitCode = 0, StandardOutput = """{"value":[]}""", StandardError = string.Empty }));
 
-        // Return existing blueprint and SP from Graph lookup so setup blueprint reaches CompleteBlueprintConfigurationAsync.
         _mockGraphApiService.GraphGetWithResponseAsync(
                 Arg.Any<string>(),
                 Arg.Is<string>(u => u.Contains("/applications", StringComparison.OrdinalIgnoreCase)),
@@ -2279,6 +2373,19 @@ public class BlueprintSubcommandTests : IDisposable
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
                 Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>())
             .Returns((inheritableSucceeds, inheritableSucceeds, inheritableSucceeds, inheritableSucceeds ? null : "simulated failure"));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task SetupBlueprint_WhenGraphPermissionsFailOrConsentPendingWithoutCustomPermissions_InvokesHandlerAndReturnsExitCode1(
+        bool inheritableSucceeds,
+        bool isAdmin)
+    {
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.config.json"),
+            """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        SetupExistingBlueprintGraphMocks(inheritableSucceeds, isAdmin);
 
         var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
         var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
@@ -2286,25 +2393,47 @@ public class BlueprintSubcommandTests : IDisposable
         AdminConsentHelper.BypassConsentChecksForTests = isAdmin;
         try
         {
-            var root = new RootCommand();
-            root.AddCommand(BlueprintSubcommand.CreateCommand(
-                _mockLogger,
-                _mockConfigService,
-                _mockExecutor,
-                _mockAuthValidator,
-                _mockPlatformDetector,
-                _mockBackendConfigurator,
-                _mockGraphApiService,
-                _mockBlueprintService,
-                _mockClientAppValidator,
-                _mockBlueprintLookupService,
-                _mockFederatedCredentialService,
-                confirmationProvider: Substitute.For<IConfirmationProvider>()));
+            // Abort Phase 2.5 secret creation at pre-flight so MSAL never opens an interactive browser in unit tests.
+            using (SecretProtectionHelper.UseTestBackend(new BrokenBackend()))
+            {
+                var root = new RootCommand();
+                root.AddCommand(BlueprintSubcommand.CreateCommand(
+                    _mockLogger,
+                    _mockConfigService,
+                    _mockExecutor,
+                    _mockAuthValidator,
+                    _mockPlatformDetector,
+                    _mockBackendConfigurator,
+                    _mockGraphApiService,
+                    _mockBlueprintService,
+                    _mockClientAppValidator,
+                    _mockBlueprintLookupService,
+                    _mockFederatedCredentialService,
+                    confirmationProvider: Substitute.For<IConfirmationProvider>()));
 
-            var exitCode = await root.InvokeAsync(["blueprint", "--config", configPath, "--skip-requirements", "--no-endpoint"]);
+                var exitCode = await root.InvokeAsync(["blueprint", "--skip-requirements", "--no-endpoint"]);
 
-            exitCode.Should().Be(1,
-                because: "setup blueprint must return exit code 1 when Graph inheritable permissions fail or Graph admin consent remains pending even with no custom permissions");
+                // Explicitly verify the handler executed Graph lookup and permission calls (not a CLI parse error).
+                await _mockConfigService.Received(1).LoadAsync(Arg.Any<string>(), Arg.Any<string>());
+                await _mockGraphApiService.Received().GraphGetWithResponseAsync(
+                    Arg.Any<string>(),
+                    Arg.Is<string>(u => u.Contains("/applications", StringComparison.OrdinalIgnoreCase)),
+                    Arg.Any<bool>(),
+                    Arg.Any<IEnumerable<string>?>(),
+                    Arg.Any<CancellationToken>());
+                await _mockBlueprintService.Received().SetInheritablePermissionsAsync(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IEnumerable<string>>(),
+                    Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>());
+
+                if (!isAdmin)
+                {
+                    await _mockGraphApiService.Received().IsCurrentUserAdminAsync(
+                        "11111111-1111-1111-1111-111111111111", Arg.Any<CancellationToken>());
+                }
+
+                exitCode.Should().Be(1,
+                    because: "setup blueprint must return exit code 1 when Graph inheritable permissions fail or Graph admin consent remains pending even with no custom permissions");
+            }
         }
         finally
         {
@@ -2313,7 +2442,62 @@ public class BlueprintSubcommandTests : IDisposable
         }
     }
 
-    private sealed class BrokenSecretProtectionBackend : ISecretProtectionBackend
+    [Fact]
+    public async Task SetupBlueprint_WhenClientSecretProtectionFailsDespiteGraphSuccess_InvokesHandlerAndReturnsExitCode1()
+    {
+        await File.WriteAllTextAsync(
+            Path.Combine(_tempDir, "a365.config.json"),
+            """{"tenantId":"11111111-1111-1111-1111-111111111111"}""");
+        SetupExistingBlueprintGraphMocks(inheritableSucceeds: true, isAdmin: true);
+
+        var previousBrowser = BrowserHelper.OpenUrlOverrideForTests;
+        var previousBypass = AdminConsentHelper.BypassConsentChecksForTests;
+        BrowserHelper.OpenUrlOverrideForTests = (_, _) => { };
+        AdminConsentHelper.BypassConsentChecksForTests = true;
+        try
+        {
+            using (SecretProtectionHelper.UseTestBackend(new BrokenBackend()))
+            {
+                var root = new RootCommand();
+                root.AddCommand(BlueprintSubcommand.CreateCommand(
+                    _mockLogger,
+                    _mockConfigService,
+                    _mockExecutor,
+                    _mockAuthValidator,
+                    _mockPlatformDetector,
+                    _mockBackendConfigurator,
+                    _mockGraphApiService,
+                    _mockBlueprintService,
+                    _mockClientAppValidator,
+                    _mockBlueprintLookupService,
+                    _mockFederatedCredentialService,
+                    confirmationProvider: Substitute.For<IConfirmationProvider>()));
+
+                var exitCode = await root.InvokeAsync(["blueprint", "--skip-requirements", "--no-endpoint"]);
+
+                await _mockConfigService.Received(1).LoadAsync(Arg.Any<string>(), Arg.Any<string>());
+                await _mockBlueprintService.Received().SetInheritablePermissionsAsync(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IEnumerable<string>>(),
+                    Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>());
+                _mockLogger.Received().Log(
+                    LogLevel.Error,
+                    Arg.Any<EventId>(),
+                    Arg.Is<object>(o => o.ToString()!.Contains("Aborting client secret creation before modifying Entra ID", StringComparison.Ordinal)),
+                    Arg.Any<Exception?>(),
+                    Arg.Any<Func<object, Exception?, string>>());
+
+                exitCode.Should().Be(1,
+                    because: "setup blueprint must return exit code 1 when client secret creation or secret protection fails even if blueprint and Graph permissions succeeded");
+            }
+        }
+        finally
+        {
+            BrowserHelper.OpenUrlOverrideForTests = previousBrowser;
+            AdminConsentHelper.BypassConsentChecksForTests = previousBypass;
+        }
+    }
+
+    private sealed class BrokenBackend : ISecretProtectionBackend
     {
         public SecretPlatform Platform => SecretPlatform.Windows;
         public byte[] ProtectDpapi(byte[] plaintextBytes) => throw new InvalidOperationException("Simulated pre-flight failure");
@@ -2322,8 +2506,6 @@ public class BlueprintSubcommandTests : IDisposable
         public bool TryWriteOsKeyringKey(string serviceName, string accountName, string base64Key, ILogger logger) => false;
         public string GetFallbackKeyFilePath() => throw new InvalidOperationException("Simulated pre-flight failure");
     }
-
-    #endregion
 }
 
 /// <summary>

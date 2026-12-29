@@ -73,13 +73,15 @@ public static class SecretProtectionHelper
     private const int TagSizeBytes = 16;
     private const int KeyFileRaceMaxRetries = 5;
     private const int KeyFileRaceRetryDelayMs = 25;
-    private const int KeyFileLockMaxRetries = 40;
+    // Wait up to 7.5s for the per-user lock so it covers a 5s OS keyring subprocess call.
+    private const int KeyFileLockMaxRetries = 150;
     private const int KeyFileLockRetryDelayMs = 50;
 
     private static readonly Regex SafeKeyringTokenPattern = new(@"^[A-Za-z0-9._+/=-]+$", RegexOptions.Compiled);
     private static readonly ISecretProtectionBackend DefaultBackend = new PlatformSecretProtectionBackend(new SystemProcessRunner());
     private static readonly AsyncLocal<string?> TestFallbackKeyPathOverride = new();
     private static readonly AsyncLocal<ISecretProtectionBackend?> TestBackendOverride = new();
+    private static readonly AsyncLocal<(int MaxRetries, int RetryDelayMs)?> TestLockTimingOverride = new();
 
     /// <summary>
     /// Isolates the fallback key file path for the current async execution flow during tests
@@ -104,6 +106,13 @@ public static class SecretProtectionHelper
         return new TestBackendScope(previous);
     }
 
+    internal static IDisposable UseTestLockTiming(int maxRetries, int retryDelayMs)
+    {
+        var previous = TestLockTimingOverride.Value;
+        TestLockTimingOverride.Value = (maxRetries, retryDelayMs);
+        return new TestLockTimingScope(previous);
+    }
+
     private sealed class TestFallbackKeyPathScope(string? previous) : IDisposable
     {
         public void Dispose() => TestFallbackKeyPathOverride.Value = previous;
@@ -112,6 +121,11 @@ public static class SecretProtectionHelper
     private sealed class TestBackendScope(ISecretProtectionBackend? previous) : IDisposable
     {
         public void Dispose() => TestBackendOverride.Value = previous;
+    }
+
+    private sealed class TestLockTimingScope((int MaxRetries, int RetryDelayMs)? previous) : IDisposable
+    {
+        public void Dispose() => TestLockTimingOverride.Value = previous;
     }
 
     /// <summary>
@@ -335,48 +349,57 @@ public static class SecretProtectionHelper
             }
             else
             {
-                // Serialize first-time keyring provisioning across concurrent processes so two runs cannot overwrite each other's key.
+                // Serialize first-time keyring provisioning across concurrent processes; never write to the keyring unlocked.
                 using var keyringLock = TryAcquireKeyringProvisioningLock(backend, logger);
-
-                var reReadResult = backend.ReadOsKeyringKey(KeyringServiceName, KeyringAccountName, logger);
-                if (reReadResult.Status == KeyringReadStatus.Found)
-                {
-                    if (TryDecodeKey(reReadResult.Value, out var winningKeyBytes))
-                    {
-                        TryWriteKeyringMarker(backend, logger);
-                        return (osScheme, winningKeyBytes);
-                    }
-
-                    logger.LogWarning(
-                        "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
-                        osScheme);
-                }
-                else if (reReadResult.Status == KeyringReadStatus.NotFound && !HasKeyringMarker(backend))
-                {
-                    var generatedKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
-                    var generatedBase64 = Convert.ToBase64String(generatedKey);
-                    if (backend.TryWriteOsKeyringKey(KeyringServiceName, KeyringAccountName, generatedBase64, logger))
-                    {
-                        TryWriteKeyringMarker(backend, logger);
-                        logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
-                        return (osScheme, generatedKey);
-                    }
-
-                    CryptographicOperations.ZeroMemory(generatedKey);
-                    logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
-                }
-                else if (reReadResult.Status == KeyringReadStatus.NotFound)
+                if (keyringLock is null)
                 {
                     logger.LogWarning(
-                        "OS credential store ({Scheme}) reported key not found after lock acquisition, and a keyring marker exists. " +
-                        "Falling back to owner-only AES-256-GCM key file without overwriting the OS credential store.",
+                        "Could not acquire exclusive provisioning lock for OS credential store ({Scheme}); " +
+                        "skipping unlocked keyring provisioning and falling back to owner-only AES-256-GCM key file.",
                         osScheme);
                 }
                 else
                 {
-                    logger.LogWarning(
-                        "OS credential store ({Scheme}) returned an error during provisioning; using owner-only AES-256-GCM key file without modifying keyring.",
-                        osScheme);
+                    var reReadResult = backend.ReadOsKeyringKey(KeyringServiceName, KeyringAccountName, logger);
+                    if (reReadResult.Status == KeyringReadStatus.Found)
+                    {
+                        if (TryDecodeKey(reReadResult.Value, out var winningKeyBytes))
+                        {
+                            TryWriteKeyringMarker(backend, logger);
+                            return (osScheme, winningKeyBytes);
+                        }
+
+                        logger.LogWarning(
+                            "Existing key in OS credential store ({Scheme}) is invalid; using owner-only AES-256-GCM key file without modifying keyring.",
+                            osScheme);
+                    }
+                    else if (reReadResult.Status == KeyringReadStatus.NotFound && !HasKeyringMarker(backend))
+                    {
+                        var generatedKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
+                        var generatedBase64 = Convert.ToBase64String(generatedKey);
+                        if (backend.TryWriteOsKeyringKey(KeyringServiceName, KeyringAccountName, generatedBase64, logger))
+                        {
+                            TryWriteKeyringMarker(backend, logger);
+                            logger.LogDebug("Initialized secret encryption key in OS credential store ({Scheme}).", osScheme);
+                            return (osScheme, generatedKey);
+                        }
+
+                        CryptographicOperations.ZeroMemory(generatedKey);
+                        logger.LogDebug("OS credential store write failed ({Scheme}); using owner-only AES-256-GCM key file.", osScheme);
+                    }
+                    else if (reReadResult.Status == KeyringReadStatus.NotFound)
+                    {
+                        logger.LogWarning(
+                            "OS credential store ({Scheme}) reported key not found after lock acquisition, and a keyring marker exists. " +
+                            "Falling back to owner-only AES-256-GCM key file without overwriting the OS credential store.",
+                            osScheme);
+                    }
+                    else
+                    {
+                        logger.LogWarning(
+                            "OS credential store ({Scheme}) returned an error during provisioning; using owner-only AES-256-GCM key file without modifying keyring.",
+                            osScheme);
+                    }
                 }
             }
         }
@@ -408,7 +431,7 @@ public static class SecretProtectionHelper
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            logger.LogDebug(ex, "Could not acquire keyring provisioning lock; proceeding cautiously.");
+            logger.LogDebug(ex, "Could not acquire keyring provisioning lock.");
             return null;
         }
     }
@@ -555,16 +578,17 @@ public static class SecretProtectionHelper
 
     private static FileStream AcquireExclusiveKeyLock(string lockPath, ILogger logger)
     {
-        for (var attempt = 0; attempt < KeyFileLockMaxRetries; attempt++)
+        var (maxRetries, retryDelayMs) = TestLockTimingOverride.Value ?? (KeyFileLockMaxRetries, KeyFileLockRetryDelayMs);
+        for (var attempt = 0; attempt < maxRetries; attempt++)
         {
             try
             {
                 return FileSecurityHelper.CreateRestrictedFileStream(
                     lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, logger);
             }
-            catch (IOException) when (attempt < KeyFileLockMaxRetries - 1)
+            catch (IOException) when (attempt < maxRetries - 1)
             {
-                Thread.Sleep(KeyFileLockRetryDelayMs);
+                Thread.Sleep(retryDelayMs);
             }
         }
 
