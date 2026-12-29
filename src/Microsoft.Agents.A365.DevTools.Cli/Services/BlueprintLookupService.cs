@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 
@@ -48,16 +49,27 @@ public class BlueprintLookupService
     {
         try
         {
-            _logger.LogDebug("Looking up blueprint by objectId: {ObjectId}", objectId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(objectId, out var encodedObjectId))
+            {
+                _logger.LogWarning("Rejected non-GUID blueprint objectId: {ObjectId}", objectId);
+                return new BlueprintLookupResult
+                {
+                    Found = false,
+                    LookupMethod = "objectId",
+                    ErrorMessage = "Blueprint object ID must be a valid GUID."
+                };
+            }
 
-            var doc = await _graphApiService.GraphGetAsync(
+            _logger.LogDebug("Looking up blueprint by objectId: {ObjectId}", encodedObjectId);
+
+            using var doc = await _graphApiService.GraphGetAsync(
                 tenantId,
-                $"/beta/applications/{objectId}",
+                $"/beta/applications/{encodedObjectId}",
                 cancellationToken);
 
             if (doc == null)
             {
-                _logger.LogDebug("Blueprint not found with objectId: {ObjectId}", objectId);
+                _logger.LogDebug("Blueprint not found with objectId: {ObjectId}", encodedObjectId);
                 return new BlueprintLookupResult
                 {
                     Found = false,
@@ -69,13 +81,13 @@ public class BlueprintLookupService
             var appId = root.GetProperty("appId").GetString();
             var displayName = root.GetProperty("displayName").GetString();
 
-            _logger.LogDebug("Found blueprint: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})", 
-                displayName, objectId, appId);
+            _logger.LogDebug("Found blueprint: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})",
+                displayName, encodedObjectId, appId);
 
             return new BlueprintLookupResult
             {
                 Found = true,
-                ObjectId = objectId,
+                ObjectId = encodedObjectId,
                 AppId = appId,
                 DisplayName = displayName,
                 LookupMethod = "objectId"
@@ -110,58 +122,102 @@ public class BlueprintLookupService
     {
         try
         {
-            _logger.LogDebug("Looking up blueprint by displayName: {DisplayName}", displayName);
-
-            // Escape single quotes in displayName for OData filter
-            var escapedDisplayName = displayName.Replace("'", "''");
-            var filter = $"displayName eq '{escapedDisplayName}'";
-
-            // The type cast restricts matches to blueprints; this endpoint requires AgentIdentityBlueprint.* scopes.
-            var response = await _graphApiService.GraphGetWithResponseAsync(
-                tenantId,
-                $"{BlueprintCollectionPath}?$filter={Uri.EscapeDataString(filter)}",
-                scopes: [AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope],
-                ct: cancellationToken);
-
-            if (!response.IsSuccess)
+            if (!CommandArgumentGuard.TryValidateAndCanonicalizeDisplayName(
+                    displayName, out var canonicalDisplayName, out var validationError))
             {
-                response.Json?.Dispose();
-                var errorMessage = $"Graph application lookup failed with HTTP {response.StatusCode} {response.ReasonPhrase}.";
-                _logger.LogDebug(
-                    "Blueprint lookup by displayName failed with HTTP {StatusCode} {ReasonPhrase}: {Body}",
-                    response.StatusCode,
-                    response.ReasonPhrase,
-                    response.Body);
+                _logger.LogWarning("Rejected invalid blueprint displayName: {Error}", validationError);
                 return new BlueprintLookupResult
                 {
                     Found = false,
                     LookupMethod = "displayName",
-                    ErrorMessage = errorMessage
+                    ErrorMessage = validationError
                 };
             }
 
-            using var doc = response.Json;
-            if (doc == null)
+            string? canonicalPreferredObjectId = null;
+            if (!string.IsNullOrWhiteSpace(preferredObjectId))
             {
-                return new BlueprintLookupResult
+                if (!CommandArgumentGuard.TryCanonicalizeGuid(preferredObjectId, out var parsedPreferred))
                 {
-                    Found = false,
-                    LookupMethod = "displayName",
-                    ErrorMessage = "Graph application lookup returned an empty response."
-                };
+                    _logger.LogWarning("Rejected non-GUID preferred blueprint objectId: {ObjectId}", preferredObjectId);
+                    return new BlueprintLookupResult
+                    {
+                        Found = false,
+                        LookupMethod = "displayName",
+                        ErrorMessage = "Stored blueprint object ID must be a valid GUID."
+                    };
+                }
+
+                canonicalPreferredObjectId = parsedPreferred;
             }
 
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("value", out var valueElement) ||
-                valueElement.ValueKind != JsonValueKind.Array)
+            _logger.LogDebug("Looking up blueprint by displayName: {DisplayName}", canonicalDisplayName);
+
+            var encodedFilter = CommandArgumentGuard.BuildEncodedDisplayNameODataFilter(canonicalDisplayName);
+            var matches = new List<JsonElement>();
+            string? nextPath = $"{BlueprintCollectionPath}?$filter={encodedFilter}";
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+
+            // Follow pagination so duplicate blueprints on later pages are never silently missed.
+            while (nextPath is not null && visited.Add(nextPath))
             {
-                throw new JsonException("Graph application lookup returned an invalid application collection.");
+                // The type cast restricts matches to blueprints; this endpoint requires AgentIdentityBlueprint.* scopes.
+                var response = await _graphApiService.GraphGetWithResponseAsync(
+                    tenantId,
+                    nextPath,
+                    scopes: [AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope],
+                    ct: cancellationToken);
+
+                if (!response.IsSuccess)
+                {
+                    response.Json?.Dispose();
+                    var errorMessage = $"Graph application lookup failed with HTTP {response.StatusCode} {response.ReasonPhrase}.";
+                    _logger.LogDebug(
+                        "Blueprint lookup by displayName failed with HTTP {StatusCode} {ReasonPhrase}: {Body}",
+                        response.StatusCode,
+                        response.ReasonPhrase,
+                        response.Body);
+                    return new BlueprintLookupResult
+                    {
+                        Found = false,
+                        LookupMethod = "displayName",
+                        ErrorMessage = errorMessage
+                    };
+                }
+
+                using var doc = response.Json;
+                if (doc == null)
+                {
+                    return new BlueprintLookupResult
+                    {
+                        Found = false,
+                        LookupMethod = "displayName",
+                        ErrorMessage = "Graph application lookup returned an empty response."
+                    };
+                }
+
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object ||
+                    !root.TryGetProperty("value", out var valueElement) ||
+                    valueElement.ValueKind != JsonValueKind.Array)
+                {
+                    throw new JsonException("Graph application lookup returned an invalid application collection.");
+                }
+
+                foreach (var item in valueElement.EnumerateArray())
+                {
+                    matches.Add(item.Clone());
+                }
+
+                nextPath = root.TryGetProperty("@odata.nextLink", out var nextLinkEl) &&
+                           nextLinkEl.ValueKind == JsonValueKind.String
+                    ? nextLinkEl.GetString()
+                    : null;
             }
 
-            if (valueElement.GetArrayLength() == 0)
+            if (matches.Count == 0)
             {
-                _logger.LogDebug("No blueprints found with displayName: {DisplayName}", displayName);
+                _logger.LogDebug("No blueprints found with displayName: {DisplayName}", canonicalDisplayName);
                 return new BlueprintLookupResult
                 {
                     Found = false,
@@ -170,9 +226,9 @@ public class BlueprintLookupService
             }
 
             JsonElement? selectedMatch = null;
-            if (!string.IsNullOrWhiteSpace(preferredObjectId))
+            if (!string.IsNullOrWhiteSpace(canonicalPreferredObjectId))
             {
-                foreach (var candidate in valueElement.EnumerateArray())
+                foreach (var candidate in matches)
                 {
                     if (candidate.ValueKind != JsonValueKind.Object ||
                         !candidate.TryGetProperty("id", out var candidateId) ||
@@ -185,7 +241,7 @@ public class BlueprintLookupService
 
                     if (string.Equals(
                             candidateId.GetString(),
-                            preferredObjectId,
+                            canonicalPreferredObjectId,
                             StringComparison.OrdinalIgnoreCase))
                     {
                         selectedMatch = candidate;
@@ -194,16 +250,32 @@ public class BlueprintLookupService
                 }
             }
 
-            if (selectedMatch is null && valueElement.GetArrayLength() == 1)
+            if (selectedMatch is null && matches.Count == 1)
             {
-                selectedMatch = valueElement[0];
+                selectedMatch = matches[0];
             }
 
             if (selectedMatch is null)
             {
-                var errorMessage = string.IsNullOrWhiteSpace(preferredObjectId)
-                    ? $"Multiple blueprints were found with display name '{displayName}'."
-                    : $"Multiple blueprints were found with display name '{displayName}', but none matched the stored object ID '{preferredObjectId}'.";
+                var conflictingIds = matches
+                    .Where(m => m.ValueKind == JsonValueKind.Object)
+                    .Select(m =>
+                    {
+                        var oid = m.TryGetProperty("id", out var oidEl) && oidEl.ValueKind == JsonValueKind.String ? oidEl.GetString() : null;
+                        var aid = m.TryGetProperty("appId", out var aidEl) && aidEl.ValueKind == JsonValueKind.String ? aidEl.GetString() : null;
+                        return !string.IsNullOrWhiteSpace(aid) && !string.IsNullOrWhiteSpace(oid)
+                            ? $"{aid} (objectId: {oid})"
+                            : aid ?? oid ?? "(unknown)";
+                    })
+                    .ToArray();
+
+                var conflictList = conflictingIds.Length > 0
+                    ? $" Conflicting IDs: {string.Join(", ", conflictingIds)}."
+                    : string.Empty;
+
+                var errorMessage = string.IsNullOrWhiteSpace(canonicalPreferredObjectId)
+                    ? $"Multiple blueprints were found with display name '{canonicalDisplayName}'.{conflictList}"
+                    : $"Multiple blueprints were found with display name '{canonicalDisplayName}', but none matched the stored object ID '{canonicalPreferredObjectId}'.{conflictList}";
                 _logger.LogWarning("{ErrorMessage}", errorMessage);
                 return new BlueprintLookupResult
                 {
@@ -217,10 +289,10 @@ public class BlueprintLookupService
             if (selected.ValueKind != JsonValueKind.Object ||
                 !selected.TryGetProperty("id", out var idElement) ||
                 idElement.ValueKind != JsonValueKind.String ||
-                string.IsNullOrWhiteSpace(idElement.GetString()) ||
+                !CommandArgumentGuard.TryCanonicalizeGuid(idElement.GetString(), out var objectId) ||
                 !selected.TryGetProperty("appId", out var appIdElement) ||
                 appIdElement.ValueKind != JsonValueKind.String ||
-                string.IsNullOrWhiteSpace(appIdElement.GetString()) ||
+                !CommandArgumentGuard.TryCanonicalizeGuid(appIdElement.GetString(), out var appId) ||
                 !selected.TryGetProperty("displayName", out var displayNameElement) ||
                 displayNameElement.ValueKind != JsonValueKind.String ||
                 string.IsNullOrWhiteSpace(displayNameElement.GetString()))
@@ -228,23 +300,21 @@ public class BlueprintLookupService
                 throw new JsonException("Graph application lookup returned an invalid blueprint.");
             }
 
-            var objectId = idElement.GetString();
-            var appId = appIdElement.GetString();
             var foundDisplayName = displayNameElement.GetString();
             var foundSignInAudience = selected.TryGetProperty("signInAudience", out var audienceElement) &&
                 audienceElement.ValueKind == JsonValueKind.String
                     ? audienceElement.GetString()
                     : null;
 
-            if (!string.IsNullOrWhiteSpace(preferredObjectId) &&
-                !string.Equals(objectId, preferredObjectId, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(canonicalPreferredObjectId) &&
+                !string.Equals(objectId, canonicalPreferredObjectId, StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogWarning(
                     "Stored blueprint object ID {StoredObjectId} did not match the sole application found for display name '{DisplayName}'. Continuing with object ID {SelectedObjectId}; setup will update the stored blueprint identifiers.",
-                    preferredObjectId, foundDisplayName, objectId);
+                    canonicalPreferredObjectId, foundDisplayName, objectId);
             }
 
-            _logger.LogDebug("Found blueprint: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})", 
+            _logger.LogDebug("Found blueprint: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})",
                 foundDisplayName, objectId, appId);
 
             return new BlueprintLookupResult
@@ -288,16 +358,27 @@ public class BlueprintLookupService
     {
         try
         {
-            _logger.LogDebug("Looking up service principal by objectId: {ObjectId}", objectId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(objectId, out var encodedObjectId))
+            {
+                _logger.LogWarning("Rejected non-GUID service principal objectId: {ObjectId}", objectId);
+                return new ServicePrincipalLookupResult
+                {
+                    Found = false,
+                    LookupMethod = "objectId",
+                    ErrorMessage = "Service principal object ID must be a valid GUID."
+                };
+            }
 
-            var doc = await _graphApiService.GraphGetAsync(
+            _logger.LogDebug("Looking up service principal by objectId: {ObjectId}", encodedObjectId);
+
+            using var doc = await _graphApiService.GraphGetAsync(
                 tenantId,
-                $"/v1.0/servicePrincipals/{objectId}",
+                $"/v1.0/servicePrincipals/{encodedObjectId}",
                 cancellationToken);
 
             if (doc == null)
             {
-                _logger.LogDebug("Service principal not found with objectId: {ObjectId}", objectId);
+                _logger.LogDebug("Service principal not found with objectId: {ObjectId}", encodedObjectId);
                 return new ServicePrincipalLookupResult
                 {
                     Found = false,
@@ -309,13 +390,13 @@ public class BlueprintLookupService
             var appId = root.GetProperty("appId").GetString();
             var displayName = root.GetProperty("displayName").GetString();
 
-            _logger.LogDebug("Found service principal: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})", 
-                displayName, objectId, appId);
+            _logger.LogDebug("Found service principal: {DisplayName} (ObjectId: {ObjectId}, AppId: {AppId})",
+                displayName, encodedObjectId, appId);
 
             return new ServicePrincipalLookupResult
             {
                 Found = true,
-                ObjectId = objectId,
+                ObjectId = encodedObjectId,
                 AppId = appId,
                 DisplayName = displayName,
                 LookupMethod = "objectId"
@@ -348,15 +429,26 @@ public class BlueprintLookupService
     {
         try
         {
-            _logger.LogDebug("Looking up service principal by appId: {AppId}", appId);
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(appId, out var canonicalAppId))
+            {
+                _logger.LogWarning("Rejected non-GUID service principal appId: {AppId}", appId);
+                return new ServicePrincipalLookupResult
+                {
+                    Found = false,
+                    LookupMethod = "appId",
+                    ErrorMessage = "Application ID must be a valid GUID."
+                };
+            }
+
+            _logger.LogDebug("Looking up service principal by appId: {AppId}", canonicalAppId);
 
             // Pass scopes so the caller can opt-in to a MSAL token with Application.Read.All.
             // Without Application.Read.All the az CLI token causes Graph to return an empty array silently.
-            var objectId = await _graphApiService.LookupServicePrincipalByAppIdAsync(tenantId, appId, cancellationToken, scopes);
+            var objectId = await _graphApiService.LookupServicePrincipalByAppIdAsync(tenantId, canonicalAppId, cancellationToken, scopes);
 
             if (objectId == null)
             {
-                _logger.LogDebug("No service principal found with appId: {AppId}", appId);
+                _logger.LogDebug("No service principal found with appId: {AppId}", canonicalAppId);
                 return new ServicePrincipalLookupResult
                 {
                     Found = false,
@@ -364,14 +456,14 @@ public class BlueprintLookupService
                 };
             }
 
-            _logger.LogDebug("Found service principal (ObjectId: {ObjectId}, AppId: {AppId})", objectId, appId);
+            _logger.LogDebug("Found service principal (ObjectId: {ObjectId}, AppId: {AppId})", objectId, canonicalAppId);
 
             // Note: DisplayName is not queried in this lookup path ($select=id only) — callers must not rely on it being populated.
             return new ServicePrincipalLookupResult
             {
                 Found = true,
                 ObjectId = objectId,
-                AppId = appId,
+                AppId = canonicalAppId,
                 LookupMethod = "appId",
                 RequiresPersistence = true
             };

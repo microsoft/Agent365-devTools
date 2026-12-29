@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -52,6 +54,12 @@ public class GraphApiService
     // Graph path for the copilot agent registrations endpoint.
     // Both RegisterAgentInstanceAsyncV2 and DeleteAgentRegistrationAsync use this path.
     private const string AgentRegistrationsPath = "/beta/copilot/agentRegistrations";
+
+    // Maps (tenantId|appId) -> application objectId observed during display-name or appId lookups.
+    private readonly ConcurrentDictionary<string, string> _resolvedAppObjectIds = new(StringComparer.OrdinalIgnoreCase);
+
+    // Tracks (tenantId|objectId) pairs already confirmed as Entra directory object IDs.
+    private readonly ConcurrentDictionary<string, byte> _knownApplicationObjectIds = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Optional custom client app ID to use for authentication with Microsoft Graph PowerShell.
@@ -750,14 +758,19 @@ public class GraphApiService
         }
     }
 
-    public async Task<bool> GraphDeleteAsync(
+    /// <summary>
+    /// Executes a DELETE request to Microsoft Graph API and returns full HTTP response details
+    /// so callers can distinguish HTTP 404 from authorization or server failures (403/5xx).
+    /// </summary>
+    public virtual async Task<GraphResponse> GraphDeleteWithResponseAsync(
         string tenantId,
         string relativePath,
         CancellationToken ct = default,
-        bool treatNotFoundAsSuccess = true,
-        IEnumerable<string>? scopes = null)
+        IEnumerable<string>? scopes = null,
+        GraphAuthenticationMode authenticationMode = GraphAuthenticationMode.ResolvedClientApp)
     {
-        if (!await EnsureGraphHeadersAsync(tenantId, scopes: scopes, ct: ct)) return false;
+        if (!await EnsureGraphHeadersAsync(tenantId, scopes: scopes, ct: ct, authenticationMode: authenticationMode))
+            return new GraphResponse { IsSuccess = false, StatusCode = 0, ReasonPhrase = "NoAuth", Body = "Failed to acquire token" };
 
         var url = GraphApiConstants.BuildUrl(_graphBaseUrl, relativePath);
 
@@ -765,22 +778,16 @@ public class GraphApiService
         {
             using var req = new HttpRequestMessage(HttpMethod.Delete, url);
             using var resp = await _httpClient.SendAsync(req, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
 
-            // 404 can be considered success for idempotent deletes
-            if (treatNotFoundAsSuccess && (int)resp.StatusCode == 404) return true;
-
-            if (!resp.IsSuccessStatusCode)
+            return new GraphResponse
             {
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                var errorMessage = TryExtractGraphErrorMessage(body);
-                if (!string.IsNullOrWhiteSpace(errorMessage))
-                    _logger.LogError("Graph DELETE {Url} failed {Code}: {ErrorMessage}", url, (int)resp.StatusCode, errorMessage);
-                else
-                    _logger.LogError("Graph DELETE {Url} failed {Code} {Reason}: {Body}", url, (int)resp.StatusCode, resp.ReasonPhrase, body);
-                return false;
-            }
-
-            return true;
+                IsSuccess = resp.IsSuccessStatusCode,
+                StatusCode = (int)resp.StatusCode,
+                ReasonPhrase = resp.ReasonPhrase ?? string.Empty,
+                Body = body,
+                Json = null
+            };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -790,6 +797,34 @@ public class GraphApiService
                 _logger.LogDebug(ex, "Graph DELETE {Url} failed with exception", url);
             throw;
         }
+    }
+
+    public async Task<bool> GraphDeleteAsync(
+        string tenantId,
+        string relativePath,
+        CancellationToken ct = default,
+        bool treatNotFoundAsSuccess = true,
+        IEnumerable<string>? scopes = null,
+        GraphAuthenticationMode authenticationMode = GraphAuthenticationMode.ResolvedClientApp)
+    {
+        var resp = await GraphDeleteWithResponseAsync(tenantId, relativePath, ct, scopes, authenticationMode);
+        if (resp.StatusCode == 0 && !resp.IsSuccess) return false;
+
+        // 404 can be considered success for idempotent deletes
+        if (treatNotFoundAsSuccess && resp.StatusCode == 404) return true;
+
+        if (!resp.IsSuccess)
+        {
+            var url = GraphApiConstants.BuildUrl(_graphBaseUrl, relativePath);
+            var errorMessage = TryExtractGraphErrorMessage(resp.Body);
+            if (!string.IsNullOrWhiteSpace(errorMessage))
+                _logger.LogError("Graph DELETE {Url} failed {Code}: {ErrorMessage}", url, resp.StatusCode, errorMessage);
+            else
+                _logger.LogError("Graph DELETE {Url} failed {Code} {Reason}: {Body}", url, resp.StatusCode, resp.ReasonPhrase, resp.Body);
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1053,48 +1088,326 @@ public class GraphApiService
     }
 
     /// <summary>
-    /// Finds an application's appId by its display name using a Graph advanced query.
-    /// Uses ConsistencyLevel: eventual (required for string filter on displayName).
-    /// Returns null if not found or on error. Does not require CustomClientAppId — uses the
-    /// default auth token path so it can be called before the client app is resolved.
+    /// Identity pair returned from a Graph application query: directory object ID (<c>id</c>)
+    /// and client/application ID (<c>appId</c>).
+    /// </summary>
+    public sealed record ApplicationIdentityMatch(string? ObjectId, string AppId);
+
+    /// <summary>
+    /// Status-bearing outcome for a unique application lookup by display name.
+    /// Distinguishes an HTTP/auth failure (<see cref="IsSuccess"/>=false, no conflicts),
+    /// an empty search result (<see cref="IsSuccess"/>=true, <see cref="Match"/>=null),
+    /// a unique match, and an ambiguous duplicate match (<see cref="ConflictingMatches"/>.Count &gt; 1).
+    /// </summary>
+    public sealed record UniqueApplicationLookupResult(
+        bool IsSuccess,
+        ApplicationIdentityMatch? Match,
+        IReadOnlyList<ApplicationIdentityMatch> ConflictingMatches,
+        int StatusCode = 0,
+        string? ErrorMessage = null);
+
+    /// <summary>
+    /// Outcome status for resolving an application's directory object ID (<c>id</c>) from its <c>appId</c>.
+    /// </summary>
+    public enum ApplicationObjectIdLookupStatus
+    {
+        Found,
+        NotFound,
+        LookupFailed
+    }
+
+    /// <summary>
+    /// Status-bearing result for resolving an Entra application's directory object ID (<c>id</c>) from its <c>appId</c>.
+    /// Distinguishes a confirmed missing application (<see cref="ApplicationObjectIdLookupStatus.NotFound"/>)
+    /// from authorization, server, or transport errors (<see cref="ApplicationObjectIdLookupStatus.LookupFailed"/>).
+    /// </summary>
+    public sealed record ApplicationObjectIdLookupResult(
+        ApplicationObjectIdLookupStatus Status,
+        string? ObjectId = null,
+        int StatusCode = 0,
+        string? ErrorMessage = null);
+
+    /// <summary>
+    /// Records a known Entra directory object ID (<c>id</c>) for <paramref name="tenantId"/> so
+    /// downstream delete helpers can target the object ID directly without re-querying by <c>appId</c>.
+    /// </summary>
+    public void RememberApplicationObjectId(string tenantId, string objectId)
+    {
+        if (string.IsNullOrWhiteSpace(tenantId) ||
+            !CommandArgumentGuard.TryCanonicalizeGuid(objectId, out var canonicalObjectId))
+        {
+            return;
+        }
+
+        _knownApplicationObjectIds[MakeAppObjectIdCacheKey(tenantId, canonicalObjectId)] = 0;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="objectId"/> was previously observed or registered as a
+    /// directory object ID (<c>id</c>) in <paramref name="tenantId"/>.
+    /// </summary>
+    public bool IsKnownApplicationObjectId(string tenantId, string objectId)
+    {
+        if (string.IsNullOrWhiteSpace(tenantId) ||
+            !CommandArgumentGuard.TryCanonicalizeGuid(objectId, out var canonicalObjectId))
+        {
+            return false;
+        }
+
+        return _knownApplicationObjectIds.ContainsKey(MakeAppObjectIdCacheKey(tenantId, canonicalObjectId));
+    }
+
+    /// <summary>
+    /// Returns a previously observed application object ID (<c>id</c>) for (<paramref name="tenantId"/>,
+    /// <paramref name="appId"/>) from an earlier display-name or appId lookup in this process.
+    /// </summary>
+    public bool TryGetCachedApplicationObjectId(string tenantId, string appId, out string objectId)
+    {
+        objectId = string.Empty;
+        if (string.IsNullOrWhiteSpace(tenantId) ||
+            !CommandArgumentGuard.TryCanonicalizeGuid(appId, out var canonicalAppId))
+        {
+            return false;
+        }
+
+        return _resolvedAppObjectIds.TryGetValue(MakeAppObjectIdCacheKey(tenantId, canonicalAppId), out objectId!);
+    }
+
+    private static string MakeAppObjectIdCacheKey(string tenantId, string canonicalAppId)
+        => $"{tenantId.Trim()}|{canonicalAppId}";
+
+    /// <summary>
+    /// Resolves an Entra application's directory object ID (<c>id</c>) from its <c>appId</c>,
+    /// distinguishing <see cref="ApplicationObjectIdLookupStatus.Found"/>,
+    /// <see cref="ApplicationObjectIdLookupStatus.NotFound"/>, and
+    /// <see cref="ApplicationObjectIdLookupStatus.LookupFailed"/> (HTTP 403/5xx/network/auth failure).
+    /// </summary>
+    public virtual async Task<ApplicationObjectIdLookupResult> ResolveApplicationObjectIdByAppIdWithStatusAsync(
+        string tenantId,
+        string appId,
+        CancellationToken ct = default)
+    {
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(appId, out var canonicalAppId))
+        {
+            return new ApplicationObjectIdLookupResult(
+                ApplicationObjectIdLookupStatus.LookupFailed,
+                ErrorMessage: $"Invalid application ID '{appId}': must be a valid GUID.");
+        }
+
+        if (TryGetCachedApplicationObjectId(tenantId, canonicalAppId, out var cachedObjectId))
+        {
+            return new ApplicationObjectIdLookupResult(ApplicationObjectIdLookupStatus.Found, cachedObjectId, StatusCode: 200);
+        }
+
+        // Request Application.Read.All only after CustomClientAppId is resolved; keep ambient auth during initial discovery.
+        IEnumerable<string>? lookupScopes = _tokenProvider != null && !string.IsNullOrWhiteSpace(CustomClientAppId)
+            ? [AuthenticationConstants.ApplicationReadAllScope]
+            : null;
+
+        var response = await GraphGetWithResponseAsync(
+            tenantId,
+            $"/v1.0/applications?$filter=appId eq '{canonicalAppId}'&$select=id",
+            scopes: lookupScopes,
+            ct: ct);
+
+        using var doc = response.Json;
+        if (response.StatusCode == 404)
+        {
+            return new ApplicationObjectIdLookupResult(ApplicationObjectIdLookupStatus.NotFound, StatusCode: 404);
+        }
+
+        if (!response.IsSuccess)
+        {
+            var errorMessage = TryExtractGraphErrorMessage(response.Body)
+                ?? (response.StatusCode > 0
+                    ? $"Microsoft Graph application lookup failed with HTTP {response.StatusCode} {response.ReasonPhrase}.".TrimEnd()
+                    : $"Microsoft Graph application lookup failed: {response.Body}");
+            return new ApplicationObjectIdLookupResult(
+                ApplicationObjectIdLookupStatus.LookupFailed,
+                StatusCode: response.StatusCode,
+                ErrorMessage: errorMessage);
+        }
+
+        if (doc is null ||
+            !doc.RootElement.TryGetProperty("value", out var value) ||
+            value.ValueKind != JsonValueKind.Array)
+        {
+            return new ApplicationObjectIdLookupResult(
+                ApplicationObjectIdLookupStatus.LookupFailed,
+                StatusCode: response.StatusCode,
+                ErrorMessage: "Microsoft Graph returned an unexpected application lookup payload.");
+        }
+
+        if (value.GetArrayLength() == 0)
+        {
+            return new ApplicationObjectIdLookupResult(ApplicationObjectIdLookupStatus.NotFound, StatusCode: response.StatusCode);
+        }
+
+        if (value.GetArrayLength() > 1)
+        {
+            return new ApplicationObjectIdLookupResult(
+                ApplicationObjectIdLookupStatus.LookupFailed,
+                StatusCode: response.StatusCode,
+                ErrorMessage: $"Multiple applications matched appId '{canonicalAppId}'.");
+        }
+
+        var rawObjectId = value[0].TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+            ? idEl.GetString()
+            : null;
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(rawObjectId, out var canonicalObjectId))
+        {
+            return new ApplicationObjectIdLookupResult(
+                ApplicationObjectIdLookupStatus.LookupFailed,
+                StatusCode: response.StatusCode,
+                ErrorMessage: $"Microsoft Graph returned a non-GUID application object ID for appId '{canonicalAppId}'.");
+        }
+
+        _resolvedAppObjectIds[MakeAppObjectIdCacheKey(tenantId, canonicalAppId)] = canonicalObjectId;
+        RememberApplicationObjectId(tenantId, canonicalObjectId);
+        return new ApplicationObjectIdLookupResult(ApplicationObjectIdLookupStatus.Found, canonicalObjectId, StatusCode: response.StatusCode);
+    }
+
+    /// <summary>
+    /// Single-shot resolution of an Entra application's object ID (<c>id</c>) from its <c>appId</c>.
+    /// Used by deletion and FIC cleanup paths that require the directory object ID rather than <c>appId</c>.
+    /// </summary>
+    public virtual async Task<string?> ResolveApplicationObjectIdByAppIdAsync(
+        string tenantId,
+        string appId,
+        CancellationToken ct = default)
+    {
+        var result = await ResolveApplicationObjectIdByAppIdWithStatusAsync(tenantId, appId, ct);
+        return result.Status == ApplicationObjectIdLookupStatus.Found ? result.ObjectId : null;
+    }
+
+    /// <summary>
+    /// Finds a unique application by display name while preserving both object ID (<c>id</c>) and
+    /// <c>appId</c>, and distinguishing HTTP/auth errors from empty search results and duplicate matches.
+    /// </summary>
+    public virtual async Task<UniqueApplicationLookupResult> FindApplicationByDisplayNameWithDetailsAsync(
+        string tenantId, string displayName, CancellationToken ct = default)
+    {
+        if (!CommandArgumentGuard.TryValidateAndCanonicalizeDisplayName(
+                displayName, out var canonicalName, out var validationError))
+        {
+            _logger.LogWarning("Rejected invalid application display name: {Error}", validationError);
+            return new UniqueApplicationLookupResult(false, null, [], ErrorMessage: validationError);
+        }
+
+        // Request Application.Read.All only when CustomClientAppId is already resolved; retain ambient auth during initial discovery.
+        IEnumerable<string>? lookupScopes = _tokenProvider != null && !string.IsNullOrWhiteSpace(CustomClientAppId)
+            ? [AuthenticationConstants.ApplicationReadAllScope]
+            : null;
+
+        if (!await EnsureGraphHeadersAsync(tenantId, scopes: lookupScopes, ct: ct))
+        {
+            return new UniqueApplicationLookupResult(false, null, [], ErrorMessage: "Failed to acquire Microsoft Graph token.");
+        }
+
+        var encodedFilter = CommandArgumentGuard.BuildEncodedDisplayNameODataFilter(canonicalName);
+        var url = GraphApiConstants.BuildUrl(_graphBaseUrl,
+            $"/v1.0/applications?$filter={encodedFilter}&$select=id,appId&$count=true");
+
+        var matches = new List<ApplicationIdentityMatch>();
+        try
+        {
+            string? next = url;
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+
+            // Paginate without $top=1 so duplicate display names are always detected.
+            while (next is not null && visited.Add(next))
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, next);
+                if (_httpClient.DefaultRequestHeaders.Authorization is { } auth)
+                    request.Headers.Authorization = auth;
+                request.Headers.TryAddWithoutValidation("ConsistencyLevel", "eventual");
+
+                using var resp = await _httpClient.SendAsync(request, ct);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    var statusCode = (int)resp.StatusCode;
+                    _logger.LogDebug("FindApplicationByDisplayName {Name} failed {Code}", canonicalName, statusCode);
+                    return new UniqueApplicationLookupResult(
+                        false,
+                        null,
+                        [],
+                        StatusCode: statusCode,
+                        ErrorMessage: $"Microsoft Graph application lookup failed with HTTP {statusCode} {resp.ReasonPhrase}.");
+                }
+
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+                if (!doc.RootElement.TryGetProperty("value", out var value) || value.ValueKind != JsonValueKind.Array)
+                    break;
+
+                foreach (var app in value.EnumerateArray())
+                {
+                    var rawAppId = app.TryGetProperty("appId", out var appIdEl) && appIdEl.ValueKind == JsonValueKind.String
+                        ? appIdEl.GetString()
+                        : null;
+                    if (!CommandArgumentGuard.TryCanonicalizeGuid(rawAppId, out var canonicalAppId))
+                        continue;
+
+                    var rawObjectId = app.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                        ? idEl.GetString()
+                        : null;
+                    var canonicalObjectId = CommandArgumentGuard.TryCanonicalizeGuid(rawObjectId, out var parsedOid)
+                        ? parsedOid
+                        : null;
+
+                    matches.Add(new ApplicationIdentityMatch(canonicalObjectId, canonicalAppId));
+                }
+
+                next = doc.RootElement.TryGetProperty("@odata.nextLink", out var link) &&
+                       link.ValueKind == JsonValueKind.String
+                    ? link.GetString()
+                    : null;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Failed to find application by display name {Name}", canonicalName);
+            return new UniqueApplicationLookupResult(false, null, [], ErrorMessage: ex.Message);
+        }
+
+        if (matches.Count == 0)
+            return new UniqueApplicationLookupResult(true, null, []);
+
+        if (matches.Count > 1)
+        {
+            var conflicts = matches.Select(m => m.ObjectId is not null
+                ? $"{m.AppId} (objectId: {m.ObjectId})"
+                : m.AppId);
+            var conflictList = string.Join(", ", conflicts);
+            var errorMessage = $"Multiple applications matched display name '{canonicalName}'. Conflicting IDs: {conflictList}.";
+            _logger.LogError("{ErrorMessage}", errorMessage);
+            return new UniqueApplicationLookupResult(false, null, matches, ErrorMessage: errorMessage);
+        }
+
+        var soleMatch = matches[0];
+        if (!string.IsNullOrWhiteSpace(soleMatch.ObjectId))
+        {
+            _resolvedAppObjectIds[MakeAppObjectIdCacheKey(tenantId, soleMatch.AppId)] = soleMatch.ObjectId;
+            RememberApplicationObjectId(tenantId, soleMatch.ObjectId);
+        }
+
+        return new UniqueApplicationLookupResult(true, soleMatch, []);
+    }
+
+    /// <summary>
+    /// Finds a unique application's appId by its display name using a Graph advanced query.
+    /// Throws <see cref="InvalidOperationException"/> listing all conflicting IDs if more than one
+    /// application matches the display name.
     /// </summary>
     public virtual async Task<string?> FindApplicationByDisplayNameAsync(
         string tenantId, string displayName, CancellationToken ct = default)
     {
-        if (!await EnsureGraphHeadersAsync(tenantId, ct: ct)) return null;
-
-        // OData requires single quotes to be escaped by doubling them: ' → ''
-        var escaped = displayName.Replace("'", "''", StringComparison.Ordinal);
-        var url = GraphApiConstants.BuildUrl(_graphBaseUrl,
-            $"/v1.0/applications?$filter=displayName eq '{escaped}'&$select=appId&$top=1&$count=true");
-
-        try
+        var result = await FindApplicationByDisplayNameWithDetailsAsync(tenantId, displayName, ct);
+        if (result.ConflictingMatches.Count > 1)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            // Copy auth header set by EnsureGraphHeadersAsync onto the shared _httpClient
-            if (_httpClient.DefaultRequestHeaders.Authorization is { } auth)
-                request.Headers.Authorization = auth;
-            // Required for advanced query filters (displayName eq)
-            request.Headers.TryAddWithoutValidation("ConsistencyLevel", "eventual");
-
-            using var resp = await _httpClient.SendAsync(request, ct);
-            if (!resp.IsSuccessStatusCode)
-            {
-                _logger.LogDebug("FindApplicationByDisplayName {Name} failed {Code}", displayName, (int)resp.StatusCode);
-                return null;
-            }
-
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-            if (!doc.RootElement.TryGetProperty("value", out var value) || value.GetArrayLength() == 0)
-                return null;
-
-            return value[0].TryGetProperty("appId", out var appId) ? appId.GetString() : null;
+            throw new InvalidOperationException(result.ErrorMessage);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogDebug(ex, "Failed to find application by display name {Name}", displayName);
-            return null;
-        }
+
+        return result.IsSuccess ? result.Match?.AppId : null;
     }
 
     /// <summary>
@@ -1133,13 +1446,19 @@ public class GraphApiService
         string tenantId, string displayName, CancellationToken ct, bool useDeviceCode,
         GraphAuthenticationMode authenticationMode)
     {
+        if (!CommandArgumentGuard.TryValidateAndCanonicalizeDisplayName(
+                displayName, out var canonicalName, out var validationError))
+        {
+            _logger.LogWarning("Rejected invalid application display name: {Error}", validationError);
+            return new ApplicationDisplayNameSearchResult(null, SignInFailed: false);
+        }
+
         if (!await EnsureGraphHeadersAsync(tenantId, ct: ct, authenticationMode: authenticationMode, useDeviceCode: useDeviceCode))
             return new ApplicationDisplayNameSearchResult(null, SignInFailed: true);
 
-        // OData requires single quotes to be escaped by doubling them: ' → ''
-        var escaped = displayName.Replace("'", "''", StringComparison.Ordinal);
+        var encodedFilter = CommandArgumentGuard.BuildEncodedDisplayNameODataFilter(canonicalName);
         var url = GraphApiConstants.BuildUrl(_graphBaseUrl,
-            $"/v1.0/applications?$filter=displayName eq '{escaped}'&$select=appId&$count=true");
+            $"/v1.0/applications?$filter={encodedFilter}&$select=appId&$count=true");
 
         try
         {
@@ -1737,9 +2056,15 @@ public class GraphApiService
             }
 
             // Check if user is an owner
-            _logger.LogDebug("Checking if user {UserId} is an owner of application {AppObjectId}", userObjectId, applicationObjectId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(applicationObjectId, out var encodedObjectId))
+            {
+                _logger.LogWarning("Rejected non-GUID application objectId for ownership check: {AppObjectId}", applicationObjectId);
+                return null;
+            }
 
-            var ownersDoc = await GraphGetAsync(tenantId, $"/v1.0/applications/{applicationObjectId}/owners?$select=id", ct, scopes);
+            _logger.LogDebug("Checking if user {UserId} is an owner of application {AppObjectId}", userObjectId, encodedObjectId);
+
+            using var ownersDoc = await GraphGetAsync(tenantId, $"/v1.0/applications/{encodedObjectId}/owners?$select=id", ct, scopes);
             if (ownersDoc != null && ownersDoc.RootElement.TryGetProperty("value", out var ownersArray))
             {
                 var isOwner = ownersArray.EnumerateArray()
@@ -1756,6 +2081,56 @@ public class GraphApiService
             _logger.LogWarning(ex, "Error checking if user is owner of application: {Message}", ex.Message);
             return null;
         }
+    }
+
+    /// <summary>
+    /// Checks whether the currently signed-in user is an owner of the application identified by
+    /// <paramref name="applicationAppId"/> (client/app ID). Returns true if confirmed owner,
+    /// false if confirmed non-owner, or null if ownership could not be determined.
+    /// </summary>
+    public virtual async Task<bool?> IsApplicationOwnerByAppIdAsync(
+        string tenantId,
+        string applicationAppId,
+        CancellationToken ct = default,
+        IEnumerable<string>? scopes = null)
+    {
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(applicationAppId, out var canonicalAppId))
+        {
+            _logger.LogWarning("Rejected non-GUID application appId for ownership check: {AppId}", applicationAppId);
+            return null;
+        }
+
+        var effectiveScopes = scopes ?? (_tokenProvider != null && !string.IsNullOrWhiteSpace(CustomClientAppId)
+            ? [AuthenticationConstants.ApplicationReadAllScope, AuthenticationConstants.UserReadScope]
+            : null);
+
+        using var appDoc = await GraphGetAsync(
+            tenantId,
+            $"/v1.0/applications?$filter=appId eq '{canonicalAppId}'&$select=id",
+            ct,
+            effectiveScopes);
+
+        if (appDoc == null ||
+            !appDoc.RootElement.TryGetProperty("value", out var value) ||
+            value.ValueKind != JsonValueKind.Array ||
+            value.GetArrayLength() == 0)
+        {
+            return null;
+        }
+
+        if (value.GetArrayLength() > 1)
+        {
+            _logger.LogWarning("Multiple applications returned for appId {AppId} during ownership check.", canonicalAppId);
+            return null;
+        }
+
+        var objectId = value[0].TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+            ? idEl.GetString()
+            : null;
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(objectId, out var canonicalObjectId))
+            return null;
+
+        return await IsApplicationOwnerAsync(tenantId, canonicalObjectId, userObjectId: null, ct: ct, scopes: effectiveScopes);
     }
 
     /// <summary>
@@ -2019,8 +2394,7 @@ public class GraphApiService
     /// <summary>
     /// Registers an agent instance via the Microsoft Graph copilot/agentRegistrations endpoint
     /// (POST <see cref="AgentRegistrationsPath"/>).
-    /// Acquires a delegated Graph token via the custom app token provider (.default scope) so the
-    /// token includes AgentRegistration.ReadWrite.All, or falls back to the az CLI Graph token.
+    /// Acquires a delegated Graph token with the explicit AgentRegistration.ReadWrite.All scope.
     /// Returns the new agent registration ID on success (200 OK), or null on failure.
     /// </summary>
     public virtual async Task<(string? Id, bool AlreadyExisted)> RegisterAgentInstanceAsyncV2(
@@ -2040,10 +2414,9 @@ public class GraphApiService
             return (null, false);
         }
 
-        // Use .default so the token includes all permissions consented on the "Agent 365 CLI" app,
-        // including AgentRegistration.ReadWrite.All, without enumerating scopes explicitly.
+        // Request only the explicit AgentRegistration.ReadWrite.All scope rather than .default.
         IEnumerable<string>? registrationScopes = _tokenProvider != null
-            ? [$"{_graphBaseUrl}/.default"]
+            ? AuthenticationConstants.AgentRegistrationScopes
             : null;
 
         var now = DateTimeOffset.UtcNow.ToString("o");
@@ -2156,17 +2529,21 @@ public class GraphApiService
         string registrationId,
         CancellationToken ct = default)
     {
-        // Use .default so the token includes all permissions consented on the "Agent 365 CLI" app,
-        // including AgentRegistration.ReadWrite.All, without enumerating scopes explicitly.
-        IEnumerable<string>? scopes = _tokenProvider != null
-            ? [$"{_graphBaseUrl}/.default"]
-            : null;
+        // Registration IDs are opaque service-assigned IDs (GUID or tenant-prefixed "T_<guid>").
+        if (!CommandArgumentGuard.TryNormalizeEncodedRegistrationId(registrationId, out var encodedRegistrationId))
+        {
+            _logger.LogError("Invalid agent registration ID '{RegistrationId}': must match [A-Za-z0-9_.:-] without '..'.", registrationId);
+            return false;
+        }
 
-        _logger.LogInformation("DELETE {GraphBaseUrl}{Path}/{RegistrationId}", _graphBaseUrl, AgentRegistrationsPath, registrationId);
+        // Request only the explicit AgentRegistration.ReadWrite.All scope rather than .default.
+        var scopes = AuthenticationConstants.AgentRegistrationScopes;
+
+        _logger.LogInformation("DELETE {GraphBaseUrl}{Path}/{RegistrationId}", _graphBaseUrl, AgentRegistrationsPath, encodedRegistrationId);
 
         return await GraphDeleteAsync(
             tenantId,
-            $"{AgentRegistrationsPath}/{registrationId}",
+            $"{AgentRegistrationsPath}/{encodedRegistrationId}",
             ct,
             treatNotFoundAsSuccess: true,
             scopes: scopes);
@@ -2184,11 +2561,18 @@ public class GraphApiService
         string registrationId,
         CancellationToken ct = default)
     {
+        if (!CommandArgumentGuard.TryNormalizeEncodedRegistrationId(registrationId, out var encodedRegistrationId))
+        {
+            _logger.LogWarning("Invalid agent registration ID '{RegistrationId}': rejecting lookup.", registrationId);
+            return null;
+        }
+
+        // Request only the explicit AgentRegistration.ReadWrite.All scope rather than .default.
         IEnumerable<string>? scopes = _tokenProvider != null
-            ? [$"{_graphBaseUrl}/.default"]
+            ? AuthenticationConstants.AgentRegistrationScopes
             : null;
 
-        var path = $"{AgentRegistrationsPath}/{Uri.EscapeDataString(registrationId)}";
+        var path = $"{AgentRegistrationsPath}/{encodedRegistrationId}";
         _logger.LogDebug("GET {GraphBaseUrl}{Path}", _graphBaseUrl, path);
 
         try
@@ -2220,15 +2604,19 @@ public class GraphApiService
         string instanceId,
         CancellationToken ct = default)
     {
-        IEnumerable<string>? scopes = _tokenProvider != null
-            ? [Constants.AuthenticationConstants.AgentInstanceReadWriteAllScope]
-            : null;
+        if (!CommandArgumentGuard.TryNormalizeEncodedGuid(instanceId, out var encodedInstanceId))
+        {
+            _logger.LogError("Invalid agent instance ID '{InstanceId}': must be a valid GUID.", instanceId);
+            return false;
+        }
 
-        _logger.LogInformation("DELETE {GraphBaseUrl}/beta/agentRegistry/agentInstances/{InstanceId}", _graphBaseUrl, instanceId);
+        var scopes = AuthenticationConstants.AgentInstanceDeleteScopes;
+
+        _logger.LogInformation("DELETE {GraphBaseUrl}/beta/agentRegistry/agentInstances/{InstanceId}", _graphBaseUrl, encodedInstanceId);
 
         return await GraphDeleteAsync(
             tenantId,
-            $"/beta/agentRegistry/agentInstances/{instanceId}",
+            $"/beta/agentRegistry/agentInstances/{encodedInstanceId}",
             ct,
             treatNotFoundAsSuccess: true,
             scopes: scopes);
@@ -2949,37 +3337,67 @@ public class GraphApiService
     }
 
     /// <summary>
-    /// Finds an application's object ID by its display name.
+    /// Finds a unique application's object ID by its display name.
     /// </summary>
     public virtual async Task<string?> GetAppObjectIdByDisplayNameAsync(
         string tenantId, string displayName, CancellationToken ct = default)
     {
-        var escapedDisplayName = displayName.Replace("'", "''", StringComparison.Ordinal);
+        if (!CommandArgumentGuard.TryValidateAndCanonicalizeDisplayName(
+                displayName, out var canonicalName, out var validationError))
+        {
+            _logger.LogWarning("Rejected invalid application display name: {Error}", validationError);
+            return null;
+        }
+
+        var encodedFilter = CommandArgumentGuard.BuildEncodedDisplayNameODataFilter(canonicalName);
         var response = await GraphGetWithResponseAsync(
             tenantId,
-            $"/v1.0/applications?$filter=displayName eq '{escapedDisplayName}'&$select=id",
+            $"/v1.0/applications?$filter={encodedFilter}&$select=id",
             ct: ct);
 
-        if (response.IsSuccess && response.Json != null)
+        using var doc = response.Json;
+        if (response.IsSuccess && doc != null &&
+            doc.RootElement.TryGetProperty("value", out var values) &&
+            values.ValueKind == JsonValueKind.Array &&
+            values.GetArrayLength() > 0)
         {
-            var values = response.Json.RootElement.GetProperty("value");
-            if (values.GetArrayLength() > 0)
+            if (values.GetArrayLength() > 1)
             {
-                return values[0].GetProperty("id").GetString();
+                var ids = values.EnumerateArray()
+                    .Select(v => v.TryGetProperty("id", out var idEl) ? idEl.GetString() : null)
+                    .Where(id => !string.IsNullOrWhiteSpace(id));
+                _logger.LogError(
+                    "Multiple applications matched display name '{DisplayName}'. Conflicting object IDs: {Ids}.",
+                    canonicalName, string.Join(", ", ids));
+                return null;
             }
+
+            var rawId = values[0].TryGetProperty("id", out var singleId) ? singleId.GetString() : null;
+            return CommandArgumentGuard.TryCanonicalizeGuid(rawId, out var canonicalId) ? canonicalId : null;
         }
 
         return null;
     }
 
     /// <summary>
-    /// Deletes an Entra application by its object ID.
+    /// Deletes an Entra application by its object ID using explicit ambient authentication
+    /// (matching CreateEntraAppAsync) even when CustomClientAppId is configured.
     /// </summary>
     public virtual async Task<bool> DeleteEntraAppAsync(
         string tenantId, string applicationObjectId, CancellationToken ct = default)
     {
-        _logger.LogDebug("Deleting Entra application {ObjectId}", applicationObjectId);
-        return await GraphDeleteAsync(tenantId, $"/v1.0/applications/{applicationObjectId}", ct);
+        if (!CommandArgumentGuard.TryNormalizeEncodedGuid(applicationObjectId, out var encodedObjectId))
+        {
+            _logger.LogError("Invalid Entra application object ID '{ObjectId}': must be a valid GUID.", applicationObjectId);
+            return false;
+        }
+
+        _logger.LogDebug("Deleting Entra application {ObjectId}", encodedObjectId);
+        return await GraphDeleteAsync(
+            tenantId,
+            $"/v1.0/applications/{encodedObjectId}",
+            ct,
+            authenticationMode: GraphAuthenticationMode.Ambient);
     }
 
     /// <summary>

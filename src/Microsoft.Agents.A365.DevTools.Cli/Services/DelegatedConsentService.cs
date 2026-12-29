@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
@@ -207,12 +208,13 @@ public sealed class DelegatedConsentService
                 appId = appId
             };
 
-            var createResponse = await httpClient.PostAsync(
+            using var createContent = new StringContent(
+                JsonSerializer.Serialize(createBody),
+                System.Text.Encoding.UTF8,
+                "application/json");
+            using var createResponse = await httpClient.PostAsync(
                 createSpUrl,
-                new StringContent(
-                    JsonSerializer.Serialize(createBody),
-                    System.Text.Encoding.UTF8,
-                    "application/json"),
+                createContent,
                 cancellationToken);
 
             if (!createResponse.IsSuccessStatusCode)
@@ -240,12 +242,13 @@ public sealed class DelegatedConsentService
                     
                     // Retry the service principal creation with fresh token
                     _logger.LogInformation("Retrying service principal creation with fresh token...");
-                    var retryResponse = await httpClient.PostAsync(
+                    using var retryContent = new StringContent(
+                        JsonSerializer.Serialize(createBody),
+                        System.Text.Encoding.UTF8,
+                        "application/json");
+                    using var retryResponse = await httpClient.PostAsync(
                         createSpUrl,
-                        new StringContent(
-                            JsonSerializer.Serialize(createBody),
-                            System.Text.Encoding.UTF8,
-                            "application/json"),
+                        retryContent,
                         cancellationToken);
                     
                     if (!retryResponse.IsSuccessStatusCode)
@@ -276,37 +279,17 @@ public sealed class DelegatedConsentService
     }
 
     /// <summary>
-    /// Forces re-authentication by logging out and logging back in
-    /// Returns a fresh Graph API access token
+    /// Evicts stale CAE-revoked MSAL tokens and forces a fresh Graph token acquisition without touching ~/.azure.
     /// </summary>
     private async Task<string?> ForceReAuthenticationAsync(string tenantId, CancellationToken cancellationToken)
     {
         try
         {
-            _logger.LogInformation("    Logging out of Azure CLI...");
-            
-            // Logout using CommandExecutor
-            var cleanLoggerFactory = LoggerFactoryHelper.CreateCleanLoggerFactory();
-            var executor = new CommandExecutor(
-                cleanLoggerFactory.CreateLogger<CommandExecutor>());
-            
-            await executor.ExecuteAsync("az", "logout", suppressErrorLogging: true, cancellationToken: cancellationToken);
-            
-            _logger.LogInformation("    Initiating fresh login...");
-            var loginResult = await executor.ExecuteAsync(
-                "az",
-                $"login --tenant {tenantId}",
-                cancellationToken: cancellationToken);
-            
-            if (!loginResult.Success)
-            {
-                _logger.LogError("Fresh login failed");
-                return null;
-            }
+            var canonicalTenantId = CommandArgumentGuard.RequireGuid(tenantId, nameof(tenantId));
 
-            _logger.LogInformation("    Acquiring fresh Graph API token...");
-
-            var token = await _graphService.GetGraphAccessTokenAsync(tenantId);
+            _logger.LogInformation("    Clearing stale MSAL cache and acquiring fresh Graph API token...");
+            await _graphService.ClearTokenCacheAsync();
+            var token = await _graphService.GetGraphAccessTokenAsync(canonicalTenantId, forceRefresh: true, ct: cancellationToken);
 
             if (!string.IsNullOrWhiteSpace(token))
             {

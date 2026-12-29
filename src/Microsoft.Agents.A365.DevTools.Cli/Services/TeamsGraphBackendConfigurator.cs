@@ -3,6 +3,7 @@
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -51,12 +52,24 @@ public class TeamsGraphBackendConfigurator : ITeamsGraphBackendConfigurator
 
         try
         {
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(agentBlueprintId, out var canonicalBlueprintId))
+            {
+                _logger.LogError("Invalid Agent Blueprint ID format: must be a valid GUID.");
+                return (EndpointRegistrationResult.Failed, "Other");
+            }
+
             var config = await _configService.LoadAsync();
             var tenantId = config.TenantId;
 
             if (string.IsNullOrEmpty(tenantId))
             {
                 _logger.LogError("Could not determine tenant ID to register the messaging endpoint.");
+                return (EndpointRegistrationResult.Failed, "Other");
+            }
+
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(tenantId, out var canonicalTenantId))
+            {
+                _logger.LogError("Invalid Tenant ID format: must be a valid GUID.");
                 return (EndpointRegistrationResult.Failed, "Other");
             }
 
@@ -71,9 +84,9 @@ public class TeamsGraphBackendConfigurator : ITeamsGraphBackendConfigurator
 
             var requestBody = new JsonObject
             {
-                ["agentIdentityBlueprintId"] = agentBlueprintId,
+                ["agentIdentityBlueprintId"] = canonicalBlueprintId,
                 ["callbackUri"] = messagingEndpoint,
-                ["tenantId"] = tenantId,
+                ["tenantId"] = canonicalTenantId,
             };
 
             for (int attempt = 0; attempt < 2; attempt++)
@@ -82,7 +95,7 @@ public class TeamsGraphBackendConfigurator : ITeamsGraphBackendConfigurator
 
                 var authToken = await _authService.GetAccessTokenAsync(
                     audience,
-                    tenantId,
+                    canonicalTenantId,
                     forceRefresh: forceRefresh,
                     userId: currentUser,
                     ct: ct,
@@ -181,12 +194,24 @@ public class TeamsGraphBackendConfigurator : ITeamsGraphBackendConfigurator
 
         try
         {
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(agentBlueprintId, out var canonicalBlueprintId))
+            {
+                _logger.LogError("Invalid Agent Blueprint ID format: must be a valid GUID.");
+                return false;
+            }
+
             var config = await _configService.LoadAsync();
             var tenantId = config.TenantId;
 
             if (string.IsNullOrEmpty(tenantId))
             {
                 _logger.LogError("Could not determine tenant ID to remove the messaging endpoint.");
+                return false;
+            }
+
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(tenantId, out var canonicalTenantId))
+            {
+                _logger.LogError("Invalid Tenant ID format: must be a valid GUID.");
                 return false;
             }
 
@@ -201,18 +226,20 @@ public class TeamsGraphBackendConfigurator : ITeamsGraphBackendConfigurator
 
             var requestBody = new JsonObject
             {
-                ["agentIdentityBlueprintId"] = agentBlueprintId,
-                ["tenantId"] = tenantId,
+                ["agentIdentityBlueprintId"] = canonicalBlueprintId,
+                ["tenantId"] = canonicalTenantId,
             };
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 bool forceRefresh = attempt > 0;
 
+                // Request only the minimum delete scope rather than .default.
                 var authToken = await _authService.GetAccessTokenAsync(
                     audience,
-                    tenantId,
+                    canonicalTenantId,
                     forceRefresh: forceRefresh,
+                    scopes: AuthenticationConstants.BotManagementDeleteScopes,
                     userId: currentUser,
                     ct: ct,
                     authorityHost: authorityHost);

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -93,11 +94,24 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         bool isCleanupMode = false,
         CancellationToken ct = default)
     {
-        if (!string.IsNullOrWhiteSpace(agentName))
+        if (tenantIdFlag is not null && string.IsNullOrWhiteSpace(tenantIdFlag))
         {
+            _logger.LogError("Invalid --tenant-id value: tenant ID cannot be empty or whitespace.");
+            return null;
+        }
+
+        if (agentName is not null)
+        {
+            if (!CommandArgumentGuard.TryValidateAndCanonicalizeAgentName(
+                    agentName, out var canonicalAgentName, out var validationError))
+            {
+                _logger.LogError("Invalid --agent-name value: {Error}", validationError);
+                return null;
+            }
+
             return isCleanupMode
-                ? await BuildBootstrapConfigForCleanupAsync(agentName, tenantIdFlag, ct)
-                : await BuildBootstrapConfigAsync(agentName, tenantIdFlag, ct);
+                ? await BuildBootstrapConfigForCleanupAsync(canonicalAgentName, tenantIdFlag?.Trim(), ct)
+                : await BuildBootstrapConfigAsync(canonicalAgentName, tenantIdFlag?.Trim(), ct);
         }
 
         if (configFile.Exists)
@@ -314,25 +328,59 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         if (_graphApiService != null)
             _graphApiService.CustomClientAppId = resolvedClientAppId;
 
-        // Step 3: Resolve blueprint ID from Entra (authoritative source).
+        // Step 3: Resolve unique blueprint ID and directory object ID directly from Entra (propagating HTTP errors).
         var blueprintDisplayName = $"{agentName} Blueprint";
         string? resolvedBlueprintId = null;
+        string? resolvedBlueprintObjectId = null;
         if (_graphApiService != null)
         {
-            resolvedBlueprintId = await _graphApiService.FindApplicationByDisplayNameAsync(
+            var lookup = await _graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
                 tenantId, blueprintDisplayName, ct);
-            if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
+            if (!lookup.IsSuccess)
+            {
+                _logger.LogError("{Message}", lookup.ErrorMessage ?? $"Failed to look up blueprint '{blueprintDisplayName}' in Entra ID.");
+                if (lookup.ConflictingMatches.Count > 1)
+                {
+                    _logger.LogError("Refusing to proceed with ambiguous blueprint match. Disambiguate in Entra ID or run cleanup from a directory with a365.config.json.");
+                }
+                return null;
+            }
+
+            if (lookup.Match is null)
+            {
                 _logger.LogWarning(
                     "Blueprint '{Name}' not found in Entra.",
                     blueprintDisplayName);
+            }
+            else if (!CommandArgumentGuard.TryCanonicalizeGuid(lookup.Match.AppId, out var canonicalResolvedId))
+            {
+                _logger.LogError("Entra blueprint lookup returned a non-GUID blueprint ID '{BlueprintId}'. Aborting cleanup.", lookup.Match.AppId);
+                return null;
+            }
+            else
+            {
+                resolvedBlueprintId = canonicalResolvedId;
+                if (CommandArgumentGuard.TryCanonicalizeGuid(lookup.Match.ObjectId, out var canonicalObjectId))
+                {
+                    resolvedBlueprintObjectId = canonicalObjectId;
+                    _graphApiService.RememberApplicationObjectId(tenantId, canonicalObjectId);
+                }
+                else if (_graphApiService.TryGetCachedApplicationObjectId(tenantId, canonicalResolvedId, out var cachedObjectId))
+                {
+                    resolvedBlueprintObjectId = cachedObjectId;
+                }
+            }
         }
 
-        // Step 4: Load generated config and cross-validate blueprint IDs.
+        // Step 4: Load generated config, validate all locally read IDs, and cross-validate blueprint IDs.
         var generatedConfigPath = Path.Combine(Environment.CurrentDirectory, "a365.generated.config.json");
 
         string? agentRegistrationId = null;
         string? agenticAppId = null;
         string? agentBlueprintSpObjectId = null;
+        string? agentBlueprintObjectId = null;
+        string? agentInstanceId = null;
+        string? agenticUserId = null;
         string? configBlueprintId = null;
 
         if (File.Exists(generatedConfigPath))
@@ -343,13 +391,22 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 configBlueprintId = SetupHelpers.GetJsonString(root, "agentBlueprintId");
+                if (!TryValidateOptionalLocalGuid(configBlueprintId, "agentBlueprintId", generatedConfigPath, out configBlueprintId))
+                    return null;
 
                 if (!string.IsNullOrWhiteSpace(resolvedBlueprintId) &&
                     string.Equals(resolvedBlueprintId, configBlueprintId, StringComparison.OrdinalIgnoreCase))
                 {
-                    agentRegistrationId = SetupHelpers.GetJsonString(root, "agentRegistrationId");
-                    agenticAppId = SetupHelpers.GetJsonString(root, "AgenticAppId");
-                    agentBlueprintSpObjectId = SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId");
+                    if (!TryValidateOptionalLocalRegistrationId(SetupHelpers.GetJsonString(root, "agentRegistrationId"), "agentRegistrationId", generatedConfigPath, out agentRegistrationId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "AgenticAppId") ?? SetupHelpers.GetJsonString(root, "agenticAppId"), "AgenticAppId", generatedConfigPath, out agenticAppId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentBlueprintObjectId"), "agentBlueprintObjectId", generatedConfigPath, out agentBlueprintObjectId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentBlueprintServicePrincipalObjectId"), "agentBlueprintServicePrincipalObjectId", generatedConfigPath, out agentBlueprintSpObjectId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "agentInstanceId"), "agentInstanceId", generatedConfigPath, out agentInstanceId) ||
+                        !TryValidateOptionalLocalGuid(SetupHelpers.GetJsonString(root, "AgenticUserId") ?? SetupHelpers.GetJsonString(root, "agenticUserId"), "AgenticUserId", generatedConfigPath, out agenticUserId))
+                    {
+                        return null;
+                    }
+
                     _logger.LogInformation("Loaded resource IDs from {Path}", generatedConfigPath);
                 }
                 else if (!string.IsNullOrWhiteSpace(configBlueprintId) && !string.IsNullOrWhiteSpace(resolvedBlueprintId))
@@ -405,18 +462,60 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         };
 
         config.AgentBlueprintId = blueprintId;
+        config.AgentBlueprintObjectId = resolvedBlueprintObjectId ?? agentBlueprintObjectId;
         config.AgentBlueprintServicePrincipalObjectId = agentBlueprintSpObjectId;
         config.AgentRegistrationId = agentRegistrationId;
         config.AgenticAppId = agenticAppId;
+        config.AgentInstanceId = agentInstanceId;
+        config.AgenticUserId = agenticUserId;
 
         _logger.LogDebug("Bootstrap cleanup config:");
         _logger.LogDebug("  TenantId:        {TenantId}", tenantId);
         _logger.LogDebug("  ClientAppId:     {ClientAppId}", resolvedClientAppId);
         _logger.LogDebug("  BlueprintId:     {BlueprintId}", blueprintId ?? "(not found)");
+        _logger.LogDebug("  BlueprintObjId:  {ObjectId}", config.AgentBlueprintObjectId ?? "(not found)");
         _logger.LogDebug("  BlueprintSP:     {SpId}", agentBlueprintSpObjectId ?? "(not found)");
         _logger.LogDebug("  AgentIdentitySP: {SpId}", agenticAppId ?? "(not found)");
         _logger.LogDebug("  RegistrationId:  {RegId}", agentRegistrationId ?? "(not found)");
 
         return config;
+    }
+
+    private bool TryValidateOptionalLocalGuid(string? rawValue, string fieldName, string path, out string? canonicalValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            canonicalValue = null;
+            return true;
+        }
+
+        if (!CommandArgumentGuard.TryCanonicalizeGuid(rawValue, out var parsed))
+        {
+            _logger.LogError("Invalid {FieldName} value '{Value}' in {Path}: must be a valid GUID.", fieldName, rawValue, path);
+            canonicalValue = null;
+            return false;
+        }
+
+        canonicalValue = parsed;
+        return true;
+    }
+
+    private bool TryValidateOptionalLocalRegistrationId(string? rawValue, string fieldName, string path, out string? canonicalValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            canonicalValue = null;
+            return true;
+        }
+
+        if (!CommandArgumentGuard.TryValidateRegistrationId(rawValue, out var parsed))
+        {
+            _logger.LogError("Invalid {FieldName} value '{Value}' in {Path}: contains disallowed characters.", fieldName, rawValue, path);
+            canonicalValue = null;
+            return false;
+        }
+
+        canonicalValue = parsed;
+        return true;
     }
 }

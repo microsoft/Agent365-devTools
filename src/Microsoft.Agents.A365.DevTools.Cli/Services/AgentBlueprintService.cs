@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -90,14 +91,49 @@ public class AgentBlueprintService
     {
         try
         {
-            _logger.LogInformation("Deleting agent blueprint application: {BlueprintId}", blueprintId);
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(blueprintId, out var canonicalBlueprintId))
+            {
+                _logger.LogError("Invalid agent blueprint ID '{BlueprintId}': must be a valid GUID.", blueprintId);
+                return false;
+            }
 
-            var requiredScopes = new[] { AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope };
+            // /beta/applications/{id}/microsoft.graph.agentIdentityBlueprint requires the directory object ID (id), not appId.
+            // Never substitute an unresolved appId when the lookup itself failed (403/5xx/network error).
+            string targetObjectId;
+            if (_graphApiService.IsKnownApplicationObjectId(tenantId, canonicalBlueprintId))
+            {
+                targetObjectId = canonicalBlueprintId;
+            }
+            else
+            {
+                var lookup = await _graphApiService.ResolveApplicationObjectIdByAppIdWithStatusAsync(
+                    tenantId, canonicalBlueprintId, cancellationToken);
+                if (lookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.LookupFailed)
+                {
+                    _logger.LogError(
+                        "Failed to resolve directory object ID for agent blueprint {BlueprintId} (HTTP {StatusCode}): {Error}. Refusing to issue deletion against an unverified ID.",
+                        canonicalBlueprintId,
+                        lookup.StatusCode,
+                        lookup.ErrorMessage ?? "Unknown error");
+                    return false;
+                }
+
+                targetObjectId = lookup.Status == GraphApiService.ApplicationObjectIdLookupStatus.Found &&
+                    CommandArgumentGuard.TryCanonicalizeGuid(lookup.ObjectId, out var canonicalObjectId)
+                    ? canonicalObjectId
+                    : canonicalBlueprintId;
+            }
+
+            var encodedBlueprintObjectId = Uri.EscapeDataString(targetObjectId);
+
+            _logger.LogInformation("Deleting agent blueprint application: {BlueprintId}", encodedBlueprintObjectId);
+
+            var requiredScopes = AuthenticationConstants.BlueprintDeleteScopes;
 
             _logger.LogInformation("Acquiring access token with AgentIdentityBlueprint.ReadWrite.All scope...");
             _logger.LogInformation("An authentication dialog will appear to complete sign-in.");
 
-            var deletePath = $"/beta/applications/{blueprintId}/microsoft.graph.agentIdentityBlueprint";
+            var deletePath = $"/beta/applications/{encodedBlueprintObjectId}/microsoft.graph.agentIdentityBlueprint";
 
             // Use GraphDeleteAsync with the special scopes required for blueprint operations
             var success = await _graphApiService.GraphDeleteAsync(
@@ -140,16 +176,22 @@ public class AgentBlueprintService
     {
         try
         {
-            _logger.LogInformation("Deleting agent identity application: {ApplicationId}", applicationId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(applicationId, out var encodedApplicationId))
+            {
+                _logger.LogError("Invalid agent identity ID '{ApplicationId}': must be a valid GUID.", applicationId);
+                return false;
+            }
+
+            _logger.LogInformation("Deleting agent identity application: {ApplicationId}", encodedApplicationId);
 
             // Agent Identity deletion requires AgentIdentity.DeleteRestore.All — NOT the blueprint scope.
             // DELETE /beta/servicePrincipals/{id} for agent identities uses the AgentIdentity permission family.
-            var requiredScopes = new[] { AuthenticationConstants.AgentIdentityDeleteRestoreAllScope };
+            var requiredScopes = AuthenticationConstants.AgentIdentityDeleteScopes;
 
             _logger.LogInformation("Acquiring access token with AgentIdentity.DeleteRestore.All scope...");
             _logger.LogInformation("An authentication dialog will appear to complete sign-in.");
 
-            var deletePath = $"/beta/servicePrincipals/{applicationId}";
+            var deletePath = $"/beta/servicePrincipals/{encodedApplicationId}";
 
             // Use GraphDeleteAsync with the correct scope for agent identity deletion
             return await _graphApiService.GraphDeleteAsync(
@@ -205,7 +247,7 @@ public class AgentBlueprintService
         GraphAuthenticationMode authenticationMode)
     {
         var spScopes = new[] { AuthenticationConstants.AgentIdentityReadAllScope };
-        var encodedId = Uri.EscapeDataString(blueprintId);
+        var encodedId = CommandArgumentGuard.RequireEncodedGuid(blueprintId, nameof(blueprintId));
 
         // Fetch agent identity SPs and agent users for this blueprint sequentially to avoid races on shared HTTP headers
         var spItems = await FetchAllPagesAsync(
@@ -364,7 +406,7 @@ public class AgentBlueprintService
     }
 
     /// <summary>
-    /// Deletes an agentic user from Entra ID using the agentUsers beta endpoint.
+    /// Deletes an agentic user from Entra ID using the microsoft.graph.agentUser beta endpoint.
     /// </summary>
     /// <param name="tenantId">The tenant ID for authentication.</param>
     /// <param name="agentUserId">The object ID of the agentic user to delete.</param>
@@ -377,24 +419,48 @@ public class AgentBlueprintService
     {
         try
         {
-            _logger.LogInformation("Deleting agentic user: {AgentUserId}", agentUserId);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(agentUserId, out var encodedUserId))
+            {
+                _logger.LogError("Invalid agentic user ID '{AgentUserId}': must be a valid GUID.", agentUserId);
+                return false;
+            }
 
-            var requiredScopes = new[] { AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope };
-            var deletePath = $"/beta/agentUsers/{agentUserId}";
+            _logger.LogInformation("Deleting agentic user: {AgentUserId}", encodedUserId);
 
-            var success = await _graphApiService.GraphDeleteAsync(
+            // Agent users live under /beta/users/microsoft.graph.agentUser/{id} and require AgentIdUser.ReadWrite.All.
+            var requiredScopes = AuthenticationConstants.AgentUserDeleteScopes;
+            var deletePath = $"/beta/users/microsoft.graph.agentUser/{encodedUserId}";
+
+            var response = await _graphApiService.GraphDeleteWithResponseAsync(
                 tenantId,
                 deletePath,
                 cancellationToken,
-                treatNotFoundAsSuccess: true,
                 scopes: requiredScopes);
 
-            if (success)
+            if (response.IsSuccess || response.StatusCode == 404)
+            {
                 _logger.LogInformation("Agentic user deleted successfully");
-            else
-                _logger.LogError("Failed to delete agentic user: {AgentUserId}", agentUserId);
+                return true;
+            }
 
-            return success;
+            _logger.LogError(
+                "Failed to delete agentic user {AgentUserId} (HTTP {StatusCode} {Reason}).",
+                encodedUserId, response.StatusCode, response.ReasonPhrase);
+            if (response.StatusCode is 0 or 401 or 403)
+            {
+                _logger.LogWarning(
+                    "Your client app or account may lack the delegated '{Scope}' permission. " +
+                    "Remove the agentic user manually via the Entra portal (Users > search '{AgentUserId}') or Microsoft Graph DELETE /beta/users/microsoft.graph.agentUser/{AgentUserId}.",
+                    AuthenticationConstants.AgentIdUserReadWriteAllScope, encodedUserId, encodedUserId);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Remove the agentic user manually via the Entra portal (Users > search '{AgentUserId}') or retry cleanup.",
+                    encodedUserId);
+            }
+
+            return false;
         }
         catch (Exception ex)
         {
@@ -781,9 +847,31 @@ public class AgentBlueprintService
     {
         try
         {
-            var blueprintObjectId = await ResolveBlueprintObjectIdAsync(tenantId, blueprintId, ct, requiredScopes);
-            var deletePath = $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{blueprintObjectId}/inheritablePermissions/{resourceAppId}";
-            return await _graphApiService.GraphDeleteAsync(tenantId, deletePath, ct, treatNotFoundAsSuccess: true, scopes: requiredScopes);
+            if (!CommandArgumentGuard.TryCanonicalizeGuid(blueprintId, out var canonicalBlueprintId))
+            {
+                _logger.LogError("Invalid blueprint ID '{BlueprintId}': must be a valid GUID.", blueprintId);
+                return false;
+            }
+
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(resourceAppId, out var encodedResourceAppId))
+            {
+                _logger.LogError("Invalid resource app ID '{ResourceAppId}': must be a valid GUID.", resourceAppId);
+                return false;
+            }
+
+            var effectiveScopes = requiredScopes?.Any() == true
+                ? requiredScopes
+                : AuthenticationConstants.BlueprintDeleteScopes;
+
+            var blueprintObjectId = await ResolveBlueprintObjectIdAsync(tenantId, canonicalBlueprintId, ct, effectiveScopes);
+            if (!CommandArgumentGuard.TryNormalizeEncodedGuid(blueprintObjectId, out var encodedBlueprintObjectId))
+            {
+                _logger.LogError("Resolved blueprint object ID '{ObjectId}' is not a valid GUID.", blueprintObjectId);
+                return false;
+            }
+
+            var deletePath = $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{encodedBlueprintObjectId}/inheritablePermissions/{encodedResourceAppId}";
+            return await _graphApiService.GraphDeleteAsync(tenantId, deletePath, ct, treatNotFoundAsSuccess: true, scopes: effectiveScopes);
         }
         catch (Exception ex)
         {
@@ -848,6 +936,9 @@ public class AgentBlueprintService
         IEnumerable<string> scopes,
         CancellationToken ct = default)
     {
+        var canonicalClientSpId = CommandArgumentGuard.RequireEncodedGuid(clientSpObjectId, nameof(clientSpObjectId));
+        var canonicalResourceSpId = CommandArgumentGuard.RequireEncodedGuid(resourceSpObjectId, nameof(resourceSpObjectId));
+
         // Normalize scopes -> single space-delimited string (Graph's required shape)
         var desiredSet = new HashSet<string>(
             (scopes ?? Enumerable.Empty<string>())
@@ -857,9 +948,9 @@ public class AgentBlueprintService
         var desiredScopeString = string.Join(' ', desiredSet.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
 
         // 1) Find existing grant(s) for client resource
-        var listDoc = await _graphApiService.GraphGetAsync(
+        using var listDoc = await _graphApiService.GraphGetAsync(
             tenantId,
-            $"/v1.0/oauth2PermissionGrants?$filter=clientId eq '{clientSpObjectId}' and resourceId eq '{resourceSpObjectId}'",
+            $"/v1.0/oauth2PermissionGrants?$filter=clientId eq '{canonicalClientSpId}' and resourceId eq '{canonicalResourceSpId}'",
             ct);
 
         var existing = listDoc?.RootElement.TryGetProperty("value", out var arr) == true ? arr : default;
@@ -872,26 +963,32 @@ public class AgentBlueprintService
                 var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
                 if (!string.IsNullOrWhiteSpace(id))
                 {
-                    _logger.LogDebug("Deleting existing oauth2PermissionGrant {Id} for client {ClientId} and resource {ResourceId}", 
-                        id, clientSpObjectId, resourceSpObjectId);
+                    if (!CommandArgumentGuard.TryNormalizeEncodedGrantId(id, out var encodedGrantId))
+                    {
+                        _logger.LogError("Refusing to delete oauth2PermissionGrant with unexpected ID format: {Id}", id);
+                        throw new InvalidOperationException($"Existing oauth2PermissionGrant ID '{id}' has an invalid format.");
+                    }
 
-                    var ok = await _graphApiService.GraphDeleteAsync(tenantId, $"/v1.0/oauth2PermissionGrants/{id}", ct);
+                    _logger.LogDebug("Deleting existing oauth2PermissionGrant {Id} for client {ClientId} and resource {ResourceId}", 
+                        encodedGrantId, canonicalClientSpId, canonicalResourceSpId);
+
+                    var ok = await _graphApiService.GraphDeleteAsync(tenantId, $"/v1.0/oauth2PermissionGrants/{encodedGrantId}", ct);
                     if (!ok)
                     {
                         _logger.LogError("Failed to delete existing oauth2PermissionGrant {Id} for client {ClientId} and resource {ResourceId}. " +
                                        "This may indicate insufficient permissions or the grant is protected. " +
                                        "The signed-in account must be an Application Administrator or Global Administrator to delete oauth2PermissionGrants.",
-                                       id, clientSpObjectId, resourceSpObjectId);
+                                       encodedGrantId, canonicalClientSpId, canonicalResourceSpId);
                         _logger.LogError("Troubleshooting steps:");
                         _logger.LogError("  1. Verify your account has sufficient Azure AD permissions");
                         _logger.LogError("  2. Check if you are a Global Administrator or Application Administrator");
                         _logger.LogError("  3. Ensure the oauth2PermissionGrant exists and is not system-protected");
                         _logger.LogError("  4. Try running: az login --tenant {TenantId} with elevated privileges", tenantId);
                         
-                        throw new InvalidOperationException($"Failed to delete existing oauth2PermissionGrant {id}");
+                        throw new InvalidOperationException($"Failed to delete existing oauth2PermissionGrant {encodedGrantId}");
                     }
 
-                    _logger.LogDebug("Successfully deleted oauth2PermissionGrant {Id}", id);
+                    _logger.LogDebug("Successfully deleted oauth2PermissionGrant {Id}", encodedGrantId);
                 }
             }
         }
@@ -902,9 +999,9 @@ public class AgentBlueprintService
         // 3) Create the new grant with exactly the desired scopes
         var payload = new
         {
-            clientId = clientSpObjectId,
+            clientId = canonicalClientSpId,
             consentType = "AllPrincipals",
-            resourceId = resourceSpObjectId,
+            resourceId = canonicalResourceSpId,
             scope = desiredScopeString
         };
 

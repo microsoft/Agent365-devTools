@@ -248,7 +248,8 @@ internal static class BatchPermissionsOrchestrator
                             {
                                 logger.LogDebug("S2S app role assignments could not be completed via the Graph API; falling back to az rest.");
                                 var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
-                                    commandExecutor, phase1Result.BlueprintSpObjectId, specs, logger, ct, graph.GraphBaseUrl);
+                                    commandExecutor, phase1Result.BlueprintSpObjectId, specs, logger, ct, graph.GraphBaseUrl,
+                                    expectedTenantId: tenantId);
                                 if (attempted && succeeded)
                                 {
                                     logger.LogInformation("Application permissions granted.");
@@ -765,7 +766,8 @@ internal static class BatchPermissionsOrchestrator
                             consentType: "AllPrincipals",
                             blueprintSpObjectId: phase1Result.BlueprintSpObjectId,
                             resourceSpObjectId: resourceSpId,
-                            graphBaseUrl: graph.GraphBaseUrl);
+                            graphBaseUrl: graph.GraphBaseUrl,
+                            expectedTenantId: tenantId);
                     }
                     else
                     {
@@ -840,7 +842,8 @@ internal static class BatchPermissionsOrchestrator
                 var found = await AdminConsentHelper.PollAdminConsentAsync(
                     commandExecutor, logger, blueprintAppId,
                     "All permissions", timeoutSeconds: 180, intervalSeconds: 5, ct,
-                    graphBaseUrl: graph.GraphBaseUrl);
+                    graphBaseUrl: graph.GraphBaseUrl,
+                    expectedTenantId: tenantId);
                 consentVerified = found;
                 // Browser was opened regardless — either the grant was directly observed (Verified)
                 // or the timeout elapsed without observing it (AssumedComplete). Either way, setup
@@ -915,7 +918,8 @@ internal static class BatchPermissionsOrchestrator
             else
             {
                 var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
-                    commandExecutor, p.BlueprintSpObjectId, originalSpecs, logger, ct, graph.GraphBaseUrl);
+                    commandExecutor, p.BlueprintSpObjectId, originalSpecs, logger, ct, graph.GraphBaseUrl,
+                    expectedTenantId: tenantId);
                 if (attempted && succeeded)
                 {
                     logger.LogInformation("Delegated admin consent granted.");

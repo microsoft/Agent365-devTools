@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
 
+### Security
+
+- `a365 cleanup` now enforces stricter `--agent-name` and resource-identifier validation, requires blueprint ownership verification for `--agent-name` deletions (with `--skip-ownership-check` for tenant administrators), and uses narrower permissions for delete operations (#493, #549).
+
 ## [3.0.0] - 2026-12-08
 
 ### Breaking Changes

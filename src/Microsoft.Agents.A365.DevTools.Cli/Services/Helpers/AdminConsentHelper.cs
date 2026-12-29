@@ -79,7 +79,8 @@ public static class AdminConsentHelper
         int timeoutSeconds,
         int intervalSeconds,
         CancellationToken ct,
-        string? graphBaseUrl = null)
+        string? graphBaseUrl = null,
+        string? expectedTenantId = null)
     {
         if (BypassConsentChecksForTests)
             return true;
@@ -89,6 +90,14 @@ public static class AdminConsentHelper
         {
             logger.LogWarning("Cannot poll for admin consent: app id is not a valid GUID.");
             return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedTenantId))
+        {
+            var (matches, _) = await AzCliFallbackSession.VerifyActiveAccountTenantAsync(
+                executor, expectedTenantId, logger, ct);
+            if (!matches)
+                return false;
         }
 
         var start = DateTime.UtcNow;
@@ -116,7 +125,7 @@ public static class AdminConsentHelper
                 if (spId == null)
                 {
                     var spResult = await executor.ExecuteAsync("az",
-                        $"rest --method GET --url \"{baseUrl}/v1.0/servicePrincipals?$filter=appId eq '{appId}'\"",
+                        $"rest --method GET --resource \"{baseUrl}\" --url \"{baseUrl}/v1.0/servicePrincipals?$filter=appId eq '{appId}'\"",
                         captureOutput: true, suppressErrorLogging: true, cancellationToken: ct);
 
                     if (spResult.Success)
@@ -138,7 +147,7 @@ public static class AdminConsentHelper
                 if (spId != null)
                 {
                     var grants = await executor.ExecuteAsync("az",
-                        $"rest --method GET --url \"{baseUrl}/v1.0/oauth2PermissionGrants?$filter=clientId eq '{spId}'\"",
+                        $"rest --method GET --resource \"{baseUrl}\" --url \"{baseUrl}/v1.0/oauth2PermissionGrants?$filter=clientId eq '{spId}'\"",
                         captureOutput: true, suppressErrorLogging: true, cancellationToken: ct);
 
                     if (grants.Success)
@@ -398,7 +407,8 @@ public static class AdminConsentHelper
         string? consentType = null,
         string? blueprintSpObjectId = null,
         string? resourceSpObjectId = null,
-        string? graphBaseUrl = null)
+        string? graphBaseUrl = null,
+        string? expectedTenantId = null)
     {
         if (BypassConsentChecksForTests)
             return true;
@@ -413,6 +423,14 @@ public static class AdminConsentHelper
             logger.LogDebug("Cannot check consent: invalid GUID format (Blueprint: {BlueprintAppId}, Resource: {ResourceAppId})",
                 blueprintAppId ?? "(null)", resourceAppId ?? "(null)");
             return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedTenantId))
+        {
+            var (matches, _) = await AzCliFallbackSession.VerifyActiveAccountTenantAsync(
+                executor, expectedTenantId, logger, ct);
+            if (!matches)
+                return false;
         }
 
         try
@@ -450,7 +468,7 @@ public static class AdminConsentHelper
                 filter += $" and consentType eq '{consentType}'";
 
             var grantsResult = await executor.ExecuteAsync("az",
-                $"rest --method GET --url \"{baseUrl}/v1.0/oauth2PermissionGrants?$filter={filter}\"",
+                $"rest --method GET --resource \"{baseUrl}\" --url \"{baseUrl}/v1.0/oauth2PermissionGrants?$filter={filter}\"",
                 captureOutput: true, suppressErrorLogging: true, cancellationToken: ct);
 
             if (!grantsResult.Success)
@@ -506,7 +524,7 @@ public static class AdminConsentHelper
             return null;
 
         var spResult = await executor.ExecuteAsync("az",
-            $"rest --method GET --url \"{graphBaseUrl}/v1.0/servicePrincipals?$filter=appId eq '{appId}'&$select=id\"",
+            $"rest --method GET --resource \"{graphBaseUrl}\" --url \"{graphBaseUrl}/v1.0/servicePrincipals?$filter=appId eq '{appId}'&$select=id\"",
             captureOutput: true, suppressErrorLogging: true, cancellationToken: ct);
 
         if (!spResult.Success)

@@ -3,6 +3,7 @@
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
+using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,55 +11,41 @@ using System.Text.RegularExpressions;
 namespace Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 
 /// <summary>
-/// Assigns S2S app roles on the agent blueprint service principal by shelling out to
-/// <c>az rest</c> against the Graph <c>servicePrincipals/{id}/appRoleAssignments</c>
-/// endpoint, using the operator's existing <c>az login</c> session. Replaces
-/// <c>PowerShellS2SRunner</c> — see CHANGELOG for the issue #429 motivation. Same
-/// reasoning as <see cref="AzRestConsentRunner"/>: a GA's az token implicitly carries
-/// <c>AppRoleAssignment.ReadWrite.All</c> via the directory role; <c>az rest</c> is
-/// synchronous and fast; <c>Connect-MgGraph</c> module-load + MSAL/WAM is unreliable.
+/// Assigns S2S app roles on the agent blueprint service principal against the Graph
+/// <c>servicePrincipals/{id}/appRoleAssignments</c> endpoint using a validated Azure CLI token
+/// bound to the expected tenant, audience, and ephemeral fallback session.
 /// </summary>
 internal static partial class AzRestS2SRunner
 {
     [GeneratedRegex(@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")]
     private static partial Regex GuidPattern();
 
-    // App role value names follow the same allowlist as delegated scope names — Entra accepts
-    // a wider set, but we reject anything outside this character class so an attacker-controlled
-    // value never reaches the OData $filter or the request body without validation.
     [GeneratedRegex(@"^[A-Za-z0-9._-]+$")]
     private static partial Regex SafeRolePattern();
 
     /// <summary>
     /// Assigns every <see cref="ResourcePermissionSpec.AppRoleScopes"/> on every spec to
-    /// the blueprint SP. Each assignment is idempotent: an existing assignment with the
-    /// same <c>(principalId, resourceId, appRoleId)</c> tuple is skipped.
+    /// the blueprint SP inside a tenant-, audience-, and session-bound Azure CLI fallback session.
     /// </summary>
-    /// <param name="executor">Command executor used to invoke <c>az rest</c>.</param>
-    /// <param name="blueprintSpObjectId">
-    /// Service-principal object id of the blueprint — the assignment is created against
-    /// this SP and lists it as both <c>principalId</c> (the assignee) and the path target.
-    /// </param>
-    /// <param name="specs">Permission specs whose <c>AppRoleScopes</c> are the role values to assign.</param>
-    /// <param name="logger">Logger.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>
-    /// (Attempted, Succeeded):
-    /// - Attempted=false when prerequisites fail (bad GUID, unsafe role value, no S2S specs).
-    /// - Succeeded=true only when every role on every spec was either already assigned or
-    ///   newly POSTed without error.
-    /// </returns>
     public static async Task<(bool Attempted, bool Succeeded)> TryRunAsync(
         CommandExecutor executor,
         string blueprintSpObjectId,
         IReadOnlyList<ResourcePermissionSpec> specs,
         ILogger logger,
         CancellationToken ct,
-        string graphBaseUrl = GraphApiConstants.BaseUrl)
+        string graphBaseUrl = GraphApiConstants.BaseUrl,
+        string? expectedTenantId = null,
+        HttpMessageHandler? httpMessageHandler = null)
     {
         if (!GuidPattern().IsMatch(blueprintSpObjectId))
         {
             logger.LogWarning("az rest S2S runner: invalid blueprint SP id - skipping.");
+            return (false, false);
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedTenantId) || !GuidPattern().IsMatch(expectedTenantId))
+        {
+            logger.LogWarning("az rest S2S runner: invalid or missing expected tenant id - skipping.");
             return (false, false);
         }
 
@@ -68,8 +55,6 @@ internal static partial class AzRestS2SRunner
 
         if (s2sSpecs.Count == 0) return (false, false);
 
-        // Allowlist validation up front so we never interpolate untrusted values into the
-        // OData filter (resource SP lookup) or the request body (role id lookup).
         foreach (var spec in s2sSpecs)
         {
             if (!GuidPattern().IsMatch(spec.ResourceAppId))
@@ -87,33 +72,48 @@ internal static partial class AzRestS2SRunner
             }
         }
 
-        // Resolve the Graph base URL once so every az rest call targets the configured
-        // (sovereign / commercial) cloud endpoint rather than a hardcoded commercial host.
         var baseUrl = ConfigConstants.NormalizeGraphBaseUrl(graphBaseUrl);
 
-        logger.LogInformation("Assigning S2S app roles...");
-
-        var allOk = true;
-
-        // Fetch the existing assignment list once at the top — every per-role idempotency
-        // check then compares against this in-memory set, avoiding N+1 Graph round-trips.
-        var existingAssignments = await GetExistingAssignmentsAsync(executor, blueprintSpObjectId, baseUrl, logger, ct);
-        if (existingAssignments is null)
+        // Verify active az account tenant, validate JWT tid/aud/exp, and bind in-process HttpClient to the token.
+        using var session = await AzCliFallbackSession.CreateAndValidateAsync(
+            executor, expectedTenantId, baseUrl, logger, ct, httpMessageHandler: httpMessageHandler);
+        if (session is null)
         {
-            // The GET itself failed; that's a hard stop because we can't reason about
-            // idempotency without it.
             return (true, false);
         }
 
+        logger.LogInformation("Assigning S2S app roles...");
+
+        HashSet<(string ResourceId, string AppRoleId)>? existingAssignments;
+        try
+        {
+            existingAssignments = await GetExistingAssignmentsAsync(session, blueprintSpObjectId, baseUrl, logger, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Failed to read existing S2S app role assignments - {Message}", ex.Message);
+            return (true, false);
+        }
+
+        if (existingAssignments is null)
+        {
+            return (true, false);
+        }
+
+        var allOk = true;
         foreach (var spec in s2sSpecs)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var ok = await AssignOneAsync(executor, blueprintSpObjectId, spec, existingAssignments, baseUrl, logger, ct);
+                var ok = await AssignOneAsync(session, blueprintSpObjectId, spec, existingAssignments, baseUrl, logger, ct);
                 if (!ok) allOk = false;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
@@ -127,14 +127,8 @@ internal static partial class AzRestS2SRunner
         return (true, allOk);
     }
 
-    /// <summary>
-    /// Looks up every role on <paramref name="spec"/> and POSTs a new assignment per role
-    /// that isn't already present in <paramref name="existingAssignments"/>. The resource
-    /// SP lookup is one Graph call (with <c>$select=id,appRoles</c>); the role id is
-    /// derived from the embedded <c>appRoles</c> array — no second GET needed.
-    /// </summary>
     private static async Task<bool> AssignOneAsync(
-        CommandExecutor executor,
+        AzCliFallbackSession session,
         string blueprintSpObjectId,
         ResourcePermissionSpec spec,
         HashSet<(string ResourceId, string AppRoleId)> existingAssignments,
@@ -142,25 +136,22 @@ internal static partial class AzRestS2SRunner
         ILogger logger,
         CancellationToken ct)
     {
-        var spResult = await executor.ExecuteAsync(
-            "az",
-            $"rest --method GET --url \"{graphBaseUrl}/v1.0/servicePrincipals?$filter=appId eq '{spec.ResourceAppId}'&$select=id,appRoles\"",
-            captureOutput: true,
-            suppressErrorLogging: true,
-            cancellationToken: ct);
+        var spResult = await session.ExecuteGraphGetAsync(
+            $"{graphBaseUrl}/v1.0/servicePrincipals?$filter={Uri.EscapeDataString($"appId eq '{spec.ResourceAppId}'")}&$select=id,appRoles",
+            ct);
 
         if (!spResult.Success)
         {
             logger.LogWarning(
-                "  '{Name}': failed to look up resource service principal (exit {ExitCode}): {Stderr}",
-                spec.ResourceName, spResult.ExitCode, (spResult.StandardError ?? string.Empty).Trim());
+                "  '{Name}': failed to look up resource service principal (HTTP {StatusCode}): {Error}",
+                spec.ResourceName, spResult.StatusCode, spResult.Error.Trim());
             return false;
         }
 
-        var (resourceSpId, appRolesByValue) = TryExtractFirstSpIdAndAppRoles(spResult.StandardOutput);
-        if (string.IsNullOrWhiteSpace(resourceSpId))
+        var (resourceSpId, appRolesByValue) = TryExtractFirstSpIdAndAppRoles(spResult.Body);
+        if (string.IsNullOrWhiteSpace(resourceSpId) || !GuidPattern().IsMatch(resourceSpId))
         {
-            logger.LogWarning("  '{Name}': resource service principal not found in tenant — cannot assign app role.", spec.ResourceName);
+            logger.LogWarning("  '{Name}': resource service principal not found in tenant - cannot assign app role.", spec.ResourceName);
             return false;
         }
 
@@ -169,14 +160,14 @@ internal static partial class AzRestS2SRunner
         {
             if (!appRolesByValue.TryGetValue(role, out var appRoleId))
             {
-                logger.LogWarning("  '{Name}': app role '{Role}' is not published on the resource — skipping.", spec.ResourceName, role);
+                logger.LogWarning("  '{Name}': app role '{Role}' is not published on the resource - skipping.", spec.ResourceName, role);
                 allOk = false;
                 continue;
             }
 
             if (existingAssignments.Contains((resourceSpId, appRoleId)))
             {
-                logger.LogInformation("  '{Name}': app role '{Role}' already assigned — no change needed.", spec.ResourceName, role);
+                logger.LogInformation("  '{Name}': app role '{Role}' already assigned - no change needed.", spec.ResourceName, role);
                 continue;
             }
 
@@ -186,12 +177,10 @@ internal static partial class AzRestS2SRunner
                 resourceId = resourceSpId,
                 appRoleId = appRoleId,
             });
-            var created = await ExecuteAzRestWithBodyAsync(
-                executor,
+            var created = await session.ExecuteGraphWithBodyAsync(
                 method: "POST",
-                url: $"{graphBaseUrl}/v1.0/servicePrincipals/{blueprintSpObjectId}/appRoleAssignments",
+                url: $"{graphBaseUrl}/v1.0/servicePrincipals/{Uri.EscapeDataString(blueprintSpObjectId)}/appRoleAssignments",
                 bodyJson: createBody,
-                logger: logger,
                 ct: ct);
 
             if (!created)
@@ -201,8 +190,6 @@ internal static partial class AzRestS2SRunner
                 continue;
             }
 
-            // Update our in-memory cache so a later spec in the same run doesn't double-POST
-            // the same (resource, role) pair if it ever shows up twice in the spec list.
             existingAssignments.Add((resourceSpId, appRoleId));
             logger.LogInformation("  '{Name}': app role '{Role}' assigned.", spec.ResourceName, role);
         }
@@ -210,39 +197,30 @@ internal static partial class AzRestS2SRunner
         return allOk;
     }
 
-    /// <summary>
-    /// Pulls the full appRoleAssignments collection for the blueprint SP. Returns a
-    /// <c>HashSet&lt;(resourceId, appRoleId)&gt;</c> for O(1) per-role idempotency checks
-    /// during the assignment loop. Returns null when the GET fails so the caller can
-    /// short-circuit.
-    /// </summary>
     private static async Task<HashSet<(string, string)>?> GetExistingAssignmentsAsync(
-        CommandExecutor executor,
+        AzCliFallbackSession session,
         string blueprintSpObjectId,
         string graphBaseUrl,
         ILogger logger,
         CancellationToken ct)
     {
-        var result = await executor.ExecuteAsync(
-            "az",
-            $"rest --method GET --url \"{graphBaseUrl}/v1.0/servicePrincipals/{blueprintSpObjectId}/appRoleAssignments\"",
-            captureOutput: true,
-            suppressErrorLogging: true,
-            cancellationToken: ct);
+        var result = await session.ExecuteGraphGetAsync(
+            $"{graphBaseUrl}/v1.0/servicePrincipals/{Uri.EscapeDataString(blueprintSpObjectId)}/appRoleAssignments",
+            ct);
 
         if (!result.Success)
         {
             logger.LogWarning(
-                "az rest GET appRoleAssignments failed (exit {ExitCode}): {Stderr}",
-                result.ExitCode, (result.StandardError ?? string.Empty).Trim());
+                "Fallback Graph GET appRoleAssignments failed (HTTP {StatusCode}): {Error}",
+                result.StatusCode, result.Error.Trim());
             return null;
         }
 
         var assignments = new HashSet<(string, string)>();
-        if (string.IsNullOrWhiteSpace(result.StandardOutput)) return assignments;
+        if (string.IsNullOrWhiteSpace(result.Body)) return assignments;
         try
         {
-            using var doc = JsonDocument.Parse(result.StandardOutput);
+            using var doc = JsonDocument.Parse(result.Body);
             if (doc.RootElement.TryGetProperty("value", out var arr))
             {
                 foreach (var item in arr.EnumerateArray())
@@ -266,45 +244,6 @@ internal static partial class AzRestS2SRunner
             return assignments;
         }
         return assignments;
-    }
-
-    /// <summary>
-    /// Same temp-file approach as <see cref="AzRestConsentRunner"/> — passes the JSON body
-    /// via <c>--body @&lt;tempfile&gt;</c> to avoid inline quote-escaping through cmd.exe.
-    /// </summary>
-    private static async Task<bool> ExecuteAzRestWithBodyAsync(
-        CommandExecutor executor,
-        string method,
-        string url,
-        string bodyJson,
-        ILogger logger,
-        CancellationToken ct)
-    {
-        var tempFile = Path.Combine(Path.GetTempPath(), $"a365-azrest-s2s-{Guid.NewGuid():N}.json");
-        try
-        {
-            await File.WriteAllTextAsync(tempFile, bodyJson, ct);
-
-            var result = await executor.ExecuteAsync(
-                "az",
-                $"rest --method {method} --url \"{url}\" --body @\"{tempFile}\" --headers Content-Type=application/json",
-                captureOutput: true,
-                suppressErrorLogging: true,
-                cancellationToken: ct);
-
-            if (!result.Success)
-            {
-                logger.LogWarning(
-                    "az rest {Method} {Url} failed (exit {ExitCode}): {Stderr}",
-                    method, url, result.ExitCode, (result.StandardError ?? string.Empty).Trim());
-                return false;
-            }
-            return true;
-        }
-        finally
-        {
-            try { File.Delete(tempFile); } catch { /* best-effort cleanup */ }
-        }
     }
 
     /// <summary>

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using FluentAssertions;
+using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Extensions.Logging;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -59,5 +61,51 @@ public class TeamsGraphBackendConfiguratorTests
 
         // Assert
         Assert.False(result);
+    }
+
+    [Fact]
+    public async Task ClearBackendConfigurationAsync_NonGuidBlueprintId_ReturnsFalseWithoutCallingAuth()
+    {
+        var result = await _configurator.ClearBackendConfigurationAsync(
+            agentBlueprintId: "../not-a-guid");
+
+        result.Should().BeFalse(
+            because: "blueprint IDs must be validated as GUIDs before botManagement deletion");
+        await _authService.DidNotReceiveWithAnyArgs().GetAccessTokenAsync(default!);
+    }
+
+    [Fact]
+    public async Task ClearBackendConfigurationAsync_RequestsOnlyAgentToolsAgentBlueprintDeleteScope_NotDefault()
+    {
+        // Arrange - valid tenant and blueprint GUIDs; auth returns empty token so no live HTTP call runs,
+        // while we capture the exact scopes passed to AuthenticationService.GetAccessTokenAsync.
+        IEnumerable<string>? capturedScopes = null;
+        _configService.LoadAsync().Returns(Task.FromResult(new Agent365Config
+        {
+            TenantId = "22222222-2222-2222-2222-222222222222",
+            Environment = "prod"
+        }));
+        _authService.GetAccessTokenAsync(
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Do<IEnumerable<string>?>(s => capturedScopes = s),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>())
+            .Returns(Task.FromResult(string.Empty));
+
+        // Act
+        var result = await _configurator.ClearBackendConfigurationAsync(
+            agentBlueprintId: "11111111-1111-1111-1111-111111111111");
+
+        // Assert
+        result.Should().BeFalse();
+        capturedScopes.Should().NotBeNull(
+            because: "botManagement delete must request an explicit scope rather than falling back to null scopes (.default)");
+        capturedScopes!.Should().Equal([AuthenticationConstants.AgentToolsAgentBlueprintDeleteScope],
+            because: "botManagement blueprint deletion must request only AgentTools.AgentBluePrint.Delete");
     }
 }

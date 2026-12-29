@@ -111,7 +111,7 @@ public class AuthenticationService : IAuthenticationService
     /// <param name="forceRefresh">Force token refresh even if cached token is valid</param>
     /// <param name="clientId">Optional client ID for authentication. If not provided, uses PowerShell client ID</param>
     /// <param name="scopes">Optional explicit scopes to request. If not provided, uses .default scope pattern</param>
-    public async Task<string> GetAccessTokenAsync(
+    public virtual async Task<string> GetAccessTokenAsync(
         string resourceUrl,
         string? tenantId = null,
         bool forceRefresh = false,
@@ -221,10 +221,14 @@ public class AuthenticationService : IAuthenticationService
             // Determine which scope to use based on the resource URL or App ID
             if (explicitScopes != null && explicitScopes.Any())
             {
-                // Construct scope strings for the token request by prefixing with the resource App ID
-                // This creates the format required by Azure AD for the TokenRequestContext: {resourceAppId}/{scope}
-                // Example: "ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/McpServers.Mail.All"
-                scopes = explicitScopes.Select(s => $"{resourceUrl}/{s}").ToArray();
+                // Prefix bare scope names with the normalized resource identifier; preserve already-qualified scopes.
+                var normalizedResource = resourceUrl.TrimEnd('/');
+                scopes = explicitScopes
+                    .Select(s => s.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                                 s.StartsWith("api://", StringComparison.OrdinalIgnoreCase)
+                        ? s
+                        : $"{normalizedResource}/{s.TrimStart('/')}")
+                    .ToArray();
                 _logger.LogDebug("Using explicit scopes for authentication: {Scopes}", string.Join(", ", explicitScopes));
                 _logger.LogDebug("Formatted as: {FormattedScopes}", string.Join(", ", scopes));
             }

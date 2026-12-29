@@ -8,6 +8,7 @@ using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
+using Microsoft.Agents.A365.DevTools.Cli.Tests.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -333,55 +334,67 @@ public class BatchPermissionsOrchestratorTests : IDisposable
     {
         // Arrange
         ArrangeS2SPhase1AndAdminCheck();
-        ArrangeAzRestS2SCalls(blueprintAlreadyAssigned: false, postExitCode: 0);
+        using var handler = ArrangeAzRestS2SCalls(blueprintAlreadyAssigned: false, postSucceeded: true);
+        AzCliFallbackSession.HttpMessageHandlerOverrideForTests = handler;
+        try
+        {
+            var setupResults = new SetupResults();
 
-        var setupResults = new SetupResults();
+            // Act
+            await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
+                _graph, _blueprintService,
+                new Agent365Config { TenantId = S2STenantId, AgentBlueprintId = S2SBlueprintAppId },
+                blueprintAppId: S2SBlueprintAppId, tenantId: S2STenantId,
+                specs: S2SSpec(), _logger, setupResults, ct: default,
+                knownBlueprintSpObjectId: S2SBlueprintSpObjectId,
+                commandExecutor: _executor);
 
-        // Act
-        await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
-            _graph, _blueprintService,
-            new Agent365Config { TenantId = S2STenantId, AgentBlueprintId = S2SBlueprintAppId },
-            blueprintAppId: S2SBlueprintAppId, tenantId: S2STenantId,
-            specs: S2SSpec(), _logger, setupResults, ct: default,
-            knownBlueprintSpObjectId: S2SBlueprintSpObjectId,
-            commandExecutor: _executor);
-
-        // Assert
-        setupResults.BlueprintS2SOutcome.Should().Be(GrantOutcome.Granted,
-            because: "when the az rest POST /appRoleAssignments succeeds the Action Required block must be suppressed");
-        setupResults.PendingBlueprintAppRoleSpecs.Should().BeEmpty(
-            because: "a completed fallback leaves no app role for the summary's hand-off");
+            // Assert
+            setupResults.BlueprintS2SOutcome.Should().Be(GrantOutcome.Granted,
+                because: "when the fallback POST /appRoleAssignments succeeds the Action Required block must be suppressed");
+            setupResults.PendingBlueprintAppRoleSpecs.Should().BeEmpty(
+                because: "a completed fallback leaves no app role for the summary's hand-off");
+        }
+        finally
+        {
+            AzCliFallbackSession.HttpMessageHandlerOverrideForTests = null;
+        }
     }
 
     /// <summary>
-    /// When the programmatic path fails and az rest's POST exits non-zero (e.g. transient
-    /// Graph 5xx, throttling, or an unexpected validation error), BlueprintS2SOutcome must
-    /// remain Failed so the Action Required block still surfaces — the user needs to retry
-    /// or fix the underlying issue.
+    /// When the programmatic path fails and the fallback POST returns non-success, BlueprintS2SOutcome must
+    /// remain Failed so the Action Required block still surfaces.
     /// </summary>
     [Fact]
     public async Task ConfigureAllPermissions_WhenS2SFailsAndAzRestExitsNonZero_OutcomeRemainsFailed()
     {
         // Arrange
         ArrangeS2SPhase1AndAdminCheck();
-        ArrangeAzRestS2SCalls(blueprintAlreadyAssigned: false, postExitCode: 1);
+        using var handler = ArrangeAzRestS2SCalls(blueprintAlreadyAssigned: false, postSucceeded: false);
+        AzCliFallbackSession.HttpMessageHandlerOverrideForTests = handler;
+        try
+        {
+            var setupResults = new SetupResults();
 
-        var setupResults = new SetupResults();
+            // Act
+            await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
+                _graph, _blueprintService,
+                new Agent365Config { TenantId = S2STenantId, AgentBlueprintId = S2SBlueprintAppId },
+                blueprintAppId: S2SBlueprintAppId, tenantId: S2STenantId,
+                specs: S2SSpec(), _logger, setupResults, ct: default,
+                knownBlueprintSpObjectId: S2SBlueprintSpObjectId,
+                commandExecutor: _executor);
 
-        // Act
-        await BatchPermissionsOrchestrator.ConfigureAllPermissionsAsync(
-            _graph, _blueprintService,
-            new Agent365Config { TenantId = S2STenantId, AgentBlueprintId = S2SBlueprintAppId },
-            blueprintAppId: S2SBlueprintAppId, tenantId: S2STenantId,
-            specs: S2SSpec(), _logger, setupResults, ct: default,
-            knownBlueprintSpObjectId: S2SBlueprintSpObjectId,
-            commandExecutor: _executor);
-
-        // Assert
-        setupResults.BlueprintS2SOutcome.Should().Be(GrantOutcome.Failed,
-            because: "a non-zero az rest exit code means the assignment was not created — Action Required must remain visible");
-        setupResults.PendingBlueprintAppRoleSpecs.Should().ContainSingle(s => s.ResourceAppId == ConfigConstants.ObservabilityApiAppId,
-            because: "the summary's hand-off must list the app role the fallback could not assign");
+            // Assert
+            setupResults.BlueprintS2SOutcome.Should().Be(GrantOutcome.Failed,
+                because: "a failed fallback POST means the assignment was not created - Action Required must remain visible");
+            setupResults.PendingBlueprintAppRoleSpecs.Should().ContainSingle(s => s.ResourceAppId == ConfigConstants.ObservabilityApiAppId,
+                because: "the summary's hand-off must list the app role the fallback could not assign");
+        }
+        finally
+        {
+            AzCliFallbackSession.HttpMessageHandlerOverrideForTests = null;
+        }
     }
 
     /// <summary>
@@ -466,33 +479,52 @@ public class BatchPermissionsOrchestratorTests : IDisposable
     /// <item><description>POST /servicePrincipals/{blueprintSpId}/appRoleAssignments — the create call whose exit code drives the outcome</description></item>
     /// </list>
     /// <paramref name="blueprintAlreadyAssigned"/>=true short-circuits the POST entirely (idempotent path).
-    /// Otherwise <paramref name="postExitCode"/> determines whether the runner reports success or failure.
+    /// Otherwise <paramref name="postSucceeded"/> determines whether the runner reports success or failure.
     /// </summary>
-    private void ArrangeAzRestS2SCalls(bool blueprintAlreadyAssigned, int postExitCode)
+    private TestHttpMessageHandler ArrangeAzRestS2SCalls(bool blueprintAlreadyAssigned, bool postSucceeded)
     {
+        // Fallback validates active az tenant and JWT tid/aud/exp, then sends Graph HTTP calls in-process.
+        _executor
+            .ExecuteAsync("az",
+                Arg.Is<string>(s => s.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = $"{{\"tenantId\":\"{S2STenantId}\",\"user\":{{\"name\":\"admin@contoso.com\"}}}}"
+            }));
+
+        _executor
+            .ExecuteAsync("az",
+                Arg.Is<string>(s => s.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult
+            {
+                ExitCode = 0,
+                StandardOutput = Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers.TestJwtHelper.CreateValidGraphJwt(S2STenantId)
+            }));
+
+        var handler = new TestHttpMessageHandler();
         var assignmentsJson = blueprintAlreadyAssigned
             ? "{\"value\":[{\"resourceId\":\"" + S2SResourceSpId + "\",\"appRoleId\":\"" + S2SAppRoleId + "\"}]}"
             : "{\"value\":[]}";
-
-        _executor
-            .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains($"/servicePrincipals/{S2SBlueprintSpObjectId}/appRoleAssignments") && s.Contains("--method GET")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = assignmentsJson }));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(assignmentsJson)
+        });
 
         var roleValue = ConfigConstants.ObservabilityApiOtelWriteScope;
         var spLookupJson = "{\"value\":[{\"id\":\"" + S2SResourceSpId + "\",\"appRoles\":[{\"id\":\"" + S2SAppRoleId + "\",\"value\":\"" + roleValue + "\"}]}]}";
-        _executor
-            .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains("/servicePrincipals?") && s.Contains($"appId eq '{ConfigConstants.ObservabilityApiAppId}'") && s.Contains("$select=id,appRoles")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = spLookupJson }));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(spLookupJson)
+        });
 
-        _executor
-            .ExecuteAsync("az",
-                Arg.Is<string>(s => s.Contains("--method POST") && s.Contains($"/servicePrincipals/{S2SBlueprintSpObjectId}/appRoleAssignments")),
-                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = postExitCode, StandardError = postExitCode == 0 ? string.Empty : "Insufficient privileges." }));
+        handler.QueueResponse(new HttpResponseMessage(postSucceeded ? System.Net.HttpStatusCode.Created : System.Net.HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent(postSucceeded ? "{}" : "Insufficient privileges.")
+        });
+        return handler;
     }
 
     /// <summary>

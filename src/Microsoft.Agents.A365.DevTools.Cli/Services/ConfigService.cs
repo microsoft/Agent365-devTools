@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
@@ -406,7 +407,7 @@ public class ConfigService : IConfigService
             ValidateGuid(config.AgenticAppId, nameof(config.AgenticAppId), errors);
         }
 
-        // These IDs are passed to az command lines, so they must be GUIDs.
+        // These IDs are passed to Graph URLs and az command lines, so they must be GUIDs.
         if (!string.IsNullOrWhiteSpace(config.AgenticUserId))
         {
             ValidateGuid(config.AgenticUserId, nameof(config.AgenticUserId), errors);
@@ -415,6 +416,28 @@ public class ConfigService : IConfigService
         if (!string.IsNullOrWhiteSpace(config.AgentBlueprintId))
         {
             ValidateGuid(config.AgentBlueprintId, nameof(config.AgentBlueprintId), errors);
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.AgentBlueprintObjectId))
+        {
+            ValidateGuid(config.AgentBlueprintObjectId, nameof(config.AgentBlueprintObjectId), errors);
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.AgentBlueprintServicePrincipalObjectId))
+        {
+            ValidateGuid(config.AgentBlueprintServicePrincipalObjectId, nameof(config.AgentBlueprintServicePrincipalObjectId), errors);
+        }
+
+        // Registration IDs are opaque service-assigned tokens (for example GUID or "T_<guid>").
+        if (!string.IsNullOrWhiteSpace(config.AgentRegistrationId) &&
+            !CommandArgumentGuard.TryValidateRegistrationId(config.AgentRegistrationId, out _))
+        {
+            errors.Add($"{nameof(config.AgentRegistrationId)} contains invalid characters (must be 1-120 characters matching [A-Za-z0-9_.:-] without '..').");
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.AgentInstanceId))
+        {
+            ValidateGuid(config.AgentInstanceId, nameof(config.AgentInstanceId), errors);
         }
 
         if (config.BotId != null)

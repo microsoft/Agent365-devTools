@@ -428,6 +428,44 @@ public class BlueprintLookupServiceTests
             because: "authorization failures must remain distinguishable from a successful empty lookup");
     }
 
+    [Fact]
+    public async Task GetApplicationByObjectIdAsync_WithNonGuidId_ReturnsNotFoundWithoutCallingGraph()
+    {
+        var result = await _service.GetApplicationByObjectIdAsync(TestTenantId, "../other-app");
+
+        result.Found.Should().BeFalse(
+            because: "objectId must be validated as a GUID before Graph URL construction");
+        result.ErrorMessage.Should().Contain("GUID");
+        await _graphApiService.DidNotReceiveWithAnyArgs().GraphGetAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task GetApplicationByDisplayNameAsync_WhenMultipleBlueprintsFound_ErrorListsConflictingIds()
+    {
+        const string oid1 = "44444444-4444-4444-4444-444444444444";
+        const string oid2 = "55555555-5555-5555-5555-555555555555";
+        const string appId2 = "66666666-6666-6666-6666-666666666666";
+        using var doc = JsonDocument.Parse($$"""
+            {
+              "value": [
+                { "id": "{{oid1}}", "appId": "{{TestAppId}}", "displayName": "{{TestDisplayName}}" },
+                { "id": "{{oid2}}", "appId": "{{appId2}}", "displayName": "{{TestDisplayName}}" }
+              ]
+            }
+            """);
+
+        _graphApiService.GraphGetWithResponseAsync(
+                TestTenantId, Arg.Any<string>(), false, Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.GraphResponse { IsSuccess = true, StatusCode = 200, Json = doc });
+
+        var result = await _service.GetApplicationByDisplayNameAsync(TestTenantId, TestDisplayName);
+
+        result.Found.Should().BeFalse();
+        result.ErrorMessage.Should().Contain(TestAppId)
+            .And.Contain(appId2,
+                because: "ambiguous blueprint errors must list the conflicting IDs");
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("42")]

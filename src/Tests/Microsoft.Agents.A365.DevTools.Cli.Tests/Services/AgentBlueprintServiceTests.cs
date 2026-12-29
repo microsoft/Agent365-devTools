@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Microsoft.Extensions.Logging;
@@ -609,7 +610,8 @@ public class AgentBlueprintServiceTests
         using (handler)
         {
             const string tenantId = "12345678-1234-1234-1234-123456789012";
-            const string identityId = "identity-sp-id-123";
+            // Deletion endpoints require canonical GUID identifiers.
+            const string identityId = "11111111-1111-1111-1111-111111111111";
 
             // Override with specific scope assertion
             _mockTokenProvider.GetMgGraphAccessTokenAsync(
@@ -647,7 +649,8 @@ public class AgentBlueprintServiceTests
         using (handler)
         {
             const string tenantId = "12345678-1234-1234-1234-123456789012";
-            const string identityId = "non-existent-identity";
+            // Deletion endpoints require canonical GUID identifiers.
+            const string identityId = "22222222-2222-2222-2222-222222222222";
 
             handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound)
             {
@@ -671,7 +674,7 @@ public class AgentBlueprintServiceTests
         var service = new AgentBlueprintService(_mockLogger, graphService);
 
         const string tenantId = "12345678-1234-1234-1234-123456789012";
-        const string identityId = "identity-123";
+        const string identityId = "33333333-3333-3333-3333-333333333333";
 
         // Act
         var result = await service.DeleteAgentIdentityAsync(tenantId, identityId);
@@ -695,7 +698,7 @@ public class AgentBlueprintServiceTests
         using (handler)
         {
             const string tenantId = "12345678-1234-1234-1234-123456789012";
-            const string identityId = "identity-123";
+            const string identityId = "44444444-4444-4444-4444-444444444444";
 
             handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden)
             {
@@ -725,7 +728,7 @@ public class AgentBlueprintServiceTests
         using (handler)
         {
             const string tenantId = "12345678-1234-1234-1234-123456789012";
-            const string identityId = "identity-123";
+            const string identityId = "55555555-5555-5555-5555-555555555555";
 
             // Override token provider to throw
             _mockTokenProvider.GetMgGraphAccessTokenAsync(
@@ -857,8 +860,9 @@ public class AgentBlueprintServiceTests
             Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
             .Returns(Task.FromException<string?>(new HttpRequestException("Connection timeout")));
 
-        // Act & Assert - exception must propagate so callers can abort rather than proceeding with 0 instances
-        await service.Invoking(s => s.GetAgentInstancesForBlueprintAsync("tenant-id", "blueprint-id"))
+        // Act & Assert - exception must propagate so callers can abort rather than proceeding with 0 instances.
+        // blueprintId must be a valid GUID so this test exercises the Graph failure path.
+        await service.Invoking(s => s.GetAgentInstancesForBlueprintAsync("tenant-id", "c3d4e5f6-a7b8-9012-cdef-123456789012"))
             .Should().ThrowAsync<HttpRequestException>();
     }
 
@@ -869,14 +873,111 @@ public class AgentBlueprintServiceTests
         var (service, handler) = CreateServiceWithFakeHandler();
         using (handler)
         {
-            // Queue HTTP response for DELETE /beta/agentUsers/{userId}
+            // Queue HTTP response for DELETE /beta/users/microsoft.graph.agentUser/{userId}
             handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
 
-            // Act
-            var result = await service.DeleteAgentUserAsync("tenant-id", "user-obj-1");
+            // Act - agentUserId must be a valid GUID.
+            const string userId = "66666666-6666-6666-6666-666666666666";
+            var result = await service.DeleteAgentUserAsync("tenant-id", userId);
 
             // Assert
             result.Should().BeTrue();
+            handler.SentRequests.Should().ContainSingle(r =>
+                r.Method == HttpMethod.Delete &&
+                r.Url.Contains($"/beta/users/microsoft.graph.agentUser/{userId}", StringComparison.Ordinal),
+                because: "agent users must be deleted via /beta/users/microsoft.graph.agentUser/{id} with AgentIdUser.ReadWrite.All");
+            await _mockTokenProvider.Received(1).GetMgGraphAccessTokenAsync(
+                "tenant-id",
+                Arg.Is<IEnumerable<string>>(s => s.SequenceEqual(new[] { AuthenticationConstants.AgentIdUserReadWriteAllScope })),
+                Arg.Any<bool>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<string?>());
+        }
+    }
+
+    [Fact]
+    public async Task DeleteAgentBlueprintAsync_WhenGivenAppId_ResolvesAndDeletesByDirectoryObjectId()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string appId = "11111111-1111-1111-1111-111111111111";
+        const string objectId = "99999999-9999-9999-9999-999999999999";
+
+        var (service, handler) = CreateServiceWithFakeHandler();
+        using (handler)
+        {
+            // 1. GET /v1.0/applications?$filter=appId eq '...'&$select=id resolves directory objectId.
+            handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"value":[{"id":"{{objectId}}"}]}""")
+            });
+            // 2. DELETE /beta/applications/{objectId}/microsoft.graph.agentIdentityBlueprint
+            handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+
+            var deleted = await service.DeleteAgentBlueprintAsync(tenantId, appId);
+
+            deleted.Should().BeTrue();
+            handler.SentRequests.Should().ContainSingle(r =>
+                r.Method == HttpMethod.Delete &&
+                r.Url.EndsWith($"/beta/applications/{objectId}/microsoft.graph.agentIdentityBlueprint", StringComparison.Ordinal),
+                because: "the blueprint delete route requires directory object ID (id); passing appId causes a 404 that leaves the blueprint alive");
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task DeleteAgentBlueprintAsync_WhenObjectIdLookupFails_ReturnsFalseWithoutIssuingDelete(HttpStatusCode statusCode)
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string appId = "11111111-1111-1111-1111-111111111111";
+
+        using var handler = new FakeHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(statusCode)
+        {
+            Content = new StringContent("""{"error":{"code":"LookupFailed","message":"Denied or unavailable"}}""")
+        });
+
+        var graphService = new GraphApiService(
+            _mockGraphLogger, _mockExecutor, Substitute.For<IAuthenticationService>(), handler, _mockTokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null),
+            retryHelper: new Cli.Services.Helpers.RetryHelper(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, maxRetries: 1, baseDelaySeconds: 0))
+        {
+            CustomClientAppId = AuthenticationConstants.WellKnownClientAppId
+        };
+        var service = new AgentBlueprintService(_mockLogger, graphService);
+
+        var deleted = await service.DeleteAgentBlueprintAsync(tenantId, appId);
+
+        deleted.Should().BeFalse(
+            because: "a 403/503 object-ID lookup failure must fail closed rather than substituting appId into /applications/{id}");
+        handler.SentRequests.Should().NotContain(r => r.Method == HttpMethod.Delete,
+            because: "an unresolved appId must never be sent to the object-ID blueprint deletion endpoint");
+    }
+
+    [Fact]
+    public async Task DeleteAgentUserAsync_WhenGraphReturns403_LogsManualRemovalGuidanceAndReturnsFalse()
+    {
+        const string userId = "66666666-6666-6666-6666-666666666666";
+        var (service, handler) = CreateServiceWithFakeHandler();
+        using (handler)
+        {
+            handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"error":{"code":"Authorization_RequestDenied"}}""")
+            });
+
+            var result = await service.DeleteAgentUserAsync("tenant-id", userId);
+
+            result.Should().BeFalse(
+                because: "a 403 from /beta/users/microsoft.graph.agentUser/{id} must report failure so the caller preserves AgenticUserId");
+            _mockLogger.Received().Log(
+                LogLevel.Warning,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(o => o.ToString()!.Contains(AuthenticationConstants.AgentIdUserReadWriteAllScope) &&
+                                    o.ToString()!.Contains(userId)),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>());
         }
     }
 
@@ -892,11 +993,43 @@ public class AgentBlueprintServiceTests
                 Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
                 .Returns(Task.FromException<string?>(new HttpRequestException("Connection timeout")));
 
-            // Act
-            var result = await service.DeleteAgentUserAsync("tenant-id", "user-obj-1");
+            // Act - agentUserId must be a valid GUID.
+            var result = await service.DeleteAgentUserAsync("tenant-id", "77777777-7777-7777-7777-777777777777");
 
             // Assert
             result.Should().BeFalse();
+        }
+    }
+
+    [Theory]
+    [InlineData("../victim-app")]
+    [InlineData("not-a-guid")]
+    [InlineData("11111111-1111-1111-1111-111111111111?x=1")]
+    public async Task BlueprintDeletionMethods_RejectNonGuidIds_WithoutCallingGraph(string invalidId)
+    {
+        var (service, handler) = CreateServiceWithFakeHandler();
+        using (handler)
+        {
+            const string tenantId = "12345678-1234-1234-1234-123456789012";
+            const string validGuid = "11111111-1111-1111-1111-111111111111";
+
+            (await service.DeleteAgentBlueprintAsync(tenantId, invalidId)).Should().BeFalse(
+                because: "blueprintId must be validated as a GUID before Graph DELETE");
+            (await service.DeleteAgentIdentityAsync(tenantId, invalidId)).Should().BeFalse(
+                because: "applicationId must be validated as a GUID before Graph DELETE");
+            (await service.DeleteAgentUserAsync(tenantId, invalidId)).Should().BeFalse(
+                because: "agentUserId must be validated as a GUID before Graph DELETE");
+            (await service.RemoveInheritablePermissionsAsync(tenantId, invalidId, validGuid)).Should().BeFalse(
+                because: "blueprintId must be validated as a GUID before removing inheritable permissions");
+            (await service.RemoveInheritablePermissionsAsync(tenantId, validGuid, invalidId)).Should().BeFalse(
+                because: "resourceAppId must be validated as a GUID before removing inheritable permissions");
+
+            await service.Invoking(s => s.GetAgentInstancesForBlueprintAsync(tenantId, invalidId))
+                .Should().ThrowAsync<ArgumentException>(
+                    because: "blueprintId must be validated as a GUID before OData filtering");
+
+            handler.SentRequests.Should().BeEmpty(
+                because: "invalid IDs must fail before any Graph HTTP request is sent");
         }
     }
 

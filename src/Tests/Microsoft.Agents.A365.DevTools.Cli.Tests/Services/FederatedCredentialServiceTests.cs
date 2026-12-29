@@ -526,4 +526,189 @@ public class FederatedCredentialServiceTests
         result[1].Name.Should().Be("ValidCredential2");
         result[1].Subject.Should().Be("different-principal");
     }
+
+    [Theory]
+    [InlineData("../bad-blueprint", "11111111-1111-1111-1111-111111111111")]
+    [InlineData("87654321-4321-4321-4321-210987654321", "../bad-credential")]
+    public async Task DeleteFederatedCredentialAsync_WithNonGuidIds_ReturnsFalseWithoutCallingGraph(
+        string blueprintId, string credentialId)
+    {
+        var result = await _service.DeleteFederatedCredentialAsync(TestTenantId, blueprintId, credentialId);
+
+        result.Should().BeFalse(
+            because: "blueprint and credential IDs must be validated as GUIDs before Graph DELETE");
+    }
+
+    [Fact]
+    public async Task DeleteAllFederatedCredentialsAsync_WhenEnumeratedViaBlueprintRoute_DeletesViaBlueprintRoute()
+    {
+        const string credGuid = "aaaaaaaa-1111-2222-3333-444444444444";
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns("test-token");
+
+        // 1. Standard GET returns empty
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("""{"value":[]}""") });
+        // 2. Blueprint fallback GET returns the credential
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent($$"""{"value":[{"id":"{{credGuid}}","name":"fic1","issuer":"{{TestIssuer}}","subject":"{{TestMsiPrincipalId}}"}]}""")
+        });
+        // 3. DELETE on blueprint route succeeds with 204
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NoContent));
+
+        var graph = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            Substitute.For<IAuthenticationService>(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+        var svc = new FederatedCredentialService(_logger, graph);
+
+        var ok = await svc.DeleteAllFederatedCredentialsAsync(TestTenantId, TestBlueprintObjectId);
+
+        ok.Should().BeTrue();
+        sentRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Delete &&
+            r.RequestUri!.AbsolutePath == $"/beta/applications/microsoft.graph.agentIdentityBlueprint/{TestBlueprintObjectId}/federatedIdentityCredentials/{credGuid}",
+            because: "credentials enumerated on the blueprint route must be deleted on the blueprint route rather than short-circuiting on a 404 from /beta/applications/{id}");
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.Forbidden)]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.NotFound)]
+    [InlineData(System.Net.HttpStatusCode.ServiceUnavailable, System.Net.HttpStatusCode.ServiceUnavailable)]
+    public async Task DeleteAllFederatedCredentialsAsync_WhenEnumerationFailsWith403Or5xx_ReturnsFalse(
+        System.Net.HttpStatusCode standardStatus,
+        System.Net.HttpStatusCode fallbackStatus)
+    {
+        using var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(standardStatus) { Content = new StringContent("""{"error":{"code":"Failure"}}""") });
+        handler.QueueResponse(new HttpResponseMessage(fallbackStatus) { Content = new StringContent("""{"error":{"code":"Failure"}}""") });
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns("test-token");
+
+        var graph = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            Substitute.For<IAuthenticationService>(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null),
+            retryHelper: new Cli.Services.Helpers.RetryHelper(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, maxRetries: 1, baseDelaySeconds: 0));
+        var svc = new FederatedCredentialService(_logger, graph);
+
+        var ok = await svc.DeleteAllFederatedCredentialsAsync(TestTenantId, TestBlueprintObjectId);
+
+        ok.Should().BeFalse(
+            because: "failed FIC enumeration (403/5xx) must return false instead of being treated as an empty list");
+    }
+
+    [Fact]
+    public async Task DeleteFederatedCredentialAsync_WhenPrimaryReturns403_DoesNotFallBackToAlternateRouteAndReturnsFalse()
+    {
+        const string credGuid = "aaaaaaaa-1111-2222-3333-444444444444";
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"Authorization_RequestDenied"}}""") });
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns("test-token");
+
+        var graph = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            Substitute.For<IAuthenticationService>(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+        var svc = new FederatedCredentialService(_logger, graph);
+
+        var ok = await svc.DeleteFederatedCredentialAsync(TestTenantId, TestBlueprintObjectId, credGuid);
+
+        ok.Should().BeFalse(
+            because: "an HTTP 403 on the primary delete route must fail cleanly and must never be turned into true by a 404 on the alternate route");
+        sentRequests.Should().HaveCount(1,
+            because: "fallback to the alternate route is only valid on 404/400 route-mismatch responses");
+    }
+
+    [Fact]
+    public async Task DeleteFederatedCredentialAsync_WhenPrimaryReturns404_FallsBackToAlternateRouteAndSucceeds()
+    {
+        const string credGuid = "aaaaaaaa-1111-2222-3333-444444444444";
+        var sentRequests = new List<HttpRequestMessage>();
+        using var handler = new CapturingHttpMessageHandler(r => sentRequests.Add(r));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NoContent));
+
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns("test-token");
+
+        var graph = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            Substitute.For<IAuthenticationService>(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+        var svc = new FederatedCredentialService(_logger, graph);
+
+        var ok = await svc.DeleteFederatedCredentialAsync(TestTenantId, TestBlueprintObjectId, credGuid);
+
+        ok.Should().BeTrue();
+        sentRequests.Should().HaveCount(2,
+            because: "HTTP 404 on the primary route must fall back to the alternate route to delete the credential");
+    }
+
+    [Fact]
+    public async Task DeleteFederatedCredentialAsync_WhenPrimaryRouteReturns404_FallsThroughToAlternateRoute()
+    {
+        const string credGuid = "bbbbbbbb-1111-2222-3333-444444444444";
+        var deletePaths = new List<string>();
+        using var handler = new CapturingHttpMessageHandler(r =>
+        {
+            if (r.Method == HttpMethod.Delete)
+                deletePaths.Add(r.RequestUri!.AbsolutePath);
+        });
+        var tokenProvider = Substitute.For<IMicrosoftGraphTokenProvider>();
+        tokenProvider.GetMgGraphAccessTokenAsync(
+                Arg.Any<string>(), Arg.Any<IEnumerable<string>>(), Arg.Any<bool>(),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<string?>())
+            .Returns("test-token");
+
+        // Primary route 404s; alternate route returns 204.
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.NoContent));
+
+        var graph = new GraphApiService(
+            Substitute.For<ILogger<GraphApiService>>(),
+            Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>()),
+            Substitute.For<IAuthenticationService>(),
+            handler,
+            tokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+        var svc = new FederatedCredentialService(_logger, graph);
+
+        var ok = await svc.DeleteFederatedCredentialAsync(TestTenantId, TestBlueprintObjectId, credGuid);
+
+        ok.Should().BeTrue();
+        deletePaths.Should().HaveCount(2,
+            because: "a 404 on the first FIC route must fall through to the alternate route instead of treating 404 as deletion success");
+    }
 }

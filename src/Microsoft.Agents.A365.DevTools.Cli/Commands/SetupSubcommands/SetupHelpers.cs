@@ -537,10 +537,19 @@ internal static class SetupHelpers
         {
             logger.LogInformation("Resolving client app by display name \"{Name}\"...",
                 AuthenticationConstants.WellKnownClientAppDisplayName);
-            clientAppId = await graphApiService.FindApplicationByDisplayNameAsync(
-                tenantId,
-                AuthenticationConstants.WellKnownClientAppDisplayName,
-                ct);
+            try
+            {
+                clientAppId = await graphApiService.FindApplicationByDisplayNameAsync(
+                    tenantId,
+                    AuthenticationConstants.WellKnownClientAppDisplayName,
+                    ct);
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Duplicate custom apps share the well-known name; log conflicts and fall through to manual entry.
+                logger.LogWarning("{Message} Falling back to manual client app ID entry.", ex.Message);
+                clientAppId = null;
+            }
         }
 
         if (string.IsNullOrWhiteSpace(clientAppId))

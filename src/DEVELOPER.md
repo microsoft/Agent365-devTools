@@ -341,6 +341,9 @@ The cleanup command follows a **default-to-complete** UX pattern:
 - Subcommands override for selective cleanup
 - Shared async method prevents code duplication
 - Double confirmation (y/N + type "DELETE") protects against accidents
+- `--agent-name` cleanup verifies Entra blueprint ownership and fails closed (exit code `1`, even with `--yes`) when the caller is not an owner or ownership cannot be verified; tenant administrators can pass `--skip-ownership-check` to override.
+- Set `A365_ISOLATED_AZ_SESSION=true` to run Azure CLI fallback operations in an ephemeral per-session `AZURE_CONFIG_DIR`.
+- Deleting legacy agent users (`agenticUserId`) requires delegated `AgentIdUser.ReadWrite.All` consent on the CLI client app registration; grant admin consent and retry cleanup if user deletion fails with HTTP 403.
 
 ---
 

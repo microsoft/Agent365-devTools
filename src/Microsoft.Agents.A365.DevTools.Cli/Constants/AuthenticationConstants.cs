@@ -238,6 +238,60 @@ public static class AuthenticationConstants
     public const string AgentRegistrationReadWriteAllScope = "AgentRegistration.ReadWrite.All";
 
     /// <summary>
+    /// Delegated scope required on the Agent 365 Tools resource to delete a blueprint's
+    /// Teams Graph / botManagement messaging endpoint registration.
+    /// </summary>
+    public const string AgentToolsAgentBlueprintDeleteScope = "AgentTools.AgentBluePrint.Delete";
+
+    /// <summary>
+    /// Minimal Graph scope set for agent registration create/read/delete calls (never .default).
+    /// </summary>
+    public static readonly string[] AgentRegistrationScopes =
+    [
+        AgentRegistrationReadWriteAllScope,
+    ];
+
+    /// <summary>
+    /// Minimal Agent 365 Tools scope set for botManagement blueprint endpoint deletion (never .default).
+    /// </summary>
+    public static readonly string[] BotManagementDeleteScopes =
+    [
+        AgentToolsAgentBlueprintDeleteScope,
+    ];
+
+    /// <summary>
+    /// Minimal Graph scope set for blueprint and blueprint child-resource deletion.
+    /// </summary>
+    public static readonly string[] BlueprintDeleteScopes =
+    [
+        AgentIdentityBlueprintReadWriteAllScope,
+    ];
+
+    /// <summary>
+    /// Minimal Graph scope set for agent identity service principal deletion.
+    /// </summary>
+    public static readonly string[] AgentIdentityDeleteScopes =
+    [
+        AgentIdentityDeleteRestoreAllScope,
+    ];
+
+    /// <summary>
+    /// Minimal Graph scope set for Agent Registry instance deletion.
+    /// </summary>
+    public static readonly string[] AgentInstanceDeleteScopes =
+    [
+        AgentInstanceReadWriteAllScope,
+    ];
+
+    /// <summary>
+    /// Minimal Graph scope set for agent user deletion (DELETE /beta/users/microsoft.graph.agentUser/{id}).
+    /// </summary>
+    public static readonly string[] AgentUserDeleteScopes =
+    [
+        AgentIdUserReadWriteAllScope,
+    ];
+
+    /// <summary>
     /// Delegated scope for reading and writing delegated permission grants
     /// (GET/POST /v1.0/oauth2PermissionGrants). Deliberately absent from
     /// <see cref="RequiredClientAppPermissions"/>: #409 removed it to keep the custom app

@@ -195,9 +195,17 @@ public class GlobalConfigDirectoryCleanupTests : IDisposable
         // were still active, it would accept the global file and pull its resource IDs
         // into the returned config. The post-fix code never consults the global file at
         // all; this assertion proves the regression cannot reappear silently.
+        // Requirement: cleanup-mode blueprint resolution calls FindApplicationByDisplayNameWithDetailsAsync
+        // directly so HTTP errors propagate and both appId and objectId are preserved.
         graphApiService.FindApplicationByDisplayNameAsync(
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult<string?>(poisonedBlueprintId));
+        graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                true,
+                new GraphApiService.ApplicationIdentityMatch(null, poisonedBlueprintId),
+                []));
 
         var resolver = new BootstrapConfigResolver(
             configService, executor, graphApiService, NullLoggerFactory.Instance);
@@ -273,15 +281,17 @@ public class GlobalConfigDirectoryCleanupTests : IDisposable
                 IsSuccess = true,
                 StatusCode = 200
             });
-        // The cleanup duplicate calls FindApplicationByDisplayNameAsync WITHOUT a
-        // CancellationToken argument (see CleanupCommand.cs ~line 1356-1357), so the
-        // 2-arg overload must be stubbed in addition to the 3-arg one for safety.
+        // Requirement: cleanup-mode blueprint resolution calls FindApplicationByDisplayNameWithDetailsAsync
+        // directly so HTTP lookup errors propagate rather than collapsing into an empty cleanup config.
         graphApiService.FindApplicationByDisplayNameAsync(
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult<string?>(poisonedBlueprintId));
-        graphApiService.FindApplicationByDisplayNameAsync(
-                Arg.Any<string>(), Arg.Any<string>())
-            .Returns(Task.FromResult<string?>(poisonedBlueprintId));
+        graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                true,
+                new GraphApiService.ApplicationIdentityMatch(null, poisonedBlueprintId),
+                []));
 
         var cleanupLogger = Substitute.For<ILogger<CleanupCommand>>();
 
@@ -311,5 +321,108 @@ public class GlobalConfigDirectoryCleanupTests : IDisposable
             because: "AgenticAppId must not leak in from outside CWD via the cleanup duplicate");
         result.AgentBlueprintServicePrincipalObjectId.Should().BeNull(
             because: "AgentBlueprintServicePrincipalObjectId must not leak in from outside CWD via the cleanup duplicate");
+    }
+
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_WhenLocalGeneratedConfigContainsNonGuidId_ReturnsNull()
+    {
+        var validBlueprintId = Guid.NewGuid().ToString("D");
+        var localGeneratedPath = Path.Combine(_localCwd, "a365.generated.config.json");
+        await File.WriteAllTextAsync(localGeneratedPath, $$"""
+        {
+          "agentBlueprintId": "{{validBlueprintId}}",
+          "agentRegistrationId": "../malicious-registration-id"
+        }
+        """);
+
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty }));
+
+        var graphApiService = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            executor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, StatusCode = 200 });
+        graphApiService.FindApplicationByDisplayNameAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(validBlueprintId));
+        graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                true,
+                new GraphApiService.ApplicationIdentityMatch(null, validBlueprintId),
+                []));
+
+        var resolver = new BootstrapConfigResolver(
+            configService, executor, graphApiService, NullLoggerFactory.Instance);
+
+        var result = await resolver.ResolveAsync(
+            agentName: "CleanupAgent",
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            new FileInfo(Path.Combine(_localCwd, "a365.config.json")),
+            isCleanupMode: true);
+
+        result.Should().BeNull(
+            because: "malformed resource IDs read from local generated configuration must be rejected before cleanup proceeds");
+    }
+
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_AcceptsOpaqueTenantPrefixedRegistrationIdAndBlueprintObjectIdFromLocalConfig()
+    {
+        var validBlueprintId = Guid.NewGuid().ToString("D");
+        var validBlueprintObjectId = Guid.NewGuid().ToString("D");
+        var opaqueRegId = $"T_{Guid.NewGuid():D}";
+        var localGeneratedPath = Path.Combine(_localCwd, "a365.generated.config.json");
+        await File.WriteAllTextAsync(localGeneratedPath, $$"""
+        {
+          "agentBlueprintId": "{{validBlueprintId}}",
+          "agentBlueprintObjectId": "{{validBlueprintObjectId}}",
+          "agentRegistrationId": "{{opaqueRegId}}"
+        }
+        """);
+
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(Substitute.For<ILogger<CommandExecutor>>());
+        executor.ExecuteAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty }));
+
+        var graphApiService = Substitute.ForPartsOf<GraphApiService>(
+            Substitute.For<ILogger<GraphApiService>>(),
+            executor,
+            (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+        graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.ServicePrincipalLookupResult { IsSuccess = true, StatusCode = 200 });
+        graphApiService.FindApplicationByDisplayNameAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<string?>(validBlueprintId));
+        graphApiService.FindApplicationByDisplayNameWithDetailsAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new GraphApiService.UniqueApplicationLookupResult(
+                true,
+                new GraphApiService.ApplicationIdentityMatch(null, validBlueprintId),
+                []));
+
+        var resolver = new BootstrapConfigResolver(
+            configService, executor, graphApiService, NullLoggerFactory.Instance);
+
+        var result = await resolver.ResolveAsync(
+            agentName: "CleanupAgent",
+            tenantIdFlag: "12345678-1234-1234-1234-123456789012",
+            new FileInfo(Path.Combine(_localCwd, "a365.config.json")),
+            isCleanupMode: true);
+
+        result.Should().NotBeNull(
+            because: "opaque tenant-prefixed T_<guid> registration IDs are valid service-assigned IDs");
+        result!.AgentRegistrationId.Should().Be(opaqueRegId,
+            because: "opaque registration IDs must be preserved verbatim");
+        result.AgentBlueprintObjectId.Should().Be(validBlueprintObjectId,
+            because: "directory object ID must be preserved separately from appId for blueprint and FIC deletion");
     }
 }

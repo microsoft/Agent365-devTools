@@ -1049,7 +1049,7 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
     // -------------------------------------------------------------------------
 
     private static (SetupContext ctx, GraphApiService graph, AgentBlueprintService blueprintService)
-        BuildS2SGrantTestContext()
+        BuildS2SGrantTestContext(string tenantId = "tenant-id")
     {
         var graph = Substitute.ForPartsOf<GraphApiService>();
 
@@ -1061,7 +1061,7 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
         var config = new Agent365Config
         {
             AiTeammate = false,
-            TenantId = "tenant-id",
+            TenantId = tenantId,
             AgentIdentityDisplayName = "Test Agent",
             ClientAppId = "client-app-id",
             AgenticAppId = "agentic-app-id",
@@ -1186,7 +1186,9 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
     [Fact]
     public async Task GrantOrInstructAgentIdentityAppPermissions_GraphAndAzRestBothFail_PrintsPowerShell_AddsWarning()
     {
-        var (ctx, _, blueprintService) = BuildS2SGrantTestContext();
+        // S2S fallback validates tenantId as a GUID and verifies active az tenant + JWT claims.
+        const string validTenantId = "00000000-0000-0000-0000-000000000099";
+        var (ctx, _, blueprintService) = BuildS2SGrantTestContext(validTenantId);
 
         const string agentSpId = "11111111-1111-1111-1111-111111111111";
         const string resourceAppId = "22222222-2222-2222-2222-222222222222";
@@ -1202,26 +1204,36 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
             Arg.Any<IEnumerable<string>>(), Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new Cli.Models.AppRoleGrantResult(AllSucceeded: false, AllAlreadyAssigned: false)));
 
-        // Stub each az rest call explicitly so the test does not depend on BuildMockExecutor's default.
-        //   1. GET appRoleAssignments on the agent identity SP -> none existing.
+        // Stub pre-flight az account tenant + JWT validation and in-process Graph HTTP responses.
         ctx.Executor.ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("appRoleAssignments") && a.Contains("--method GET")),
+            "az", Arg.Is<string>(a => a.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = "{\"value\":[]}", StandardError = string.Empty }));
-        //   2. Resource-SP lookup returns an empty value array -> "resource SP not found" -> fallback fails.
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = $"{{\"tenantId\":\"{validTenantId}\"}}", StandardError = string.Empty }));
         ctx.Executor.ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("$filter=appId eq")),
+            "az", Arg.Is<string>(a => a.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = "{\"value\":[]}", StandardError = string.Empty }));
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers.TestJwtHelper.CreateValidGraphJwt(validTenantId), StandardError = string.Empty }));
 
-        await NonDwBlueprintSetupOrchestrator.GrantOrInstructAgentIdentityAppPermissionsAsync(ctx, specs);
+        var fallbackRequests = new List<HttpRequestMessage>();
+        using var handler = new Microsoft.Agents.A365.DevTools.Cli.Tests.Services.CapturingHttpMessageHandler(r => fallbackRequests.Add(r));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"value\":[]}") });
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"value\":[]}") });
 
-        // Prove the az rest fallback was actually attempted before falling through to PowerShell.
-        await ctx.Executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("$filter=appId eq")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        Microsoft.Agents.A365.DevTools.Cli.Services.Helpers.AzCliFallbackSession.HttpMessageHandlerOverrideForTests = handler;
+        try
+        {
+            await NonDwBlueprintSetupOrchestrator.GrantOrInstructAgentIdentityAppPermissionsAsync(ctx, specs);
+        }
+        finally
+        {
+            Microsoft.Agents.A365.DevTools.Cli.Services.Helpers.AzCliFallbackSession.HttpMessageHandlerOverrideForTests = null;
+        }
+
+        // Prove the fallback executed its in-process resource-SP lookup before falling through to PowerShell.
+        fallbackRequests.Should().Contain(r => r.RequestUri!.Query.Contains("appId", StringComparison.OrdinalIgnoreCase),
+            because: "fallback Graph lookup must execute in-process with the validated Bearer token");
         ctx.Results.AgentIdentityS2SOutcome.Should().Be(Cli.Models.GrantOutcome.Failed,
-            because: "when both the Graph grant and the az rest fallback fail, AgentIdentityS2SOutcome must be Failed");
+            because: "when both the Graph grant and the fallback fail, AgentIdentityS2SOutcome must be Failed");
         ctx.Results.PendingAgentIdentityAppRoleSpecs.Should().ContainSingle(s => s.ResourceAppId == resourceAppId,
             because: "the summary's hand-off must list exactly the app role that failed");
         ctx.Results.HasWarnings.Should().BeTrue(
@@ -1237,10 +1249,10 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
     [Fact]
     public async Task GrantOrInstructAgentIdentityAppPermissions_GraphFailsAzRestSucceeds_SetsGranted_NoWarning()
     {
-        var (ctx, _, blueprintService) = BuildS2SGrantTestContext();
+        // S2S fallback validates tenantId as a GUID, verifies active az tenant + JWT, and sends Graph HTTP in-process.
+        const string validTenantId = "00000000-0000-0000-0000-000000000099";
+        var (ctx, _, blueprintService) = BuildS2SGrantTestContext(validTenantId);
 
-        // AzRestS2SRunner validates both the agent identity SP id and the resource app id as
-        // GUIDs before issuing any az call, so the fallback path requires real GUIDs here.
         const string agentSpId = "11111111-1111-1111-1111-111111111111";
         const string resourceAppId = "22222222-2222-2222-2222-222222222222";
         ctx.Config.AgenticAppId = agentSpId;
@@ -1255,42 +1267,47 @@ public class NonDwBlueprintSetupOrchestratorExecuteTests
             Arg.Any<IEnumerable<string>>(), Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new Cli.Models.AppRoleGrantResult(AllSucceeded: false, AllAlreadyAssigned: false)));
 
-        // Stub each az rest call explicitly so the test does not depend on BuildMockExecutor's default:
-        //   1. GET appRoleAssignments on the agent identity SP -> no existing assignments.
+        var validJwt = Microsoft.Agents.A365.DevTools.Cli.Tests.TestHelpers.TestJwtHelper.CreateValidGraphJwt(validTenantId);
         ctx.Executor.ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("appRoleAssignments") && a.Contains("--method GET")),
+            "az", Arg.Is<string>(a => a.StartsWith("account show", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = "{\"value\":[]}", StandardError = string.Empty }));
-        //   2. Resource-SP lookup -> SP id plus the role-value -> role-id map.
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = $"{{\"tenantId\":\"{validTenantId}\"}}", StandardError = string.Empty }));
         ctx.Executor.ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("$filter=appId eq")),
+            "az", Arg.Is<string>(a => a.Contains("account get-access-token", StringComparison.OrdinalIgnoreCase)),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult
-            {
-                ExitCode = 0,
-                StandardOutput =
-                    "{\"value\":[{\"id\":\"33333333-3333-3333-3333-333333333333\"," +
-                    "\"appRoles\":[{\"value\":\"TestRole.ReadWrite\",\"id\":\"44444444-4444-4444-4444-444444444444\"}]}]}",
-                StandardError = string.Empty
-            }));
-        //   3. POST of the new appRoleAssignment -> success.
-        ctx.Executor.ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = string.Empty, StandardError = string.Empty }));
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 0, StandardOutput = validJwt, StandardError = string.Empty }));
 
-        await NonDwBlueprintSetupOrchestrator.GrantOrInstructAgentIdentityAppPermissionsAsync(ctx, specs);
+        var fallbackRequests = new List<HttpRequestMessage>();
+        using var handler = new Microsoft.Agents.A365.DevTools.Cli.Tests.Services.CapturingHttpMessageHandler(r => fallbackRequests.Add(r));
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"value\":[]}") });
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "{\"value\":[{\"id\":\"33333333-3333-3333-3333-333333333333\"," +
+                "\"appRoles\":[{\"value\":\"TestRole.ReadWrite\",\"id\":\"44444444-4444-4444-4444-444444444444\"}]}]}")
+        });
+        handler.QueueResponse(new HttpResponseMessage(System.Net.HttpStatusCode.Created));
 
-        // The outcome is Granted because the az rest fallback actually POSTed the assignment.
-        await ctx.Executor.Received(1).ExecuteAsync(
-            "az", Arg.Is<string>(a => a.Contains("--method POST")),
-            Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        Microsoft.Agents.A365.DevTools.Cli.Services.Helpers.AzCliFallbackSession.HttpMessageHandlerOverrideForTests = handler;
+        try
+        {
+            await NonDwBlueprintSetupOrchestrator.GrantOrInstructAgentIdentityAppPermissionsAsync(ctx, specs);
+        }
+        finally
+        {
+            Microsoft.Agents.A365.DevTools.Cli.Services.Helpers.AzCliFallbackSession.HttpMessageHandlerOverrideForTests = null;
+        }
+
+        fallbackRequests.Should().ContainSingle(r =>
+            r.Method == HttpMethod.Post &&
+            r.Headers.Authorization!.Parameter == validJwt,
+            because: "fallback POST must execute in-process with the exact validated Bearer token");
         ctx.Results.AgentIdentityS2SOutcome.Should().Be(Cli.Models.GrantOutcome.Granted,
-            because: "when the az rest fallback assigns the app role, the agent identity S2S grant succeeded");
+            because: "when the fallback assigns the app role, the agent identity S2S grant succeeded");
         ctx.Results.PendingAgentIdentityAppRoleSpecs.Should().BeEmpty(
             because: "a completed fallback leaves no app role for the summary's hand-off");
         ctx.Results.HasWarnings.Should().BeFalse(
-            because: "a successful az rest fallback must not surface a PowerShell hand-off warning");
+            because: "a successful fallback must not surface a PowerShell hand-off warning");
     }
 
     // -------------------------------------------------------------------------
