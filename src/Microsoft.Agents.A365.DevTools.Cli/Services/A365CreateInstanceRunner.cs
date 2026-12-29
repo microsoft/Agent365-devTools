@@ -330,9 +330,13 @@ public sealed class A365CreateInstanceRunner
             // entries from resourceConsents in the generated config.
             if (!string.IsNullOrWhiteSpace(agenticAppId))
             {
-                // Look up the agent identity service principal
-                var agenticSpObjectId = await _graphService.LookupServicePrincipalByAppIdAsync(
-                    tenantId, agenticAppId, cancellationToken);
+                // Look up the agent identity service principal (steady-state post-creation grant).
+                string? agenticSpObjectId;
+                using (_graphService.BeginSteadyStateLookupScope())
+                {
+                    agenticSpObjectId = await _graphService.LookupServicePrincipalByAppIdAsync(
+                        tenantId, agenticAppId, cancellationToken);
+                }
 
                 if (string.IsNullOrWhiteSpace(agenticSpObjectId))
                 {

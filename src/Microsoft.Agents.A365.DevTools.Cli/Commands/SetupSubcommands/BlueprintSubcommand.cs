@@ -459,7 +459,7 @@ internal static class BlueprintSubcommand
             }
 
             // Normal blueprint creation (with optional endpoint skipping)
-            await CreateBlueprintImplementationAsync(
+            var blueprintResult = await CreateBlueprintImplementationAsync(
                 setupConfig,
                 config,
                 executor,
@@ -480,6 +480,11 @@ internal static class BlueprintSubcommand
                 isM365: isM365,
                 options: new BlueprintCreationOptions(SignInAudience: blueprintAudienceFlag)
                 );
+
+            if (!blueprintResult.BlueprintCreated)
+            {
+                context.ExitCode = 1;
+            }
 
         });
 
@@ -584,12 +589,23 @@ internal static class BlueprintSubcommand
 
         using var blueprintOuterScope = logger.Indent();
 
-        // Create required services.
+        // Create required services sharing the DI auth throttle so delegated consent cannot bypass rate limits.
         // Pass the caller's logger so consent messages appear in the correct indent scope.
-        var cleanLoggerFactory = LoggerFactoryHelper.CreateCleanLoggerFactory();
+        using var cleanLoggerFactory = LoggerFactoryHelper.CreateCleanLoggerFactory();
+        var delegatedAuthService = new AuthenticationService(
+            cleanLoggerFactory.CreateLogger<AuthenticationService>(),
+            graphApiService.AuthThrottle);
         var delegatedGraphService = new GraphApiService(
-            cleanLoggerFactory.CreateLogger<GraphApiService>(), executor,
-            new AuthenticationService(cleanLoggerFactory.CreateLogger<AuthenticationService>()));
+            cleanLoggerFactory.CreateLogger<GraphApiService>(),
+            executor,
+            delegatedAuthService,
+            handler: null,
+            tokenProvider: null,
+            loginHintResolver: null,
+            graphBaseUrl: null,
+            retryHelper: null,
+            agentRegistryRetryDelay: null,
+            authThrottle: graphApiService.AuthThrottle);
         delegatedGraphService.ConfigureCloudEndpoints(setupConfig);
         var delegatedConsentService = new DelegatedConsentService(
             logger, delegatedGraphService);
@@ -704,7 +720,7 @@ internal static class BlueprintSubcommand
         if (blueprintAlreadyExisted && !string.IsNullOrWhiteSpace(setupConfig.AgentBlueprintClientSecret))
         {
             logger.LogInformation("Validating existing client secret...");
-            var isValid = await ValidateClientSecretAsync(
+            var validationResult = await ValidateClientSecretAsync(
                 blueprintAppId!,
                 setupConfig.AgentBlueprintClientSecret,
                 setupConfig.AgentBlueprintClientSecretProtected,
@@ -713,9 +729,16 @@ internal static class BlueprintSubcommand
                 logger,
                 cancellationToken);
 
-            if (isValid)
+            if (validationResult == ClientSecretValidationResult.Valid)
             {
                 logger.LogInformation("Client secret is valid, skipping creation");
+                clientSecretManualActionRequired = false;
+            }
+            else if (validationResult == ClientSecretValidationResult.Inconclusive)
+            {
+                logger.LogWarning(
+                    "Could not validate existing client secret due to throttling, timeout, or a transient error. " +
+                    "Preserving existing secret without rotating it.");
                 clientSecretManualActionRequired = false;
             }
             else
@@ -919,6 +942,10 @@ internal static class BlueprintSubcommand
 
             logger.LogWarning("Consent failed after retries");
             return false;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1226,7 +1253,8 @@ internal static class BlueprintSubcommand
             logger.LogInformation("Creating blueprint application...");
             using var blueprintAppScope = logger.Indent();
 
-            using GraphServiceClient graphClient = await GetAuthenticatedGraphClientAsync(logger, setupConfig, tenantId, ct);
+            using GraphServiceClient graphClient = await GetAuthenticatedGraphClientAsync(
+                logger, setupConfig, tenantId, graphApiService.AuthThrottle, ct);
 
             // Get current user for sponsors field (mimics PowerShell script behavior)
             string? sponsorUserId = null;
@@ -1264,7 +1292,8 @@ internal static class BlueprintSubcommand
                 scope: AuthenticationConstants.AgentIdentityBlueprintPrincipalCreateScope,
                 loginHint: blueprintLoginHint,
                 graphBaseUrl: graphApiService.GraphBaseUrl,
-                authorityHost: graphApiService.AuthorityHost);
+                authorityHost: graphApiService.AuthorityHost,
+                authThrottle: graphApiService.AuthThrottle);
             if (string.IsNullOrEmpty(graphToken))
             {
                 logger.LogError("Failed to extract access token from Graph client");
@@ -1582,6 +1611,10 @@ internal static class BlueprintSubcommand
                 options,
                 ownerSetAtCreation: !string.IsNullOrEmpty(sponsorUserId),
                 confirmationProvider: confirmationProvider);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1961,7 +1994,7 @@ internal static class BlueprintSubcommand
                     "Entra portal > App registrations > Expose an API.",
                     ConfigConstants.BlueprintOboScope);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             logger.LogWarning("OBO scope reconciliation failed (non-fatal): {Message}", ex.Message);
         }
@@ -2075,6 +2108,10 @@ internal static class BlueprintSubcommand
         {
             throw; // Ctrl+C must abort, not be swallowed.
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             // Non-fatal: a consent/permissions failure must not abort blueprint creation. AllSubcommand
@@ -2103,7 +2140,8 @@ internal static class BlueprintSubcommand
     private static async Task<string?> AcquireMsalGraphTokenAsync(
         string tenantId, string clientAppId, ILogger logger, CancellationToken ct = default,
         string? scope = null, string? loginHint = null, string[]? additionalScopes = null,
-        string? graphBaseUrl = null, string? authorityHost = null)
+        string? graphBaseUrl = null, string? authorityHost = null,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         // Guard: MSAL will fail (and block for ~30s on WAM) with empty credentials.
         if (string.IsNullOrWhiteSpace(clientAppId) || string.IsNullOrWhiteSpace(tenantId))
@@ -2122,7 +2160,8 @@ internal static class BlueprintSubcommand
                 redirectUri: null,  // Let MsalBrowserCredential use WAM on Windows
                 logger,
                 authority: $"{resolvedAuthorityHost}/{tenantId}",
-                loginHint: loginHint);
+                loginHint: loginHint,
+                authThrottle: authThrottle);
 
             var primaryScope = string.IsNullOrWhiteSpace(scope)
                 ? $"{resolvedGraphBaseUrl}/.default"
@@ -2140,7 +2179,7 @@ internal static class BlueprintSubcommand
 
             return token.Token;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             logger.LogError(ex, "Failed to acquire MSAL Graph access token");
             return null;
@@ -2173,7 +2212,12 @@ internal static class BlueprintSubcommand
     /// Creates and authenticates a GraphServiceClient using InteractiveGraphAuthService.
     /// This common method consolidates the authentication logic used across multiple methods.
     /// </summary>
-    private async static Task<GraphServiceClient> GetAuthenticatedGraphClientAsync(ILogger logger, Models.Agent365Config setupConfig, string tenantId, CancellationToken ct)
+    private async static Task<GraphServiceClient> GetAuthenticatedGraphClientAsync(
+        ILogger logger,
+        Models.Agent365Config setupConfig,
+        string tenantId,
+        IAuthThrottleAndMonitorService? authThrottle,
+        CancellationToken ct)
     {
         logger.LogInformation("Sign in to Microsoft Graph to continue...");
 
@@ -2183,12 +2227,17 @@ internal static class BlueprintSubcommand
             logger,
             setupConfig.ClientAppId,
             graphBaseUrl: ConfigConstants.GetGraphBaseUrl(setupConfig.Environment, setupConfig.GraphBaseUrl),
-            authorityHost: ConfigConstants.GetAuthorityHost(setupConfig.Environment, setupConfig.AuthorityHost));
+            authorityHost: ConfigConstants.GetAuthorityHost(setupConfig.Environment, setupConfig.AuthorityHost),
+            authThrottle: authThrottle);
 
         try
         {
             var graphClient = await interactiveAuth.GetAuthenticatedGraphClientAsync(tenantId, ct);
             return graphClient;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2249,7 +2298,8 @@ internal static class BlueprintSubcommand
                 scope: AuthenticationConstants.AgentIdentityBlueprintReadWriteAllScope,
                 loginHint: loginHint,
                 graphBaseUrl: graphService.GraphBaseUrl,
-                authorityHost: graphService.AuthorityHost);
+                authorityHost: graphService.AuthorityHost,
+                authThrottle: graphService.AuthThrottle);
 
             if (string.IsNullOrWhiteSpace(graphToken))
             {
@@ -2346,6 +2396,10 @@ internal static class BlueprintSubcommand
 
             return true;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Failed to create blueprint client secret (detail)");
@@ -2368,19 +2422,27 @@ internal static class BlueprintSubcommand
         }
     }
 
+    internal enum ClientSecretValidationResult
+    {
+        Valid,
+        Invalid,
+        Inconclusive
+    }
+
     /// <summary>
-    /// Validates an existing client secret by attempting to authenticate with Microsoft Graph.
-    /// Returns true if the secret is valid and can successfully acquire a token.
-    /// Performs automatic retry for transient network errors.
+    /// Validates an existing client secret by attempting a client-credentials token request.
+    /// Returns <see cref="ClientSecretValidationResult.Invalid"/> only when Entra explicitly rejects the credential
+    /// so throttling, timeouts, or transient outages never overwrite a valid secret.
     /// </summary>
-    private static async Task<bool> ValidateClientSecretAsync(
+    internal static async Task<ClientSecretValidationResult> ValidateClientSecretAsync(
         string clientId,
         string clientSecret,
         bool isProtected,
         string tenantId,
         GraphApiService graphService,
         ILogger logger,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        HttpMessageHandler? handler = null)
     {
         // Decrypt the secret if it's protected (do this once outside the loop)
         var plaintextSecret = SecretProtectionHelper.UnprotectSecret(
@@ -2388,9 +2450,11 @@ internal static class BlueprintSubcommand
             isProtected,
             logger);
 
-        // Create HttpClient once outside the retry loop to avoid socket exhaustion
-        using var httpClient = new HttpClient();
-        httpClient.Timeout = TimeSpan.FromSeconds(ClientSecretValidationTimeoutSeconds);
+        // Enforce per-attempt timeout in RateLimitingHttpHandler so Retry-After waits never exhaust HttpClient.Timeout.
+        using var httpClient = HttpClientFactory.CreateAuthenticatedClient(
+            authToken: null,
+            handler: handler,
+            requestTimeout: TimeSpan.FromSeconds(ClientSecretValidationTimeoutSeconds));
 
         var tokenUrl = ConfigConstants.BuildTokenEndpointUrl(graphService.AuthorityHost, tenantId);
 
@@ -2411,15 +2475,20 @@ internal static class BlueprintSubcommand
                 if (response.IsSuccessStatusCode)
                 {
                     logger.LogDebug("Client secret validation successful");
-                    return true;
+                    return ClientSecretValidationResult.Valid;
                 }
 
                 var errorContent = await response.Content.ReadAsStringAsync(ct);
 
-                // Check if this is a transient error that should be retried
-                bool isTransient = response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable ||
-                                  response.StatusCode == System.Net.HttpStatusCode.GatewayTimeout ||
-                                  response.StatusCode == System.Net.HttpStatusCode.TooManyRequests;
+                if (IsDefinitiveInvalidClientCredentialResponse(response.StatusCode, errorContent))
+                {
+                    logger.LogDebug("Client secret validation rejected credential: {StatusCode} - {Error}",
+                        response.StatusCode, errorContent);
+                    return ClientSecretValidationResult.Invalid;
+                }
+
+                // 429 and 503 are already retried with Retry-After by RateLimitingHttpHandler; only retry 504 here.
+                bool isTransient = response.StatusCode == System.Net.HttpStatusCode.GatewayTimeout;
 
                 if (isTransient && attempt < ClientSecretValidationMaxRetries)
                 {
@@ -2429,11 +2498,13 @@ internal static class BlueprintSubcommand
                     continue;
                 }
 
-                // Non-transient error or final retry - log and return false
-                logger.LogDebug("Client secret validation failed: {StatusCode} - {Error}",
+                logger.LogDebug("Client secret validation was inconclusive: {StatusCode} - {Error}",
                     response.StatusCode, errorContent);
-
-                return false;
+                return ClientSecretValidationResult.Inconclusive;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (HttpRequestException ex) when (attempt < ClientSecretValidationMaxRetries)
             {
@@ -2450,13 +2521,57 @@ internal static class BlueprintSubcommand
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Unexpected exception during client secret validation: {Message}", ex.Message);
-                return false;
+                logger.LogWarning(ex, "Inconclusive exception during client secret validation: {Message}", ex.Message);
+                return ClientSecretValidationResult.Inconclusive;
             }
         }
 
-        // All retries exhausted
-        logger.LogWarning("Client secret validation failed after {MaxRetries} attempts", ClientSecretValidationMaxRetries);
+        // All retries exhausted without a definitive invalid_client rejection from Entra.
+        logger.LogWarning("Client secret validation was inconclusive after {MaxRetries} attempts", ClientSecretValidationMaxRetries);
+        return ClientSecretValidationResult.Inconclusive;
+    }
+
+    internal static bool IsDefinitiveInvalidClientCredentialResponse(
+        System.Net.HttpStatusCode statusCode,
+        string? errorContent)
+    {
+        if (statusCode is not (System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized))
+            return false;
+
+        if (string.IsNullOrWhiteSpace(errorContent))
+            return false;
+
+        // Only explicit invalid/expired-secret Entra codes justify secret rotation;
+        // generic invalid_client responses (such as AADSTS700025 public-client errors) are inconclusive.
+        if (errorContent.Contains("AADSTS7000215", StringComparison.OrdinalIgnoreCase)
+            || errorContent.Contains("AADSTS7000222", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(errorContent);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error_codes", out var errorCodesProp)
+                && errorCodesProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var code in errorCodesProp.EnumerateArray())
+                {
+                    if (code.ValueKind == JsonValueKind.Number
+                        && code.TryGetInt32(out var numericCode)
+                        && numericCode is 7000215 or 7000222)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Non-JSON error body from a proxy/gateway is not a definitive Entra credential rejection.
+        }
+
         return false;
     }
 

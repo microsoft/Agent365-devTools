@@ -235,6 +235,11 @@ internal static class GetTokenSubcommand
                 // Let the top-level exception handler set the exit code.
                 throw;
             }
+            catch (Exceptions.RateLimitExceededException ex)
+            {
+                Exceptions.ExceptionHandler.HandleAgent365Exception(ex, logger);
+                context.ExitCode = ex.ExitCode;
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to retrieve bearer token: {Message}", ex.Message);
@@ -316,6 +321,10 @@ internal static class GetTokenSubcommand
                 ExpiresOn = DateTime.UtcNow.AddHours(1), // Estimate
                 CacheFilePath = tokenCachePath
             };
+        }
+        catch (Exceptions.RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -404,22 +413,55 @@ internal static class GetTokenSubcommand
         var serverNamesByAudience = await ManifestHelper.GetServerNamesByAudienceAsync(manifestPath, resolvedAtgAppId: tokenAtgAppId);
 
         var tokenResults = new List<McpServerTokenResult>();
-        foreach (var kvp in scopesByAudience)
+        // Reset the device-code session at most once per batch when --force-refresh is set across multiple audiences.
+        using var deviceCodeBatch = authService.BeginDeviceCodeBatchScope();
+        try
         {
-            var audience = kvp.Key;
-            var scopes = kvp.Value;
-            logger.LogInformation("Resource App ID: {AppId}", audience);
-            logger.LogInformation("Requesting scopes: {Scopes}", string.Join(", ", scopes));
-            logger.LogInformation("");
+            foreach (var kvp in scopesByAudience)
+            {
+                var audience = kvp.Key;
+                var scopes = kvp.Value;
+                logger.LogInformation("Resource App ID: {AppId}", audience);
+                logger.LogInformation("Requesting scopes: {Scopes}", string.Join(", ", scopes));
+                logger.LogInformation("");
 
-            var result = await AcquireTokenAsync(
-                audience, $"MCP Resource ({audience})", null,
-                scopes, appId, setupConfig,
-                tenantId, loginHint, clientAppId, forceRefresh, useDeviceCode, authService, logger);
+                var result = await AcquireTokenAsync(
+                    audience, $"MCP Resource ({audience})", null,
+                    scopes, appId, setupConfig,
+                    tenantId, loginHint, clientAppId, forceRefresh, useDeviceCode, authService, logger);
 
-            tokenResults.Add(result);
+                tokenResults.Add(result);
+            }
+        }
+        catch (Exceptions.RateLimitExceededException)
+        {
+            // Persist and display any tokens already acquired before surfacing the rate-limit error.
+            if (tokenResults.Any(r => r.Success))
+            {
+                await DisplayAndSaveManifestTokensAsync(
+                    tokenResults, serverNamesByAudience, setupConfig, configDirectory, outputFormat, verbose, logger);
+            }
+            throw;
         }
 
+        var anySaved = await DisplayAndSaveManifestTokensAsync(
+            tokenResults, serverNamesByAudience, setupConfig, configDirectory, outputFormat, verbose, logger);
+
+        if (anySaved)
+            logger.LogInformation("Token acquisition complete!");
+        else
+            throw new Exceptions.CleanExitException(1);
+    }
+
+    private static async Task<bool> DisplayAndSaveManifestTokensAsync(
+        List<McpServerTokenResult> tokenResults,
+        Dictionary<string, List<string>> serverNamesByAudience,
+        Agent365Config? setupConfig,
+        string configDirectory,
+        string outputFormat,
+        bool verbose,
+        ILogger logger)
+    {
         DisplayResults(tokenResults, outputFormat, verbose, logger);
 
         // Save tokens: first V1/shared token as BEARER_TOKEN (backward compat),
@@ -451,10 +493,7 @@ internal static class GetTokenSubcommand
             anySaved = true;
         }
 
-        if (anySaved)
-            logger.LogInformation("Token acquisition complete!");
-        else
-            throw new Exceptions.CleanExitException(1);
+        return anySaved;
     }
 
     private static string ResolveClientAppId(string? appId, Agent365Config? setupConfig)

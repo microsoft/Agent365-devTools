@@ -323,6 +323,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             // Re-throw validation exceptions as-is
             throw;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (OperationCanceledException)
         {
             // Ctrl+C / cancellation — propagate immediately without wrapping
@@ -358,7 +362,7 @@ public sealed class ClientAppValidator : IClientAppValidator
             lookup = await _graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
                 tenantId, clientAppId, ct, GraphAuthenticationMode.ResolvedClientApp);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             throw ClientAppValidationException.FirstPartyServicePrincipalLookupFailed(
                 clientAppId, tenantId, ex.Message);
@@ -410,7 +414,7 @@ public sealed class ClientAppValidator : IClientAppValidator
         {
             token = await _graphApiService.GetClientAppAccessTokenAsync(tenantId, clientAppId, requiredScopes, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             throw ClientAppValidationException.FirstPartyAuthorizationFailed(
                 clientAppId, requiredScopes, ex.Message);
@@ -538,6 +542,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             _logger.LogInformation("Successfully added redirect URIs: {AddedUris}",
                 string.Join(", ", missingUris));
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error ensuring redirect URIs (non-fatal)");
@@ -638,7 +646,7 @@ public sealed class ClientAppValidator : IClientAppValidator
             // HasRole instead of Unknown.
             await _graphApiService.ClearTokenCacheAsync();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             _logger.LogWarning(ex, "Error ensuring 'wids' optional claim is configured (non-fatal)");
         }
@@ -682,7 +690,7 @@ public sealed class ClientAppValidator : IClientAppValidator
             _logger.LogInformation("Admin authority NOT confirmed: wids PATCH did not land. Treating caller as non-admin.");
             return ProbeResult.NotAdmin;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             _logger.LogWarning(ex, "wids PATCH probe failed with an unexpected error — admin status is inconclusive: {Message}", ex.Message);
             return ProbeResult.Inconclusive;
@@ -761,6 +769,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             }
 
             _logger.LogInformation("Successfully enabled 'Allow public client flows' on app registration.");
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -894,6 +906,10 @@ public sealed class ClientAppValidator : IClientAppValidator
 
             return true;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Error auto-provisioning permissions (non-fatal): {Message}", ex.Message);
@@ -1004,6 +1020,10 @@ public sealed class ClientAppValidator : IClientAppValidator
                 break; // Only one grant per resource
             }
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug("TryExtendConsentGrantScopesAsync failed (non-fatal): {Message}", ex.Message);
@@ -1079,7 +1099,7 @@ public sealed class ClientAppValidator : IClientAppValidator
             token = await _graphApiService.GetClientAppAccessTokenAsync(
                 tenantId, clientAppId, [AuthenticationConstants.UserReadScope], ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (Exception ex) when ((ex is not OperationCanceledException || !ct.IsCancellationRequested) && ex is not RateLimitExceededException)
         {
             _logger.LogDebug(ex, "Could not acquire an access token for {ClientAppId} to inspect the 'wids' claim.", clientAppId);
             return null;
@@ -1122,6 +1142,10 @@ public sealed class ClientAppValidator : IClientAppValidator
                 .Where(uri => !currentRedirectUris.Contains(uri))
                 .ToList();
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             // On error, assume all redirect URIs are missing so the prompt still appears.
@@ -1156,6 +1180,10 @@ public sealed class ClientAppValidator : IClientAppValidator
 
             var isFallbackPublicClient = apps[0]!.AsObject()["isFallbackPublicClient"]?.GetValue<bool>() ?? false;
             return !isFallbackPublicClient;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1209,6 +1237,10 @@ public sealed class ClientAppValidator : IClientAppValidator
                     return (true, objectId, optionalClaims);
             }
             return (false, objectId, optionalClaims);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1285,6 +1317,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             // Upgrade needed only when there's a Principal grant covering CLI permissions but no AllPrincipals grant
             return hasPrincipal && !hasAllPrincipals;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug("HasPrincipalOnlyConsentGrantAsync failed (non-fatal): {Message}", ex.Message);
@@ -1360,6 +1396,10 @@ public sealed class ClientAppValidator : IClientAppValidator
                 else
                     _logger.LogWarning("Failed to upgrade consent grant to AllPrincipals (may require Global Administrator role).");
             }
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1579,6 +1619,10 @@ public sealed class ClientAppValidator : IClientAppValidator
 
             _logger.LogDebug("Retrieved {Count} permission definitions from Microsoft Graph", permissionNameToIdMap.Count);
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning("Could not retrieve Microsoft Graph permission definitions: {Message}", ex.Message);
@@ -1677,6 +1721,10 @@ public sealed class ClientAppValidator : IClientAppValidator
             }
 
             _logger.LogDebug("Found {Count} consented permissions from oauth2PermissionGrants", consentedPermissions.Count);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

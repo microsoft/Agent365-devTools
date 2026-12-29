@@ -131,6 +131,9 @@ public class BlueprintSubcommandInvalidationTests
             // 1) InvalidateGeneratedConfigAsync writes the empty file first, then
             // 2) the caller clears the in-memory JsonObject to match.
             // If reversed, by the time the mock is called the JsonObject would already be empty.
+            // Cancel after invalidation runs so BlueprintLookupService's throttle check completes
+            // normally while downstream InteractiveGraphAuthService still short-circuits cleanly.
+            using var cts = new CancellationTokenSource();
             int keyCountAtInvalidationCall = -1;
             _configService.InvalidateGeneratedConfigAsync(
                 Arg.Any<Agent365Config>(),
@@ -139,6 +142,7 @@ public class BlueprintSubcommandInvalidationTests
                 .Returns(callInfo =>
                 {
                     keyCountAtInvalidationCall = generatedConfig.Count;
+                    cts.Cancel();
                     return Task.FromResult<string?>(Path.Combine(tempDir, "a365.generated.config.before-newblueprint-stub.json"));
                 });
 
@@ -147,14 +151,6 @@ public class BlueprintSubcommandInvalidationTests
                 TenantId = TenantId,
                 AgentBlueprintDisplayName = DisplayName,
             };
-
-            // A pre-canceled token forces InteractiveGraphAuthService (invoked after the
-            // invalidation block) to throw OperationCanceledException, which is caught by the outer
-            // try/catch in CreateAgentBlueprintAsync and translated into a `success=false` return.
-            // The invariants we assert (InvalidateGeneratedConfigAsync called + JsonObject cleared)
-            // are set BEFORE the cancellation observation point, so this short-circuit is safe.
-            using var cts = new CancellationTokenSource();
-            cts.Cancel();
 
             // Act
             var result = await BlueprintSubcommand.CreateAgentBlueprintAsync(

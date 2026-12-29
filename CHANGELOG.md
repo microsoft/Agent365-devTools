@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
+- Outbound API requests now enforce client-side rate limiting and honor HTTP 429/503 `Retry-After` guidance, while repeated device-code sign-ins and bootstrap directory lookups are throttled and logged with security alerts (#547).
+
+### Fixed
+
+- `a365 setup blueprint`, `a365 setup permissions mcp`, and `a365 setup permissions custom` now return a non-zero exit code when blueprint creation or permission configuration fails (#547).
 
 ## [3.0.0] - 2026-12-08
 

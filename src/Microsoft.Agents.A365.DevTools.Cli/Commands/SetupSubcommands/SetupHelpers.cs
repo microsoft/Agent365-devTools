@@ -638,9 +638,13 @@ internal static class SetupHelpers
         }
 
         logger.LogInformation("Granting admin consent...");
-        var graphSpId = await graphApiService.LookupServicePrincipalByAppIdAsync(
-            tenantId, AuthenticationConstants.MicrosoftGraphResourceAppId, ct,
-            AuthenticationConstants.RequiredPermissionGrantScopes);
+        string? graphSpId;
+        using (graphApiService.BeginSteadyStateLookupScope())
+        {
+            graphSpId = await graphApiService.LookupServicePrincipalByAppIdAsync(
+                tenantId, AuthenticationConstants.MicrosoftGraphResourceAppId, ct,
+                AuthenticationConstants.RequiredPermissionGrantScopes);
+        }
 
         if (string.IsNullOrWhiteSpace(graphSpId))
         {
@@ -1992,7 +1996,8 @@ internal static class SetupHelpers
         bool addToRequiredResourceAccess = true,
         bool setInheritablePermissions = true,
         SetupResults? setupResults = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int spPropagationBaseDelaySeconds = 5)
     {
         if (string.IsNullOrWhiteSpace(config.AgentBlueprintId))
             throw new SetupValidationException("AgentBlueprintId (appId) is required.");
@@ -2017,22 +2022,29 @@ internal static class SetupHelpers
         }
 
         // Retry: Azure AD service principal propagation can lag 10-30s after blueprint creation.
-        var retryHelperSp = new RetryHelper(logger);
-        var blueprintSpObjectId = await retryHelperSp.ExecuteWithRetryAsync(
-            operation: (innerCt) => graph.LookupServicePrincipalByAppIdAsync(config.TenantId, config.AgentBlueprintId, innerCt, permissionGrantScopes),
-            shouldRetry: result => string.IsNullOrWhiteSpace(result),
-            maxRetries: 5,
-            baseDelaySeconds: 5,
-            cancellationToken: ct);
-
-        if (string.IsNullOrWhiteSpace(blueprintSpObjectId))
+        // Exempt steady-state propagation polling and resource SP provisioning from the bootstrap quota.
+        string? blueprintSpObjectId;
+        string? resourceSpObjectId;
+        using (graph.BeginSteadyStateLookupScope())
         {
-            throw new SetupValidationException($"Blueprint Service Principal not found for appId {config.AgentBlueprintId}. " +
-                "The service principal may not have propagated yet. Wait a few minutes and retry.");
+            var retryHelperSp = new RetryHelper(logger);
+            blueprintSpObjectId = await retryHelperSp.ExecuteWithRetryAsync(
+                operation: (innerCt) => graph.LookupServicePrincipalByAppIdAsync(config.TenantId, config.AgentBlueprintId, innerCt, permissionGrantScopes),
+                shouldRetry: result => string.IsNullOrWhiteSpace(result),
+                maxRetries: 5,
+                baseDelaySeconds: spPropagationBaseDelaySeconds,
+                cancellationToken: ct);
+
+            if (string.IsNullOrWhiteSpace(blueprintSpObjectId))
+            {
+                throw new SetupValidationException($"Blueprint Service Principal not found for appId {config.AgentBlueprintId}. " +
+                    "The service principal may not have propagated yet. Wait a few minutes and retry.");
+            }
+
+            // Ensure resource service principal exists
+            resourceSpObjectId = await graph.EnsureServicePrincipalForAppIdAsync(config.TenantId, resourceAppId, ct, permissionGrantScopes);
         }
 
-        // Ensure resource service principal exists
-        var resourceSpObjectId = await graph.EnsureServicePrincipalForAppIdAsync(config.TenantId, resourceAppId, ct, permissionGrantScopes);
         if (string.IsNullOrWhiteSpace(resourceSpObjectId))
         {
             throw new SetupValidationException($"{resourceName} Service Principal not found for appId {resourceAppId}. " +

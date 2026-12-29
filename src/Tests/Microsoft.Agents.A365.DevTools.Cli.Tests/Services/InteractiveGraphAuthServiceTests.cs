@@ -314,8 +314,9 @@ public class InteractiveGraphAuthServiceTests
     }
 
     /// <summary>
-    /// Verifies that the service authenticates again when a different tenant is requested,
-    /// rather than returning a cached client scoped to the wrong tenant.
+    /// Verifies that the service authenticates separately per tenant without disposing
+    /// a previously returned tenant's client while callers may still hold it, and disposes
+    /// all cached clients when the service itself is disposed.
     /// </summary>
     [Fact]
     public async Task GetAuthenticatedGraphClientAsync_ForDifferentTenant_AuthenticatesSeparately()
@@ -324,19 +325,46 @@ public class InteractiveGraphAuthServiceTests
         var workingCredential = new StubTokenCredential("token-value", DateTimeOffset.UtcNow.AddHours(1));
         var logger = Substitute.For<ILogger<InteractiveGraphAuthService>>();
         int callCount = 0;
-        var sut = new InteractiveGraphAuthService(logger, ValidGuid,
-            credentialFactory: (_, _) => { callCount++; return workingCredential; },
-            loginHintResolver: NoOpLoginHint);
-
         const string otherTenant = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
-        // Act
-        var client1 = await sut.GetAuthenticatedGraphClientAsync(ValidTenantId);
-        var client2 = await sut.GetAuthenticatedGraphClientAsync(otherTenant);
+        var httpClientField = typeof(Microsoft.Kiota.Http.HttpClientLibrary.HttpClientRequestAdapter)
+            .GetField("client", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        httpClientField.Should().NotBeNull();
 
-        // Assert — factory called twice (once per tenant)
-        callCount.Should().Be(2);
-        client1.Should().NotBeSameAs(client2);
+        HttpClient underlyingClient1;
+        HttpClient underlyingClient2;
+
+        using (var sut = new InteractiveGraphAuthService(logger, ValidGuid,
+            credentialFactory: (_, _) => { callCount++; return workingCredential; },
+            loginHintResolver: NoOpLoginHint))
+        {
+            // Act
+            var client1 = await sut.GetAuthenticatedGraphClientAsync(ValidTenantId);
+            var client2 = await sut.GetAuthenticatedGraphClientAsync(otherTenant);
+
+            // Assert - factory called twice (once per tenant) and first client remains usable
+            callCount.Should().Be(2);
+            client1.Should().NotBeSameAs(client2);
+
+            underlyingClient1 = (HttpClient)httpClientField!.GetValue(client1.RequestAdapter)!;
+            underlyingClient2 = (HttpClient)httpClientField.GetValue(client2.RequestAdapter)!;
+            underlyingClient1.Timeout.Should().Be(Timeout.InfiniteTimeSpan,
+                because: "requesting a client for tenant B must not dispose tenant A's active GraphServiceClient");
+
+            // Re-requesting the first tenant returns the cached instance without re-authenticating.
+            var client1Again = await sut.GetAuthenticatedGraphClientAsync(ValidTenantId);
+            client1Again.Should().BeSameAs(client1,
+                because: "per-tenant clients should stay cached until InteractiveGraphAuthService is disposed");
+            callCount.Should().Be(2);
+        }
+
+        // Disposing InteractiveGraphAuthService disposes all per-tenant clients.
+        var send1 = () => underlyingClient1.GetAsync("https://graph.microsoft.com/v1.0/me");
+        var send2 = () => underlyingClient2.GetAsync("https://graph.microsoft.com/v1.0/me");
+        await send1.Should().ThrowAsync<ObjectDisposedException>(
+            because: "disposing InteractiveGraphAuthService must dispose every retained tenant client");
+        await send2.Should().ThrowAsync<ObjectDisposedException>(
+            because: "disposing InteractiveGraphAuthService must dispose every retained tenant client");
     }
 
     /// <summary>

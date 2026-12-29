@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.Core;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -44,6 +45,7 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
 {
     private readonly CommandExecutor _executor;
     private readonly ILogger<MicrosoftGraphTokenProvider> _logger;
+    private readonly IAuthThrottleAndMonitorService _authThrottle;
 
     // Partition cached tokens and acquisition locks by authority as well as identity.
     private readonly ConcurrentDictionary<string, CachedToken> _tokenCache = new();
@@ -79,10 +81,12 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
 
     public MicrosoftGraphTokenProvider(
         CommandExecutor executor,
-        ILogger<MicrosoftGraphTokenProvider> logger)
+        ILogger<MicrosoftGraphTokenProvider> logger,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _authThrottle = authThrottle ?? AuthThrottleAndMonitorService.CreateInMemory(logger);
     }
 
     public void ClearTokenCache() => _tokenCache.Clear();
@@ -193,6 +197,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 {
                     if (IsConditionalAccessError(result) || IsInteractiveBrowserFailure(result))
                     {
+                        await _authThrottle.EnforceDeviceCodeSignInAsync(
+                            tenantId, "powershell-device-code-fallback", ct);
                         _logger.LogWarning(
                             "PowerShell interactive browser authentication failed (Conditional Access Policy or embedded terminal). " +
                             "Retrying with device code authentication...");
@@ -459,7 +465,8 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
                 useWam: !useDeviceCode,
                 loginHint: loginHint,
                 forceRefresh: forceRefresh,
-                useDeviceCode: useDeviceCode);
+                useDeviceCode: useDeviceCode,
+                authThrottle: _authThrottle);
             var tokenResult = await msalCredential.GetTokenAsync(new TokenRequestContext(scopes), ct);
 
             if (string.IsNullOrWhiteSpace(tokenResult.Token))
@@ -467,6 +474,10 @@ public sealed class MicrosoftGraphTokenProvider : IMicrosoftGraphTokenProvider, 
 
             _logger.LogDebug("Microsoft Graph access token acquired successfully.");
             return tokenResult.Token;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (OperationCanceledException)
         {

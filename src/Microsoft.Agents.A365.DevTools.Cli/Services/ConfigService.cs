@@ -595,6 +595,9 @@ public class ConfigService : IConfigService
                 configuredId = null;
             }
 
+            // Startup pre-resolution is routine per-command hygiene; keep HTTP pacing active without consuming bootstrap quota.
+            using var steadyStateScope = graphApiService.BeginSteadyStateLookupScope();
+
             // If a clientAppId is configured, validate it still exists. The well-known first-party
             // application is validated via /servicePrincipals (a customer tenant may contain only
             // the manager-created service principal, with no tenant-local application object);
@@ -697,6 +700,10 @@ public class ConfigService : IConfigService
             _logger?.LogInformation(
                 "clientAppId updated to {NewId} (found by display name '{Name}'). a365.config.json has been updated.",
                 resolvedId, AuthenticationConstants.WellKnownClientAppDisplayName);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (OperationCanceledException)
         {

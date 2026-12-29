@@ -2,11 +2,13 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -26,6 +28,10 @@ public class GraphApiService
     private readonly IMicrosoftGraphTokenProvider? _tokenProvider;
     private readonly IAuthenticationService _authService;
     private readonly RetryHelper _retryHelper;
+    private IAuthThrottleAndMonitorService _authThrottle;
+    private readonly ConcurrentDictionary<string, string> _spObjectIdCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _appIdCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly AsyncLocal<int> _steadyStateLookupDepth = new();
     private string _graphBaseUrl;
     private string _authorityHost = ConfigConstants.DefaultAuthorityHost;
     private string? GraphBaseUrlOverride =>
@@ -126,6 +132,53 @@ public class GraphApiService
         public string FailureReason { get; init; } = string.Empty;
     }
 
+    internal IAuthThrottleAndMonitorService AuthThrottle => _authThrottle;
+
+    /// <summary>
+    /// Marks steady-state bulk permission/grant lookups so they are not miscounted as bootstrap queries.
+    /// </summary>
+    internal IDisposable BeginSteadyStateLookupScope()
+    {
+        _steadyStateLookupDepth.Value++;
+        return new SteadyStateLookupScope(_steadyStateLookupDepth);
+    }
+
+    private bool IsInSteadyStateLookupScope => _steadyStateLookupDepth.Value > 0;
+
+    private string MakeSpLookupCacheKey(
+        string tenantId,
+        string normalizedAppId,
+        GraphAuthenticationMode authenticationMode,
+        IEnumerable<string>? scopes)
+    {
+        var effectiveClient = authenticationMode switch
+        {
+            GraphAuthenticationMode.Ambient => "ambient",
+            GraphAuthenticationMode.McpAgentAccess => AuthenticationConstants.GraphPowershellClientId,
+            _ => CustomClientAppId ?? string.Empty
+        };
+        var scopeKey = scopes is null
+            ? string.Empty
+            : string.Join(",", scopes.Where(s => !string.IsNullOrWhiteSpace(s)).OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+        return $"{tenantId}|{normalizedAppId}|{(int)authenticationMode}|{effectiveClient}|{scopeKey}|{_graphBaseUrl}";
+    }
+
+    private string MakeAppLookupCacheKey(string tenantId, string normalizedAppId) =>
+        $"{tenantId}|{normalizedAppId}|{CustomClientAppId ?? string.Empty}|{_graphBaseUrl}";
+
+    private sealed class SteadyStateLookupScope(AsyncLocal<int> depth) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0 && depth.Value > 0)
+            {
+                depth.Value--;
+            }
+        }
+    }
+
     // Allow injecting a custom HttpMessageHandler for unit testing.
     // loginHintResolver: optional override for login-hint resolution.
     // Pass () => Task.FromResult<string?>(null) in unit tests to skip login-hint resolution.
@@ -137,12 +190,29 @@ public class GraphApiService
         _httpClient = handler != null ? new HttpClient(handler) : HttpClientFactory.CreateAuthenticatedClient();
         _tokenProvider = tokenProvider;
         _retryHelper = retryHelper ?? new RetryHelper(_logger);
+        _authThrottle = AuthThrottleAndMonitorService.CreateInMemory(_logger);
         // Default: try az CLI first (if present), fall back to JWT cache in AuthenticationService.
         _loginHintResolver = loginHintResolver is not null
             ? _ => loginHintResolver()
             : clientId => ResolveLoginHintWithFallbackAsync(authService, clientId);
         _graphBaseUrl = ConfigConstants.NormalizeGraphBaseUrl(graphBaseUrl);
         _agentRegistryRetryDelay = agentRegistryRetryDelay ?? TimeSpan.FromSeconds(30);
+    }
+
+    internal GraphApiService(
+        ILogger<GraphApiService> logger,
+        CommandExecutor executor,
+        IAuthenticationService authService,
+        HttpMessageHandler? handler,
+        IMicrosoftGraphTokenProvider? tokenProvider,
+        Func<Task<string?>>? loginHintResolver,
+        string? graphBaseUrl,
+        RetryHelper? retryHelper,
+        TimeSpan? agentRegistryRetryDelay,
+        IAuthThrottleAndMonitorService authThrottle)
+        : this(logger, executor, authService, handler, tokenProvider, loginHintResolver, graphBaseUrl, retryHelper, agentRegistryRetryDelay)
+    {
+        _authThrottle = authThrottle ?? throw new ArgumentNullException(nameof(authThrottle));
     }
 
     // Parameterless constructor to ease test mocking/substitution frameworks which may
@@ -196,6 +266,8 @@ public class GraphApiService
     /// </summary>
     public virtual async Task ClearTokenCacheAsync()
     {
+        _spObjectIdCache.Clear();
+        _appIdCache.Clear();
         _tokenProvider?.ClearTokenCache();
         await _authService.ClearTokenCacheAsync();
     }
@@ -236,6 +308,10 @@ public class GraphApiService
             }
             _logger.LogError("Failed to acquire Graph API access token for tenant {TenantId}", tenantId);
             return null;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (OperationCanceledException)
         {
@@ -505,7 +581,7 @@ public class GraphApiService
             var json = await resp.Content.ReadAsStringAsync(ct);
             return JsonDocument.Parse(json);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             if (NetworkHelper.IsConnectionResetByProxy(ex))
                 _logger.LogWarning(NetworkHelper.ConnectionResetWarning);
@@ -576,6 +652,10 @@ public class GraphApiService
         }
         // Only caller-requested cancellation propagates; an HttpClient timeout surfaces as a
         // TaskCanceledException with no cancellation requested and is a lookup failure, not a cancel.
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
@@ -780,6 +860,8 @@ public class GraphApiService
                 return false;
             }
 
+            _spObjectIdCache.Clear();
+            _appIdCache.Clear();
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -812,6 +894,19 @@ public class GraphApiService
         string tenantId, string appId, CancellationToken ct, IEnumerable<string>? scopes, bool useDeviceCode,
         GraphAuthenticationMode authenticationMode)
     {
+        var cacheKey = Guid.TryParse(appId, out var parsedAppId)
+            ? MakeSpLookupCacheKey(tenantId, parsedAppId.ToString("D"), authenticationMode, scopes)
+            : null;
+        if (cacheKey is not null && _spObjectIdCache.TryGetValue(cacheKey, out var cachedSpId))
+        {
+            return cachedSpId;
+        }
+
+        if (!IsInSteadyStateLookupScope)
+        {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "lookup-service-principal-by-appid", ct);
+        }
+
         // $filter=appId eq is "Default+Advanced" per Graph docs - no ConsistencyLevel header required.
         // The token must have Application.Read.All; pass scopes to ensure MSAL token is used when needed.
         using var doc = await GraphGetAsync(
@@ -823,7 +918,12 @@ public class GraphApiService
             useDeviceCode);
         if (doc == null) return null;
         if (!doc.RootElement.TryGetProperty("value", out var value) || value.GetArrayLength() == 0) return null;
-        return value[0].GetProperty("id").GetString();
+        var resolvedSpId = value[0].GetProperty("id").GetString();
+        if (cacheKey is not null && !string.IsNullOrWhiteSpace(resolvedSpId))
+        {
+            _spObjectIdCache[cacheKey] = resolvedSpId;
+        }
+        return resolvedSpId;
     }
 
     /// <summary>
@@ -848,12 +948,31 @@ public class GraphApiService
         }
 
         var normalizedAppId = validAppId.ToString("D");
+        string[]? lookupScopes = authenticationMode == GraphAuthenticationMode.ResolvedClientApp
+            ? [AuthenticationConstants.ApplicationReadAllScope]
+            : null;
+        var cacheKey = MakeSpLookupCacheKey(tenantId, normalizedAppId, authenticationMode, lookupScopes);
+        // Never serve explicit ResolvedClientApp authorization validation from cache; always hit Graph live.
+        var allowCacheRead = authenticationMode != GraphAuthenticationMode.ResolvedClientApp;
+        if (allowCacheRead && _spObjectIdCache.TryGetValue(cacheKey, out var cachedSpId))
+        {
+            return new ServicePrincipalLookupResult
+            {
+                IsSuccess = true,
+                ServicePrincipalId = cachedSpId,
+                StatusCode = 200
+            };
+        }
+
+        if (!IsInSteadyStateLookupScope)
+        {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "lookup-service-principal-with-response", ct);
+        }
+
         var response = await GraphGetWithResponseAsync(
             tenantId,
             $"/v1.0/servicePrincipals?$filter=appId eq '{normalizedAppId}'&$select=id",
-            scopes: authenticationMode == GraphAuthenticationMode.ResolvedClientApp
-                ? [AuthenticationConstants.ApplicationReadAllScope]
-                : null,
+            scopes: lookupScopes,
             ct: ct,
             authenticationMode: authenticationMode);
         using var responseJson = response.Json;
@@ -909,10 +1028,16 @@ public class GraphApiService
             };
         }
 
+        var spId = id.GetString();
+        if (!string.IsNullOrWhiteSpace(spId))
+        {
+            _spObjectIdCache[cacheKey] = spId;
+        }
+
         return new ServicePrincipalLookupResult
         {
             IsSuccess = true,
-            ServicePrincipalId = id.GetString(),
+            ServicePrincipalId = spId,
             StatusCode = response.StatusCode
         };
     }
@@ -953,9 +1078,26 @@ public class GraphApiService
             };
         }
 
+        var normalizedAppId = validGuid.ToString("D");
+        var cacheKey = MakeAppLookupCacheKey(tenantId, normalizedAppId);
+        if (_appIdCache.TryGetValue(cacheKey, out var cachedAppId))
+        {
+            return new ApplicationLookupResult
+            {
+                IsSuccess = true,
+                ApplicationId = cachedAppId,
+                StatusCode = 200
+            };
+        }
+
+        if (!IsInSteadyStateLookupScope)
+        {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "lookup-application-with-response", ct);
+        }
+
         var response = await GraphGetWithResponseAsync(
             tenantId,
-            $"/v1.0/applications?$filter=appId eq '{validGuid:D}'&$select=appId&$top=1",
+            $"/v1.0/applications?$filter=appId eq '{normalizedAppId}'&$select=appId&$top=1",
             ct: ct);
         using var responseJson = response.Json;
 
@@ -1010,10 +1152,16 @@ public class GraphApiService
             };
         }
 
+        var foundAppId = returnedAppId.GetString();
+        if (!string.IsNullOrWhiteSpace(foundAppId))
+        {
+            _appIdCache[cacheKey] = foundAppId;
+        }
+
         return new ApplicationLookupResult
         {
             IsSuccess = true,
-            ApplicationId = returnedAppId.GetString(),
+            ApplicationId = foundAppId,
             StatusCode = response.StatusCode
         };
     }
@@ -1061,6 +1209,10 @@ public class GraphApiService
     public virtual async Task<string?> FindApplicationByDisplayNameAsync(
         string tenantId, string displayName, CancellationToken ct = default)
     {
+        if (!IsInSteadyStateLookupScope)
+        {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "find-application-by-display-name", ct);
+        }
         if (!await EnsureGraphHeadersAsync(tenantId, ct: ct)) return null;
 
         // OData requires single quotes to be escaped by doubling them: ' → ''
@@ -1090,7 +1242,7 @@ public class GraphApiService
 
             return value[0].TryGetProperty("appId", out var appId) ? appId.GetString() : null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             _logger.LogDebug(ex, "Failed to find application by display name {Name}", displayName);
             return null;
@@ -1133,6 +1285,10 @@ public class GraphApiService
         string tenantId, string displayName, CancellationToken ct, bool useDeviceCode,
         GraphAuthenticationMode authenticationMode)
     {
+        if (!IsInSteadyStateLookupScope)
+        {
+            await _authThrottle.EnforceBootstrapQueryAsync(tenantId, "find-applications-by-display-name", ct);
+        }
         if (!await EnsureGraphHeadersAsync(tenantId, ct: ct, authenticationMode: authenticationMode, useDeviceCode: useDeviceCode))
             return new ApplicationDisplayNameSearchResult(null, SignInFailed: true);
 
@@ -1183,7 +1339,7 @@ public class GraphApiService
 
             return new ApplicationDisplayNameSearchResult(appIds, SignInFailed: false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitExceededException)
         {
             _logger.LogDebug(ex, "Failed to find application by display name {Name}", displayName);
             return new ApplicationDisplayNameSearchResult(null, SignInFailed: false);
@@ -1200,6 +1356,9 @@ public class GraphApiService
         string tenantId, string appId, CancellationToken ct = default, IEnumerable<string>? scopes = null,
         bool logWarningOnCreateFailure = true)
     {
+        // Ensuring a resource or app SP during setup is steady-state provisioning, not bootstrap enumeration.
+        using var steadyStateScope = BeginSteadyStateLookupScope();
+
         // Try existing
         var spId = await LookupServicePrincipalByAppIdAsync(tenantId, appId, ct, scopes);
         if (!string.IsNullOrWhiteSpace(spId)) return spId;
@@ -2079,7 +2238,8 @@ public class GraphApiService
             token => GraphPostWithResponseAsync(tenantId, AgentRegistrationsPath, payload, token, registrationScopes, forceRefresh: isRetry),
             r =>
             {
-                if (r.StatusCode is not (502 or 503 or 504)) return false;
+                // 429 and 503 are retried with Retry-After by RateLimitingHttpHandler; only retry 502/504 here.
+                if (r.StatusCode is not (502 or 504)) return false;
                 _logger.LogWarning(
                     "Agent registration request returned HTTP {StatusCode} (transient); retrying...",
                     r.StatusCode);

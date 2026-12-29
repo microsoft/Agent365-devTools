@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
@@ -163,6 +164,10 @@ public sealed class DelegatedConsentService
 
             return true;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to ensure AgentIdentityBlueprint.ReadWrite.All consent: {Message}", ex.Message);
@@ -268,6 +273,10 @@ public sealed class DelegatedConsentService
             _logger.LogInformation("    Service principal created successfully");
             return JsonDocument.Parse(spJson);
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Exception in GetOrCreateServicePrincipalAsync");
@@ -316,6 +325,10 @@ public sealed class DelegatedConsentService
 
             _logger.LogError("Failed to acquire fresh token after re-authentication");
             return null;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -380,6 +393,10 @@ public sealed class DelegatedConsentService
 
             return null;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Exception in GetServicePrincipalAsync");
@@ -423,6 +440,10 @@ public sealed class DelegatedConsentService
             }
 
             return null;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -498,6 +519,10 @@ public sealed class DelegatedConsentService
             _logger.LogDebug("    Grant updated successfully");
             return ScopeGrantResult.Success;
         }
+        catch (RateLimitExceededException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Exception in EnsureScopeOnGrantAsync");
@@ -548,6 +573,10 @@ public sealed class DelegatedConsentService
 
             _logger.LogDebug("    Permission grant created successfully (ID: {GrantId})", grantId);
             return true;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

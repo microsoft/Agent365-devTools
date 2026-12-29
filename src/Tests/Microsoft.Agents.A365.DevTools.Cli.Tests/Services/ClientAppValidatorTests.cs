@@ -1724,6 +1724,100 @@ public class ClientAppValidatorTests
         }
     }
 
+    [Theory]
+    [InlineData("publicClient")]
+    [InlineData("isFallbackPublicClient")]
+    [InlineData("optionalClaims")]
+    [InlineData("oauth2PermissionGrants")]
+    public async Task EnsureValidClientAppAsync_CustomClient_WhenInnerCheckHitsRateLimit_PropagatesWithoutRepair(string throttledQueryFragment)
+    {
+        var confirmationProvider = Substitute.For<IConfirmationProvider>();
+        SetupAppInfoWithAllPermissions(ValidClientAppId);
+        SetupPermissionResolution();
+
+        // Keep non-throttled pre-flight checks healthy so only the targeted helper fails with a host cooldown.
+        var wamBrokerUri = $"ms-appx-web://microsoft.aad.brokerplugin/{ValidClientAppId}";
+        var healthyRedirectUriJson = $$"""
+        {
+            "value": [{
+                "id": "{{AppObjId}}",
+                "publicClient": {
+                    "redirectUris": ["http://localhost", "http://localhost:8400/", "{{wamBrokerUri}}"]
+                }
+            }]
+        }
+        """;
+        var healthyPublicClientJson = $$"""
+        {
+            "value": [{
+                "id": "{{AppObjId}}",
+                "isFallbackPublicClient": true
+            }]
+        }
+        """;
+        var healthyWidsJson = $$"""
+        {
+            "value": [{
+                "id": "{{AppObjId}}",
+                "optionalClaims": {
+                    "accessToken": [{ "name": "wids", "essential": false }]
+                }
+            }]
+        }
+        """;
+
+        _graphApiService.GraphGetAsync(
+            Arg.Any<string>(),
+            Arg.Is<string>(p => p.Contains("publicClient", StringComparison.Ordinal) && !p.Contains("displayName", StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<IEnumerable<string>?>())
+            .Returns(_ => throttledQueryFragment == "publicClient"
+                ? Task.FromException<JsonDocument?>(RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60)))
+                : Task.FromResult<JsonDocument?>(JsonDocument.Parse(healthyRedirectUriJson)));
+
+        _graphApiService.GraphGetAsync(
+            Arg.Any<string>(),
+            Arg.Is<string>(p => p.Contains("isFallbackPublicClient", StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<IEnumerable<string>?>())
+            .Returns(_ => throttledQueryFragment == "isFallbackPublicClient"
+                ? Task.FromException<JsonDocument?>(RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60)))
+                : Task.FromResult<JsonDocument?>(JsonDocument.Parse(healthyPublicClientJson)));
+
+        _graphApiService.GraphGetAsync(
+            Arg.Any<string>(),
+            Arg.Is<string>(p => p.Contains("optionalClaims", StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>(),
+            Arg.Any<IEnumerable<string>?>())
+            .Returns(_ => throttledQueryFragment == "optionalClaims"
+                ? Task.FromException<JsonDocument?>(RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60)))
+                : Task.FromResult<JsonDocument?>(JsonDocument.Parse(healthyWidsJson)));
+
+        if (throttledQueryFragment == "oauth2PermissionGrants")
+        {
+            _graphApiService.GraphGetAsync(
+                Arg.Any<string>(),
+                Arg.Is<string>(p => p.Contains("oauth2PermissionGrants", StringComparison.Ordinal)),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<IEnumerable<string>?>())
+                .Returns(_ => Task.FromException<JsonDocument?>(
+                    RateLimitExceededException.ForHostCooldown("graph.microsoft.com", TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60))));
+        }
+
+        var validator = new ClientAppValidator(_logger, _graphApiService, confirmationProvider);
+
+        var act = () => validator.EnsureValidClientAppAsync(ValidClientAppId, ValidTenantId);
+
+        var ex = (await act.Should().ThrowAsync<RateLimitExceededException>(
+            because: $"a host cooldown during custom-client '{throttledQueryFragment}' validation must propagate instead of reporting missing configuration")).Which;
+        ex.Host.Should().Be("graph.microsoft.com");
+
+        await confirmationProvider.DidNotReceive().ConfirmAsync(Arg.Any<string>());
+        await _graphApiService.DidNotReceive().GraphPatchAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<object>(),
+            Arg.Any<CancellationToken>(), Arg.Any<IEnumerable<string>?>());
+    }
+
     [Fact]
     public async Task EnsureValidClientAppAsync_WhenSkipConfirmationTrue_AppliesFixesWithoutPrompting()
     {

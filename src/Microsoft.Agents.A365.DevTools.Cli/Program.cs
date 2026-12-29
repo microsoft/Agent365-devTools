@@ -67,7 +67,8 @@ class Program
             // Set up dependency injection
             var services = new ServiceCollection();
             ConfigureServices(services, logLevel, logFilePath);
-            var serviceProvider = services.BuildServiceProvider();
+            using var serviceProvider = services.BuildServiceProvider();
+            Services.Internal.HttpClientFactory.ConfigureLogging(serviceProvider.GetRequiredService<ILoggerFactory>());
 
             // Notice and version checks run concurrently — worst-case startup delay is ~2s, not ~4s.
             using var noticeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -244,16 +245,20 @@ class Program
                     await next(context);
                 }, MiddlewareOrder.ErrorReporting);
 
-            // Skip for help/version/show-secret — these never make Graph calls and must work offline.
-            var isHelpOrVersion = args.Length == 0
-                || args.Any(a => a is "--help" or "-h" or "--version");
-            var isShowSecret = args.Any(a => a.Equals("--show-secret", StringComparison.Ordinal)
-                || a.StartsWith("--show-secret=", StringComparison.Ordinal));
-            if (!isHelpOrVersion && !isShowSecret)
+            // Skip for help/version/show-secret/local-only commands (e.g. logs) - these never make Graph calls.
+            if (!ShouldSkipStartupClientAppResolution(args, commandName))
             {
                 try
                 {
-                    await configService.TryResolveClientAppIdAsync(graphApiService);
+                    using (graphApiService.BeginSteadyStateLookupScope())
+                    {
+                        await configService.TryResolveClientAppIdAsync(graphApiService);
+                    }
+                }
+                catch (RateLimitExceededException ex)
+                {
+                    // Startup client-app pre-resolution is best-effort; do not abort local/non-lookup commands.
+                    startupLogger.LogWarning("{Message}", ex.IssueDescription);
                 }
                 catch (Exception ex)
                 {
@@ -286,7 +291,7 @@ class Program
         }
     }
 
-    private static void ConfigureServices(IServiceCollection services, LogLevel minimumLevel = LogLevel.Information, string? logFilePath = null)
+    internal static void ConfigureServices(IServiceCollection services, LogLevel minimumLevel = LogLevel.Information, string? logFilePath = null)
     {
         // Add logging with clean console formatter and optional file logging
         services.AddLogging(builder =>
@@ -318,6 +323,9 @@ class Program
         services.AddSingleton<IConfigService, ConfigService>();
         services.AddSingleton<ILogRedactionService, LogRedactionService>();
         services.AddSingleton<CommandExecutor>();
+        services.AddSingleton<IAuthThrottleAndMonitorService>(sp =>
+            AuthThrottleAndMonitorService.CreatePersistent(
+                sp.GetRequiredService<ILogger<AuthThrottleAndMonitorService>>()));
         services.AddSingleton<AuthenticationService>();
         services.AddSingleton<IAuthenticationService>(sp => sp.GetRequiredService<AuthenticationService>());
         services.AddSingleton<IClientAppValidator, ClientAppValidator>();
@@ -378,7 +386,17 @@ class Program
         // Register process executor adapter and Microsoft Graph token provider before GraphApiService
         services.AddSingleton<IMicrosoftGraphTokenProvider, MicrosoftGraphTokenProvider>();
 
-        services.AddSingleton<GraphApiService>();
+        services.AddSingleton(sp => new GraphApiService(
+            sp.GetRequiredService<ILogger<GraphApiService>>(),
+            sp.GetRequiredService<CommandExecutor>(),
+            sp.GetRequiredService<IAuthenticationService>(),
+            handler: null,
+            tokenProvider: sp.GetRequiredService<IMicrosoftGraphTokenProvider>(),
+            loginHintResolver: null,
+            graphBaseUrl: null,
+            retryHelper: null,
+            agentRegistryRetryDelay: null,
+            authThrottle: sp.GetRequiredService<IAuthThrottleAndMonitorService>()));
         services.AddSingleton<ArmApiService>();
         services.AddSingleton<AgentBlueprintService>();
         services.AddSingleton<McpServerPermissionService>();
@@ -412,6 +430,21 @@ class Program
         // Register bootstrap config resolver — centralizes the three-mode config resolution
         // used by all subcommands that can run without a365.config.json.
         services.AddSingleton<IBootstrapConfigResolver, BootstrapConfigResolver>();
+    }
+
+    internal static bool ShouldSkipStartupClientAppResolution(string[] args, string commandName)
+    {
+        if (args.Length == 0 || args.Any(a => a is "--help" or "-h" or "--version"))
+            return true;
+
+        if (args.Any(a => a.Equals("--show-secret", StringComparison.Ordinal)
+            || a.StartsWith("--show-secret=", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        // Local-only diagnostic commands never need Graph startup pre-resolution.
+        return string.Equals(commandName, "logs", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string GetDisplayVersion()

@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 using Microsoft.Extensions.Logging;
@@ -581,6 +582,7 @@ public class AgentBlueprintService
                      ?? new List<string>();
         if (appIds.Count == 0) return result;
 
+        using var steadyStateScope = _graphApiService.BeginSteadyStateLookupScope();
         var blueprintLookup = await _graphApiService.LookupServicePrincipalByAppIdWithResponseAsync(
             tenantId,
             blueprintAppId,
@@ -1020,7 +1022,11 @@ public class AgentBlueprintService
             var objectId = idProp.GetString()!;
 
             // Get the resource service principal to look up permission IDs
-            var resourceSp = await _graphApiService.LookupServicePrincipalByAppIdAsync(tenantId, resourceAppId, ct, requiredScopes);
+            string? resourceSp;
+            using (_graphApiService.BeginSteadyStateLookupScope())
+            {
+                resourceSp = await _graphApiService.LookupServicePrincipalByAppIdAsync(tenantId, resourceAppId, ct, requiredScopes);
+            }
             if (string.IsNullOrEmpty(resourceSp))
             {
                 _logger.LogError("Resource service principal not found for appId {ResourceAppId}", resourceAppId);
@@ -1147,6 +1153,10 @@ public class AgentBlueprintService
             }
 
             return updated;
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1279,8 +1289,12 @@ public class AgentBlueprintService
         try
         {
             // Resolve the resource service principal.
-            var resourceSpId = await _graphApiService.LookupServicePrincipalByAppIdAsync(
-                tenantId, resourceAppId, ct, requiredScopes);
+            string? resourceSpId;
+            using (_graphApiService.BeginSteadyStateLookupScope())
+            {
+                resourceSpId = await _graphApiService.LookupServicePrincipalByAppIdAsync(
+                    tenantId, resourceAppId, ct, requiredScopes);
+            }
             if (string.IsNullOrWhiteSpace(resourceSpId))
             {
                 _logger.LogWarning("Resource SP not found for app ID {ResourceAppId} — S2S app role assignment skipped.", resourceAppId);
@@ -1389,6 +1403,10 @@ public class AgentBlueprintService
             }
 
             return new AppRoleGrantResult(AllSucceeded: allOk, AllAlreadyAssigned: allOk && !anyNewlyCreated);
+        }
+        catch (RateLimitExceededException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

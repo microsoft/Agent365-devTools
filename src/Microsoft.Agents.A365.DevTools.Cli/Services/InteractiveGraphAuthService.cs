@@ -5,9 +5,12 @@ using Azure.Core;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
 using Microsoft.Agents.A365.DevTools.Cli.Exceptions;
 using Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
+using Microsoft.Agents.A365.DevTools.Cli.Services.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Graph;
 using Microsoft.Identity.Client;
+using Microsoft.Kiota.Authentication.Azure;
+using Microsoft.Kiota.Http.HttpClientLibrary.Middleware;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services;
 
@@ -22,7 +25,7 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Services;
 /// 
 /// PURE C# IMPLEMENTATION - NO POWERSHELL DEPENDENCIES
 /// </summary>
-public sealed class InteractiveGraphAuthService
+public sealed class InteractiveGraphAuthService : IDisposable
 {
     private readonly ILogger _logger;
     private readonly string _clientAppId;
@@ -31,8 +34,10 @@ public sealed class InteractiveGraphAuthService
     private readonly string _graphBaseUrl;
     private readonly string _authorityHost;
     private readonly string[] _requiredScopes;
-    private GraphServiceClient? _cachedClient;
-    private string? _cachedTenantId;
+    private readonly IAuthThrottleAndMonitorService? _authThrottle;
+    private readonly SemaphoreSlim _clientLock = new(1, 1);
+    private readonly Dictionary<string, GraphServiceClient> _cachedClients = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
 
     private static readonly string[] RequiredScopes = AuthenticationConstants.BlueprintInteractiveAuthScopes;
 
@@ -42,7 +47,8 @@ public sealed class InteractiveGraphAuthService
         Func<string, string, TokenCredential>? credentialFactory = null,
         Func<Task<string?>>? loginHintResolver = null,
         string? graphBaseUrl = null,
-        string? authorityHost = null)
+        string? authorityHost = null,
+        IAuthThrottleAndMonitorService? authThrottle = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
@@ -65,6 +71,7 @@ public sealed class InteractiveGraphAuthService
         _loginHintResolver = loginHintResolver ?? ResolveAzLoginHintAsync;
         _graphBaseUrl = ConfigConstants.NormalizeGraphBaseUrl(graphBaseUrl);
         _authorityHost = ConfigConstants.NormalizeAuthorityHost(authorityHost);
+        _authThrottle = authThrottle;
         _requiredScopes = RequiredScopes
             .Select(scope => scope.Replace(
                 AuthenticationConstants.MicrosoftGraphResourceUri,
@@ -85,83 +92,159 @@ public sealed class InteractiveGraphAuthService
         string tenantId,
         CancellationToken cancellationToken = default)
     {
-        // Return cached client if available for the same tenant
-        if (_cachedClient != null && _cachedTenantId == tenantId)
-        {
-            _logger.LogDebug("Reusing cached Graph client for tenant {TenantId}", tenantId);
-            return _cachedClient;
-        }
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
-        _logger.LogInformation("Authenticating to Microsoft Graph...");
-
-        // Eagerly acquire a token so authentication failures are detected here rather than
-        // surfacing later from inside GraphServiceClient's lazy token acquisition.
-        // Resolve credential inside try/catch so factory exceptions are wrapped consistently.
-        var tokenContext = new TokenRequestContext(_requiredScopes);
-        TokenCredential? credential = null;
+        // Serialize cache-miss initialization so concurrent callers never race and dispose an active client.
+        await _clientLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // Resolve the current az CLI user so MSAL/WAM targets the correct identity.
-            var loginHint = await _loginHintResolver();
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-            // Resolve credential: use injected factory (for tests) or default MsalBrowserCredential
-            credential = _credentialFactory?.Invoke(_clientAppId, tenantId)
-                ?? new MsalBrowserCredential(
-                    _clientAppId,
-                    tenantId,
-                    redirectUri: null,
-                    _logger,
-                    authority: $"{_authorityHost}/{tenantId}",
-                    loginHint: loginHint);
+            if (_cachedClients.TryGetValue(tenantId, out var cachedClient))
+            {
+                _logger.LogDebug("Reusing cached Graph client for tenant {TenantId}", tenantId);
+                return cachedClient;
+            }
 
-            await credential.GetTokenAsync(tokenContext, cancellationToken);
+            _logger.LogInformation("Authenticating to Microsoft Graph...");
+
+            var tokenContext = new TokenRequestContext(_requiredScopes);
+            TokenCredential? credential = null;
+            try
+            {
+                var loginHint = await _loginHintResolver();
+
+                credential = _credentialFactory?.Invoke(_clientAppId, tenantId)
+                    ?? new MsalBrowserCredential(
+                        _clientAppId,
+                        tenantId,
+                        redirectUri: null,
+                        _logger,
+                        authority: $"{_authorityHost}/{tenantId}",
+                        loginHint: loginHint,
+                        authThrottle: _authThrottle);
+
+                await credential.GetTokenAsync(tokenContext, cancellationToken);
+            }
+            catch (RateLimitExceededException)
+            {
+                throw;
+            }
+            catch (MsalAuthenticationFailedException ex) when (ex.Message.Contains("invalid_grant", StringComparison.Ordinal))
+            {
+                ThrowInsufficientPermissionsException(ex);
+                throw;
+            }
+            catch (MsalAuthenticationFailedException ex) when (
+                ex.Message.Contains("localhost", StringComparison.Ordinal) ||
+                ex.Message.Contains("connection", StringComparison.Ordinal) ||
+                ex.Message.Contains("redirect_uri", StringComparison.Ordinal))
+            {
+                _logger.LogError("Browser authentication failed due to connectivity issue: {Message}", ex.Message);
+                throw new GraphApiException(
+                    "Browser authentication",
+                    $"Authentication failed due to connectivity issue: {ex.Message}. Please ensure you have network connectivity.",
+                    isPermissionIssue: false);
+            }
+            catch (Microsoft.Identity.Client.MsalServiceException ex) when (ex.ErrorCode == "access_denied")
+            {
+                _logger.LogDebug("Authentication was denied or cancelled by user (access_denied)");
+                throw new GraphApiException(
+                    "Interactive browser authentication",
+                    "Authentication was denied or cancelled by the user",
+                    isPermissionIssue: false);
+            }
+            catch (Exception ex)
+            {
+                var isCanceled = ex.Message.Contains("cancel", StringComparison.OrdinalIgnoreCase);
+                if (!isCanceled)
+                    _logger.LogError("Failed to authenticate to Microsoft Graph: {Message}", ex.Message);
+                throw new GraphApiException(
+                    "Browser authentication",
+                    $"Authentication failed: {ex.Message}",
+                    isPermissionIssue: false);
+            }
+
+            _logger.LogInformation("Successfully authenticated to Microsoft Graph!");
+
+            // Remove Kiota's RetryHandler so RateLimitingHttpHandler is the single owner of bounded 429/503/504 retries and timeouts.
+            var graphHandlers = GraphClientFactory.CreateDefaultHandlers();
+            for (int i = graphHandlers.Count - 1; i >= 0; i--)
+            {
+                if (graphHandlers[i] is RetryHandler)
+                {
+                    graphHandlers[i].Dispose();
+                    graphHandlers.RemoveAt(i);
+                }
+            }
+
+            graphHandlers.Add(HttpClientFactory.CreateRateLimitingHandler());
+
+            HttpClient? httpClient = null;
+            GraphServiceClient? graphClient = null;
+            try
+            {
+                httpClient = GraphClientFactory.Create(graphHandlers);
+                httpClient.Timeout = Timeout.InfiniteTimeSpan;
+
+                var allowedHost = new Uri(_graphBaseUrl).Host;
+                var authProvider = new AzureIdentityAuthenticationProvider(
+                    credential!,
+                    allowedHosts: [allowedHost],
+                    scopes: _requiredScopes);
+                var adapter = new OwnedHttpClientGraphRequestAdapter(authProvider, httpClient);
+                graphClient = new GraphServiceClient(adapter, $"{_graphBaseUrl}/{GraphApiConstants.Versions.V1}");
+            }
+            catch
+            {
+                graphClient?.Dispose();
+                httpClient?.Dispose();
+                throw;
+            }
+
+            // Retain per-tenant clients until service disposal so switching tenants never disposes an active caller's client.
+            _cachedClients[tenantId] = graphClient;
+
+            return graphClient;
         }
-        catch (MsalAuthenticationFailedException ex) when (ex.Message.Contains("invalid_grant", StringComparison.Ordinal))
+        finally
         {
-            ThrowInsufficientPermissionsException(ex);
-            throw; // Unreachable but required for compiler
+            if (!_disposed)
+            {
+                _clientLock.Release();
+            }
         }
-        catch (MsalAuthenticationFailedException ex) when (
-            ex.Message.Contains("localhost", StringComparison.Ordinal) ||
-            ex.Message.Contains("connection", StringComparison.Ordinal) ||
-            ex.Message.Contains("redirect_uri", StringComparison.Ordinal))
-        {
-            _logger.LogError("Browser authentication failed due to connectivity issue: {Message}", ex.Message);
-            throw new GraphApiException(
-                "Browser authentication",
-                $"Authentication failed due to connectivity issue: {ex.Message}. Please ensure you have network connectivity.",
-                isPermissionIssue: false);
-        }
-        catch (Microsoft.Identity.Client.MsalServiceException ex) when (ex.ErrorCode == "access_denied")
-        {
-            _logger.LogDebug("Authentication was denied or cancelled by user (access_denied)");
-            throw new GraphApiException(
-                "Interactive browser authentication",
-                "Authentication was denied or cancelled by the user",
-                isPermissionIssue: false);
-        }
-        catch (Exception ex)
-        {
-            var isCanceled = ex.Message.Contains("cancel", StringComparison.OrdinalIgnoreCase);
-            if (!isCanceled)
-                _logger.LogError("Failed to authenticate to Microsoft Graph: {Message}", ex.Message);
-            throw new GraphApiException(
-                "Browser authentication",
-                $"Authentication failed: {ex.Message}",
-                isPermissionIssue: false);
-        }
+    }
 
-        // Token acquired successfully — log and construct the client.
-        // MsalBrowserCredential caches the MSAL account, so subsequent GetTokenAsync calls
-        // from GraphServiceClient will hit the silent cache without re-prompting.
-        _logger.LogInformation("Successfully authenticated to Microsoft Graph!");
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
 
-        var graphClient = new GraphServiceClient(credential!, _requiredScopes);
-        graphClient.RequestAdapter.BaseUrl = $"{_graphBaseUrl}/{GraphApiConstants.Versions.V1}";
-        _cachedClient = graphClient;
-        _cachedTenantId = tenantId;
+        _disposed = true;
+        foreach (var client in _cachedClients.Values)
+        {
+            client.Dispose();
+        }
+        _cachedClients.Clear();
+        _clientLock.Dispose();
+    }
 
-        return graphClient;
+    private sealed class OwnedHttpClientGraphRequestAdapter(
+        AzureIdentityAuthenticationProvider authenticationProvider,
+        HttpClient httpClient) : BaseGraphRequestAdapter(authenticationProvider, httpClient: httpClient)
+    {
+        private readonly HttpClient _ownedHttpClient = httpClient;
+        private int _disposed;
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _ownedHttpClient.Dispose();
+            }
+        }
     }
 
     private void ThrowInsufficientPermissionsException(Exception innerException)

@@ -130,14 +130,19 @@ public class CreateInstanceCommand
                 var scopesForAgent = await ManifestHelper.GetRequiredScopesAsync(manifestPath);
 
                 // clientId must be the *service principal objectId* of the agentic app
-                var agenticAppSpObjectId = await graphApiService.LookupServicePrincipalByAppIdAsync(
-                    instanceConfig.TenantId,
-                    instanceConfig.AgenticAppId ?? string.Empty
-                ) ?? throw new InvalidOperationException($"Service Principal not found for agentic app Id {instanceConfig.AgenticAppId}");
-
+                string agenticAppSpObjectId;
+                string agent365ToolsResourceSpObjectId;
                 var resourceAppId = ConfigConstants.GetAgent365ToolsResourceAppId(instanceConfig.Environment);
-                var agent365ToolsResourceSpObjectId = await graphApiService.LookupServicePrincipalByAppIdAsync(instanceConfig.TenantId, resourceAppId)
-                    ?? throw new InvalidOperationException("Agent 365 Tools Service Principal not found for appId " + resourceAppId);
+                using (graphApiService.BeginSteadyStateLookupScope())
+                {
+                    agenticAppSpObjectId = await graphApiService.LookupServicePrincipalByAppIdAsync(
+                        instanceConfig.TenantId,
+                        instanceConfig.AgenticAppId ?? string.Empty
+                    ) ?? throw new InvalidOperationException($"Service Principal not found for agentic app Id {instanceConfig.AgenticAppId}");
+
+                    agent365ToolsResourceSpObjectId = await graphApiService.LookupServicePrincipalByAppIdAsync(instanceConfig.TenantId, resourceAppId)
+                        ?? throw new InvalidOperationException("Agent 365 Tools Service Principal not found for appId " + resourceAppId);
+                }
 
                 var mcpGrantOk = await graphApiService.CreateOrUpdateOauth2PermissionGrantAsync(
                     instanceConfig.TenantId,
