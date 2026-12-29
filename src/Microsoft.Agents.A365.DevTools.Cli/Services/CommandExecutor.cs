@@ -29,7 +29,7 @@ public class CommandExecutor
         bool suppressErrorLogging = false,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogDebug("Executing: {Command} {Arguments}", command, arguments);
+        _logger.LogDebug("Executing: {Command} {Arguments}", command, LogRedactionService.SanitizeRuntimeLogLine(arguments));
 
         var fileName = command;
         var fileArguments = arguments;
@@ -65,7 +65,8 @@ public class CommandExecutor
                 if (args.Data != null)
                 {
                     outputBuilder.AppendLine(args.Data);
-                    _logger.LogTrace(args.Data);
+                    if (_logger.IsEnabled(LogLevel.Trace))
+                        _logger.LogTrace("{Line}", LogRedactionService.SanitizeRuntimeLogLine(args.Data));
                 }
             };
 
@@ -74,7 +75,8 @@ public class CommandExecutor
                 if (args.Data != null)
                 {
                     errorBuilder.AppendLine(args.Data);
-                    _logger.LogTrace(args.Data);
+                    if (_logger.IsEnabled(LogLevel.Trace))
+                        _logger.LogTrace("{Line}", LogRedactionService.SanitizeRuntimeLogLine(args.Data));
                 }
             };
         }
@@ -136,7 +138,7 @@ public class CommandExecutor
         IReadOnlyDictionary<string, string?>? environmentOverrides = null,
         bool redirectOutput = true)
     {
-        _logger.LogDebug("Executing with streaming: {Command} {Arguments} (Interactive={Interactive}, RedirectOutput={RedirectOutput})", command, arguments, interactive, redirectOutput);
+        _logger.LogDebug("Executing with streaming: {Command} {Arguments} (Interactive={Interactive}, RedirectOutput={RedirectOutput})", command, LogRedactionService.SanitizeRuntimeLogLine(arguments), interactive, redirectOutput);
 
         var fileName = command;
         var fileArguments = arguments;

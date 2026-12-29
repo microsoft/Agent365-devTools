@@ -429,4 +429,449 @@ public class LogRedactionServiceTests
         result.IdsRedacted.Should().Be(2,
             because: "the tenant ID and blueprint SP ID are the only IDs that should be counted as redactions");
     }
+
+    [Fact]
+    public void HashIdentifier_IsDeterministicCaseInsensitiveAndIdempotent()
+    {
+        var lower = LogRedactionService.HashIdentifier("tid", "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520");
+        var upper = LogRedactionService.HashIdentifier("tid", "BC51DDF2-9C8B-45E7-8E08-C7AC238F6520");
+        var secondPass = LogRedactionService.HashIdentifier("tid", lower);
+
+        lower.Should().MatchRegex("^tid:[0-9a-f]{8}$",
+            because: "pseudonyms must use the deterministic <prefix>:<8-hex> format");
+        upper.Should().Be(lower,
+            because: "identifiers differing only by case must produce the same pseudonym for log correlation");
+        secondPass.Should().Be(lower,
+            because: "repeated redaction passes must be idempotent so call-site and file-logger sanitization match (Rule 5)");
+    }
+
+    [Theory]
+    [InlineData(null, "(none)")]
+    [InlineData("", "(none)")]
+    [InlineData("   ", "(none)")]
+    [InlineData("(unknown)", "(unknown)")]
+    [InlineData("(none)", "(none)")]
+    [InlineData("<name>", "<name>")]
+    [InlineData("<tenant-id>", "<tenant-id>")]
+    public void HashIdentifier_PreservesEmptySentinelsAndDocPlaceholders(string? input, string expected)
+    {
+        LogRedactionService.HashIdentifier("agent", input).Should().Be(expected,
+            because: "absent-value sentinels and CLI help placeholders carry no sensitive data and must remain legible");
+    }
+
+    [Fact]
+    public void HashIdentifier_WithWhitespacePrefix_ThrowsArgumentException()
+    {
+        var act = () => LogRedactionService.HashIdentifier("  ", "value");
+
+        act.Should().Throw<ArgumentException>(
+            because: "non-nullable string parameters that must be non-empty require ThrowIfNullOrWhiteSpace (Rule 3)");
+    }
+
+    [Fact]
+    public void RedactObjectId_PreservesWellKnownPublicAppIds_AndHashesTenantGuids()
+    {
+        const string tenantObjectId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+
+        LogRedactionService.RedactObjectId(AuthenticationConstants.WellKnownClientAppId)
+            .Should().Be(AuthenticationConstants.WellKnownClientAppId,
+                because: "the first-party Agent 365 CLI app ID is a public Microsoft constant safe for security monitoring");
+        LogRedactionService.RedactObjectId(AuthenticationConstants.A365ManagerAppId)
+            .Should().Be(AuthenticationConstants.A365ManagerAppId,
+                because: "the Agent 365 manager app ID is a public Microsoft constant");
+        LogRedactionService.RedactObjectId(tenantObjectId)
+            .Should().MatchRegex("^obj:[0-9a-f]{8}$",
+                because: "tenant-specific object IDs must be pseudonymized before reaching runtime logs");
+    }
+
+    [Fact]
+    public void SanitizeRuntimeLogLine_RedactsTokensUpnsTenantsAgentNamesODataAndCliFlags_WhilePreservingDiagnostics()
+    {
+        const string correlationId = "3b3c813b-b994-46e8-a276-1d6d2233bafd";
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string objId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+        const string upn = "alice@contoso.onmicrosoft.com";
+        const string jwt = "eyJhbGciOiJSUzI1NiJ9.eyJ1cG4iOiJhbGljZUBjb250b3NvLmNvbSJ9.sig123";
+
+        var line =
+            $"CorrelationId: {correlationId} | " +
+            $"Authorization: Bearer opaque_secret_token_1234567890 | " +
+            $"jwt={jwt} | user={upn} | domain=contoso.onmicrosoft.com | " +
+            $"url=https://login.microsoftonline.com/{tenantId}/adminconsent?client_id={objId} | " +
+            $"graph=https://graph.microsoft.com/v1.0/applications?$filter=displayName%20eq%20%27PayrollBot%20Blueprint%27 | " +
+            $"cmd=pwsh -Command \"Connect-MgGraph -TenantId '{tenantId}' -ClientId '{AuthenticationConstants.WellKnownClientAppId}'\" | " +
+            @"path=C:\Users\alice\a365.config.json | hint=a365 cleanup --agent-name <name>";
+
+        var sanitized = LogRedactionService.SanitizeRuntimeLogLine(line);
+
+        sanitized.Should().Contain(correlationId,
+            because: "CorrelationId must be preserved verbatim for forensic trace correlation");
+        sanitized.Should().Contain(AuthenticationConstants.WellKnownClientAppId,
+            because: "well-known first-party public app IDs must remain visible for security monitoring");
+        sanitized.Should().Contain("--agent-name <name>",
+            because: "documentation placeholders in CLI guidance must not be hashed");
+        sanitized.Should().Contain("Bearer <REDACTED>",
+            because: "opaque Bearer tokens must be redacted from local runtime logs");
+        sanitized.Should().Contain("<JWT-TOKEN>",
+            because: "JWT tokens must be redacted from local runtime logs");
+
+        sanitized.Should().NotContain("opaque_secret_token_1234567890",
+            because: "raw Bearer tokens must never survive in runtime logs");
+        sanitized.Should().NotContain("eyJhbGciOiJSUzI1NiJ9",
+            because: "raw JWT tokens must never survive in runtime logs");
+        sanitized.Should().NotContain(upn,
+            because: "raw UPNs/login hints must never survive in runtime logs");
+        sanitized.Should().NotContain("contoso.onmicrosoft.com",
+            because: "domain-form tenant identifiers must never survive in runtime logs");
+        sanitized.Should().NotContain(tenantId,
+            because: "raw tenant GUIDs must never survive in runtime logs");
+        sanitized.Should().NotContain(objId,
+            because: "raw tenant object GUIDs must never survive in runtime logs");
+        sanitized.Should().NotContain("PayrollBot",
+            because: "agent display names in Graph OData filter URLs must be pseudonymized");
+        sanitized.Should().NotContain(@"\alice\",
+            because: "OS path usernames must be pseudonymized in runtime logs");
+    }
+
+    [Fact]
+    public void Redact_StandaloneTenantDomainAndAlreadyPseudonymizedUser_HandledConsistently()
+    {
+        var log = "[INF] Tenant: contoso.onmicrosoft.com\n[INF] File: C:\\Users\\user:a1b2c3d4\\a365.config.json";
+
+        var result = _sut.Redact(log, Source);
+
+        result.RedactedContent.Should().NotContain("contoso.onmicrosoft.com",
+            because: "exported logs must redact standalone domain-form tenant identifiers as well as GUIDs");
+        result.RedactedContent.Should().Contain(@"C:\Users\user:a1b2c3d4\a365.config.json",
+            because: "already-pseudonymized runtime OS username tokens should not be double-redacted on export");
+        result.UsernamesRedacted.Should().Be(0,
+            because: "already-pseudonymized runtime username tokens must not inflate the export redaction count");
+    }
+
+    [Fact]
+    public void SanitizeRuntimeLogLine_ColonDelimitersAndBundledShortAgentName_RedactedWithoutBreakingPowerShellFlags()
+    {
+        var line =
+            "a365 cleanup --agent-name:AlphaBot -n:BetaBot -nGammaBot --tenant-id:example.org --auth-token:rawsecret | " +
+            "pwsh -NoProfile -NonInteractive -Command \"Install-Module -Name 'Microsoft.Graph.Authentication'\"";
+
+        var sanitized = LogRedactionService.SanitizeRuntimeLogLine(line);
+
+        sanitized.Should().NotContain("AlphaBot",
+            because: "colon-delimited --agent-name:X must be redacted in runtime log lines");
+        sanitized.Should().NotContain("BetaBot",
+            because: "colon-delimited -n:X must be redacted in runtime log lines");
+        sanitized.Should().NotContain("GammaBot",
+            because: "attached short option -nX must be redacted in runtime log lines");
+        sanitized.Should().NotContain("example.org",
+            because: "colon-delimited --tenant-id:example.org must be redacted in runtime log lines");
+        sanitized.Should().NotContain("rawsecret",
+            because: "colon-delimited --auth-token:secret must be redacted in runtime log lines");
+        sanitized.Should().Contain("--auth-token:<redacted>",
+            because: "secret CLI options must use the <redacted> placeholder");
+        sanitized.Should().Contain("-NoProfile -NonInteractive",
+            because: "case-sensitive lowercase -n matching must not corrupt PowerShell -NoProfile/-NonInteractive flags");
+        sanitized.Should().Contain("-Name 'Microsoft.Graph.Authentication'",
+            because: "case-sensitive lowercase -n matching must not corrupt PowerShell -Name parameters");
+    }
+
+    [Theory]
+    [InlineData("https://login.microsoftonline.com/example.org/adminconsent?client_id=f54280f4-395e-4ea8-9e48-bf2d4952aa14")]
+    [InlineData("https://login.microsoftonline.us/agency.example.gov/v2.0")]
+    [InlineData("https://login.partner.microsoftonline.cn/contoso.cn/oauth2/v2.0/token")]
+    [InlineData("https://sts.windows.net/example.org/")]
+    public void AuthorityHosts_CustomVerifiedTenantDomain_RedactedInRuntimeAndExport(string url)
+    {
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine($"[WRN]   {url}");
+        var exported = _sut.Redact($"[WRN]   {url}", Source);
+
+        runtime.Should().NotContain("example.org",
+            because: "custom verified tenant domains on supported authority hosts must be redacted in runtime logs");
+        runtime.Should().NotContain("agency.example.gov",
+            because: "custom verified tenant domains on US Gov authority hosts must be redacted in runtime logs");
+        runtime.Should().NotContain("contoso.cn",
+            because: "custom verified tenant domains on China authority hosts must be redacted in runtime logs");
+        runtime.Should().Contain("tid:",
+            because: "authority-host tenant segments must be replaced with deterministic tid:<8-hex> pseudonyms");
+
+        exported.RedactedContent.Should().NotContain("example.org",
+            because: "custom verified tenant domains on supported authority hosts must also be redacted in logs export");
+        exported.RedactedContent.Should().NotContain("agency.example.gov",
+            because: "US Gov custom tenant domains must also be redacted in logs export");
+        exported.RedactedContent.Should().NotContain("contoso.cn",
+            because: "China cloud custom tenant domains must also be redacted in logs export");
+        exported.IdsRedacted.Should().Be(1,
+            because: "the custom tenant domain segment must be counted in the export summary");
+    }
+
+    [Theory]
+    [InlineData("common")]
+    [InlineData("organizations")]
+    [InlineData("consumers")]
+    public void AuthorityHosts_SharedTenantAliases_PreservedInRuntimeAndExport(string alias)
+    {
+        var url = $"https://login.microsoftonline.com/{alias}/oauth2/nativeclient";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(url);
+        var exported = _sut.Redact(url, Source);
+
+        runtime.Should().Contain($"/{alias}/",
+            because: "shared multi-tenant authority aliases do not identify any customer tenant");
+        exported.RedactedContent.Should().Contain($"/{alias}/",
+            because: "shared multi-tenant authority aliases must remain readable in exported logs");
+        exported.IdsRedacted.Should().Be(0,
+            because: "preserved shared authority aliases must not be counted as redactions");
+    }
+
+    [Fact]
+    public void EmailsAndUpns_B2BGuestApostropheAndUrlEncoded_RedactedInRuntimeAndExport()
+    {
+        const string b2bUpn = "alice_fabrikam.com#EXT#@contoso.onmicrosoft.com";
+        const string apostropheEmail = "o'brien@contoso.com";
+        const string encodedEmail = "alice%40contoso.com";
+        const string plainEmail = "alice@contoso.com";
+
+        var log =
+            $"[DBG] B2B: {b2bUpn}\n" +
+            $"[DBG] Quoted: '{apostropheEmail}'\n" +
+            $"[DBG] Encoded: https://graph.microsoft.com/v1.0/users/{encodedEmail} | Plain: {plainEmail}";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        runtime.Should().NotContain("alice_fabrikam.com",
+            because: "the entire B2B #EXT# guest UPN local part must be redacted, not just the suffix");
+        runtime.Should().NotContain("#EXT#",
+            because: "no fragment of a B2B guest UPN may survive in runtime logs");
+        runtime.Should().NotContain("o'brien@contoso.com",
+            because: "UPNs containing apostrophes must be fully redacted");
+        runtime.Should().Contain($"'{LogRedactionService.RedactUserIdentifier(apostropheEmail)}'",
+            because: "surrounding quotes around an apostrophe email must remain intact");
+        runtime.Should().NotContain(encodedEmail,
+            because: "URL-encoded %40 emails must be redacted");
+        runtime.Should().Contain($"/users/{LogRedactionService.RedactUserIdentifier(plainEmail)}",
+            because: "URL-encoded and plain forms of the same email must map to the same deterministic pseudonym");
+
+        exported.RedactedContent.Should().NotContain("alice_fabrikam.com",
+            because: "logs export must redact B2B guest UPNs completely");
+        exported.RedactedContent.Should().NotContain("o'brien@contoso.com",
+            because: "logs export must redact emails with apostrophes");
+        exported.RedactedContent.Should().NotContain(encodedEmail,
+            because: "logs export must redact URL-encoded %40 emails");
+        exported.EmailsRedacted.Should().Be(3,
+            because: "alice%40contoso.com and alice@contoso.com normalize to one distinct email alongside B2B and o'brien");
+    }
+
+    [Fact]
+    public void PathUsernames_SpacedProfileNames_RedactedCompletelyInRuntimeAndExport()
+    {
+        var log =
+            @"[INF] Windows: C:\Users\Example User\AppData\Local\Microsoft.Agents.A365.DevTools.Cli\logs\a365.cleanup.log" + "\n" +
+            "[INF] macOS:   /Users/John Doe/code/project/appsettings.json\n" +
+            "[INF] Two:     /Users/alice and /Users/bob/project";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, @"C:\Users\Example User\AppData\Local\a365.cleanup.log");
+
+        runtime.Should().NotContain("Example",
+            because: "the first segment of a spaced Windows profile name must not survive");
+        runtime.Should().NotContain(" User\\",
+            because: "the trailing segment of a spaced Windows profile name must not leak after redaction");
+        runtime.Should().Contain($@"C:\Users\{LogRedactionService.HashIdentifier("user", "Example User")}\AppData\Local\",
+            because: "the entire spaced Windows profile directory segment must be replaced atomically");
+        runtime.Should().NotContain("John",
+            because: "the first segment of a spaced macOS profile name must not survive");
+        runtime.Should().NotContain(" Doe/",
+            because: "the trailing segment of a spaced macOS profile name must not leak");
+        runtime.Should().Contain("/Users/user:",
+            because: "separate paths on one line must both be pseudonymized without swallowing intermediate prose");
+        runtime.Should().Contain(" and /Users/",
+            because: "prose between two separate user paths on one line must remain intact");
+
+        exported.RedactedContent.Should().NotContain("Example User",
+            because: "logs export must redact spaced profile names in both header and body (Rule 5)");
+        exported.RedactedContent.Should().NotContain(" User\\",
+            because: "spaced Windows profile suffixes must not leak in exported logs");
+        exported.RedactedContent.Should().NotContain("John Doe",
+            because: "spaced macOS profile names must be fully redacted in exported logs");
+        exported.RedactedContent.Should().Contain(@"C:\Users\<username-1>\AppData\Local\",
+            because: "same spaced Windows profile in body and header must share one alias");
+    }
+
+    [Fact]
+    public void Redact_MixedPreUpgradeAndPostUpgradeCleanupLog_ScrubsAllHistoricalIdentifiers()
+    {
+        var mixedLog =
+            "============================================================\n" +
+            "Command : a365 cleanup --agent-name LegacyFinanceBot --tenant-id example.org\n" +
+            "============================================================\n" +
+            "[2026-10-01 10:00:00.000] [INF]   Would delete blueprint application: LegacyFinanceBot Blueprint (48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[2026-10-01 10:00:01.000] [INF]   Name: LegacyFinanceBot Blueprint\n" +
+            "[2026-10-01 10:00:02.000] [INF]   Instance: LegacyFinanceBot Identity (SP: 06f722e1-3d94-471e-8758-d965ef268d5d)\n" +
+            "[2026-10-01 10:00:03.000] [INF] Deleting agent identity SP 06f722e1-3d94-471e-8758-d965ef268d5d for instance LegacyFinanceBot Identity...\n" +
+            "[2026-10-01 10:00:04.000] [INF]     Azure Messaging Endpoint: legacy-finance-bot\n" +
+            "[2026-10-01 10:00:05.000] [WRN] Blueprint 'LegacyFinanceBot Blueprint' not found in Entra.\n" +
+            "[2026-10-01 10:00:06.000] [INF] Deleting federated credential: legacy-finance-fic\n" +
+            "[2026-12-29 12:00:00.000] [INF]   Name: agent:a1b2c3d4\n" +
+            "[2026-12-29 12:00:01.000] [INF] Authentication context: API calls will use user upn:1234abcd in tenant tid:89abcdef\n";
+
+        var result = _sut.Redact(mixedLog, Source);
+
+        result.RedactedContent.Should().NotContain("LegacyFinanceBot",
+            because: "a365 logs export must scrub pre-C4 historical cleanup agent names across banners and preview lines");
+        result.RedactedContent.Should().NotContain("example.org",
+            because: "a365 logs export must scrub custom verified tenant domains in historical command banners");
+        result.RedactedContent.Should().NotContain("legacy-finance-bot",
+            because: "a365 logs export must scrub historical bot names from cleanup previews");
+        result.RedactedContent.Should().NotContain("legacy-finance-fic",
+            because: "a365 logs export must scrub historical federated credential names from cleanup logs");
+        result.RedactedContent.Should().NotContain("48e7c63c-15f8-42ff-9df9-7adb43889e34",
+            because: "historical blueprint GUIDs must remain redacted");
+        result.RedactedContent.Should().Contain("agent:a1b2c3d4",
+            because: "post-upgrade pseudonymized lines must pass through idempotently");
+        result.RedactedContent.Should().Contain("upn:1234abcd",
+            because: "post-upgrade user pseudonyms must pass through idempotently");
+        result.RedactedContent.Should().Contain("tid:89abcdef",
+            because: "post-upgrade tenant pseudonyms must pass through idempotently");
+    }
+
+    [Fact]
+    public void DiagnosticCorrelationIds_RealServerAndAuthFormats_PreservedInRuntimeAndExport()
+    {
+        const string serverCorrId = "11111111-2222-3333-4444-555555555555";
+        const string telemetryCorrId = "22222222-3333-4444-5555-666666666666";
+        const string traceIdWithSpace = "33333333-4444-5555-6666-777777777777";
+        const string corrIdWithSpace = "44444444-5555-6666-7777-888888888888";
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+
+        var log =
+            $"[ERR] Server correlation ID (x-ms-correlation-id): {serverCorrId}\n" +
+            $"[DBG] Telemetry server correlation ID: {telemetryCorrId}\n" +
+            $"[ERR] AADSTS error. Trace ID: {traceIdWithSpace} Correlation ID: {corrIdWithSpace}\n" +
+            $"[INF] Tenant: {tenantId}";
+
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, Source);
+
+        foreach (var diagnosticId in new[] { serverCorrId, telemetryCorrId, traceIdWithSpace, corrIdWithSpace })
+        {
+            runtime.Should().Contain(diagnosticId,
+                because: "real server/auth correlation and trace IDs must be preserved in runtime logs for incident investigation");
+            exported.RedactedContent.Should().Contain(diagnosticId,
+                because: "real server/auth correlation and trace IDs must be preserved in exported logs for support escalation");
+        }
+
+        runtime.Should().NotContain(tenantId,
+            because: "tenant IDs must still be redacted alongside preserved diagnostic correlation IDs");
+        exported.RedactedContent.Should().NotContain(tenantId,
+            because: "tenant IDs must still be redacted in exported logs");
+        exported.IdsRedacted.Should().Be(1,
+            because: "only the tenant ID (not the four diagnostic IDs) should be counted as a redacted ID");
+    }
+
+    [Fact]
+    public void SanitizeRuntimeLogLine_BundledShortOptionsAndTrailingBannerPunctuation_NoLeakAndNoDoubleHashing()
+    {
+        var expectedAlias = LogRedactionService.RedactAgentName("DemoAgent");
+        var bundled = LogRedactionService.SanitizeRuntimeLogLine("a365 cleanup -vnDemoAgent -vn OtherAgent -yn:ThirdAgent");
+
+        bundled.Should().NotContain("DemoAgent",
+            because: "attached bundled short options (-vnDemoAgent) must be pseudonymized");
+        bundled.Should().NotContain("OtherAgent",
+            because: "separated bundled short options (-vn OtherAgent) must be pseudonymized");
+        bundled.Should().NotContain("ThirdAgent",
+            because: "colon-delimited bundled short options (-yn:ThirdAgent) must be pseudonymized");
+        bundled.Should().Contain($"-vn{expectedAlias}",
+            because: "bundled -vn prefix must remain visible alongside the deterministic agent pseudonym");
+
+        var bannerLine = $"Running \"a365 setup all --agent-name {expectedAlias}\"...";
+        var secondPass = LogRedactionService.SanitizeRuntimeLogLine(bannerLine);
+        secondPass.Should().Be(bannerLine,
+            because: "trailing quote and ellipsis punctuation must not be swallowed into an already-pseudonymized token or trigger double-hashing");
+    }
+
+    [Fact]
+    public void PathUsernames_ApostrophesAndParenthesesInProfileNames_RedactedCompletelyInRuntimeAndExport()
+    {
+        const string winPath = @"C:\Users\Example O'Brien\AppData\Local\a365.cleanup.log";
+        const string winParenPath = @"C:\Users\Jane (Contractor)\AppData\Local\a365.setup.log";
+        const string unixPath = "/home/o'brien/project/appsettings.json";
+
+        var log = $"[INF] A: {winPath}\n[INF] B: {winParenPath}\n[INF] C: {unixPath}";
+        var runtime = LogRedactionService.SanitizeRuntimeLogLine(log);
+        var exported = _sut.Redact(log, winPath);
+
+        runtime.Should().NotContain("O'Brien",
+            because: "apostrophes in Windows profile names must not split the match and leak 'Brien");
+        runtime.Should().NotContain("Brien",
+            because: "no suffix of an apostrophe profile name may survive in runtime logs");
+        runtime.Should().NotContain("Contractor",
+            because: "parentheses in Windows profile names must be redacted completely");
+        runtime.Should().NotContain("o'brien",
+            because: "apostrophes in Unix /home/ profile names must be redacted completely");
+        runtime.Should().Contain($@"C:\Users\{LogRedactionService.HashIdentifier("user", "Example O'Brien")}\AppData\Local\",
+            because: "the complete profile segment including space and apostrophe must be hashed atomically");
+
+        exported.RedactedContent.Should().NotContain("O'Brien",
+            because: "exported logs and # Original: headers must not leak apostrophe profile names (Rule 5)");
+        exported.RedactedContent.Should().NotContain("Brien",
+            because: "no part of an apostrophe profile name may survive in exported logs");
+        exported.RedactedContent.Should().NotContain("Contractor",
+            because: "parenthesized profile names must be redacted completely in exported logs");
+        exported.RedactedContent.Should().NotContain("o'brien",
+            because: "Unix apostrophe profile names must be redacted in exported logs");
+        exported.UsernamesRedacted.Should().Be(3,
+            because: "three distinct profile names (with header reusing the Windows path alias) must be counted accurately");
+    }
+
+    [Fact]
+    public void Redact_PreUpgradeLogWithMultiwordBannersParenthesesFoundBlueprintCompactTenantAndDescription_FullyScrubbed()
+    {
+        var historicalLog =
+            "Command : a365 cleanup --agent-name Payroll Assistant (West) --tenant-id example.org\n" +
+            "[INF] Running \"a365 setup all --agent-name Payroll Assistant (West)\"...\n" +
+            "[DBG] Found blueprint: Payroll Assistant (West) Blueprint (ObjectId: 48e7c63c-15f8-42ff-9df9-7adb43889e34, AppId: 11111111-2222-3333-4444-555555555555)\n" +
+            "[DBG]   TenantId:        example.org\n" +
+            "[DBG] Body: {\"displayName\":\"Payroll Assistant (West)\",\"description\":\"Confidential Payroll Agent\"}\n" +
+            "[INF]   Will delete blueprint application: Payroll Assistant (West) Blueprint (48e7c63c-15f8-42ff-9df9-7adb43889e34)\n" +
+            "[INF]   Instance: Payroll Assistant (West) Identity (SP: 06f722e1-3d94-471e-8758-d965ef268d5d)\n" +
+            "[INF] Deleting linked agent identity SP 06f722e1-3d94-471e-8758-d965ef268d5d (Payroll Assistant (West) Identity)...\n";
+
+        var result = _sut.Redact(historicalLog, Source);
+
+        result.RedactedContent.Should().NotContain("Payroll",
+            because: "unquoted multiword banner values, Found blueprint, and parenthesized cleanup names must all be scrubbed on export");
+        result.RedactedContent.Should().NotContain("West",
+            because: "parentheses inside agent names must not prematurely terminate cleanup preview/instance redaction");
+        result.RedactedContent.Should().NotContain("Confidential",
+            because: "registration JSON description fields carrying agent names/descriptions must be redacted on export");
+        result.RedactedContent.Should().NotContain("example.org",
+            because: "compact TenantId: labels and command banners must redact custom verified tenant domains on export");
+    }
+
+    [Fact]
+    public void Redact_LineByLineTimeoutIsolation_ReplacesOnlyTimedOutLineAndAddsHeaderWarning()
+    {
+        var log =
+            "[INF] Line 1 user: alice@contoso.com\n" +
+            "[INF] Line 2 trigger-timeout bob@contoso.com\n" +
+            "[INF] Line 3 user: carol@contoso.com\n";
+
+        var result = _sut.RedactCore(log, Source, line =>
+        {
+            if (line.Contains("trigger-timeout", StringComparison.Ordinal))
+                throw new System.Text.RegularExpressions.RegexMatchTimeoutException(line, "pattern", TimeSpan.FromMilliseconds(1));
+        });
+
+        result.RedactedContent.Should().Contain("# WARNING: 1 line(s) replaced with <redaction-timeout> due to redaction timeout",
+            because: "operators must be warned in the export header when any line hits a regex timeout");
+        result.RedactedContent.Should().Contain("[INF] Line 1 user: <email-1>",
+            because: "lines before a timed-out line must still be redacted and preserved");
+        result.RedactedContent.Should().Contain(LogRedactionService.RedactionTimeoutPlaceholder,
+            because: "the pathological line must be replaced with the safe timeout marker rather than raw text");
+        result.RedactedContent.Should().Contain("[INF] Line 3 user: <email-2>",
+            because: "lines after a timed-out line must still be redacted and preserved instead of discarding the whole file");
+        result.RedactedContent.Should().NotContain("bob@contoso.com",
+            because: "raw sensitive data from the timed-out line must never leak into exported output");
+    }
 }

@@ -211,7 +211,8 @@ public class GraphApiService
     /// </param>
     public virtual async Task<string?> GetGraphAccessTokenAsync(string tenantId, bool forceRefresh = false, CancellationToken ct = default, bool useDeviceCode = false)
     {
-        _logger.LogDebug("Acquiring Graph API access token for tenant {TenantId}", tenantId);
+        var redactedTenant = LogRedactionService.RedactTenantId(tenantId);
+        _logger.LogDebug("Acquiring Graph API access token for tenant {TenantId}", redactedTenant);
         try
         {
             var resource = GraphApiConstants.GetResource(_graphBaseUrl);
@@ -231,7 +232,7 @@ public class GraphApiService
                     authorityHost: AuthorityHostOverride);
             if (!string.IsNullOrWhiteSpace(token))
             {
-                _logger.LogDebug("Graph API access token acquired successfully");
+                _logger.LogDebug("Graph API access token acquired successfully for tenant {TenantId}", redactedTenant);
                 return token;
             }
             _logger.LogError("Failed to acquire Graph API access token for tenant {TenantId}", tenantId);
@@ -357,8 +358,10 @@ public class GraphApiService
         {
             var effectiveScopes = hasScopes ? scopes! : [AuthenticationConstants.UserReadScope];
             _logger.LogDebug(
-                "Acquiring Graph token via token provider (clientId: {AppId}, scopes: {Scopes})",
-                CustomClientAppId, string.Join(", ", effectiveScopes));
+                "Acquiring Graph token via token provider (tenant: {TenantId}, clientId: {AppId}, scopes: {Scopes})",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(CustomClientAppId),
+                string.Join(", ", effectiveScopes));
             var loginHint = await ResolveLoginHintAsync(useDeviceCode);
             token = await _tokenProvider.GetMgGraphAccessTokenAsync(
                 tenantId, effectiveScopes, useDeviceCode, CustomClientAppId, ct, loginHint, forceRefresh,
@@ -750,6 +753,20 @@ public class GraphApiService
         }
     }
 
+    public enum GraphDeleteOutcome
+    {
+        Deleted,
+        AlreadyAbsent,
+        Failed
+    }
+
+    public static string FormatDeleteOutcome(GraphDeleteOutcome outcome) => outcome switch
+    {
+        GraphDeleteOutcome.Deleted => "deleted",
+        GraphDeleteOutcome.AlreadyAbsent => "already-absent",
+        _ => "failed"
+    };
+
     public async Task<bool> GraphDeleteAsync(
         string tenantId,
         string relativePath,
@@ -757,7 +774,20 @@ public class GraphApiService
         bool treatNotFoundAsSuccess = true,
         IEnumerable<string>? scopes = null)
     {
-        if (!await EnsureGraphHeadersAsync(tenantId, scopes: scopes, ct: ct)) return false;
+        var outcome = await GraphDeleteWithOutcomeAsync(tenantId, relativePath, ct, treatNotFoundAsSuccess, scopes);
+        return outcome == GraphDeleteOutcome.Deleted
+            || (treatNotFoundAsSuccess && outcome == GraphDeleteOutcome.AlreadyAbsent);
+    }
+
+    public virtual async Task<GraphDeleteOutcome> GraphDeleteWithOutcomeAsync(
+        string tenantId,
+        string relativePath,
+        CancellationToken ct = default,
+        bool treatNotFoundAsSuccess = true,
+        IEnumerable<string>? scopes = null)
+    {
+        if (!await EnsureGraphHeadersAsync(tenantId, scopes: scopes, ct: ct))
+            return GraphDeleteOutcome.Failed;
 
         var url = GraphApiConstants.BuildUrl(_graphBaseUrl, relativePath);
 
@@ -766,8 +796,12 @@ public class GraphApiService
             using var req = new HttpRequestMessage(HttpMethod.Delete, url);
             using var resp = await _httpClient.SendAsync(req, ct);
 
-            // 404 can be considered success for idempotent deletes
-            if (treatNotFoundAsSuccess && (int)resp.StatusCode == 404) return true;
+            // 404 is distinguished in audit logs while callers may still treat it as idempotent success.
+            if ((int)resp.StatusCode == 404)
+            {
+                if (treatNotFoundAsSuccess)
+                    return GraphDeleteOutcome.AlreadyAbsent;
+            }
 
             if (!resp.IsSuccessStatusCode)
             {
@@ -777,10 +811,10 @@ public class GraphApiService
                     _logger.LogError("Graph DELETE {Url} failed {Code}: {ErrorMessage}", url, (int)resp.StatusCode, errorMessage);
                 else
                     _logger.LogError("Graph DELETE {Url} failed {Code} {Reason}: {Body}", url, (int)resp.StatusCode, resp.ReasonPhrase, body);
-                return false;
+                return GraphDeleteOutcome.Failed;
             }
 
-            return true;
+            return GraphDeleteOutcome.Deleted;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1080,7 +1114,8 @@ public class GraphApiService
             using var resp = await _httpClient.SendAsync(request, ct);
             if (!resp.IsSuccessStatusCode)
             {
-                _logger.LogDebug("FindApplicationByDisplayName {Name} failed {Code}", displayName, (int)resp.StatusCode);
+                _logger.LogDebug("FindApplicationByDisplayName {DisplayName} failed {Code}",
+                    LogRedactionService.RedactAgentName(displayName), (int)resp.StatusCode);
                 return null;
             }
 
@@ -1092,7 +1127,8 @@ public class GraphApiService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Failed to find application by display name {Name}", displayName);
+            _logger.LogDebug(ex, "Failed to find application by display name {DisplayName}",
+                LogRedactionService.RedactAgentName(displayName));
             return null;
         }
     }
@@ -1160,7 +1196,8 @@ public class GraphApiService
                 using var resp = await _httpClient.SendAsync(request, ct);
                 if (!resp.IsSuccessStatusCode)
                 {
-                    _logger.LogDebug("FindApplicationAppIdsByDisplayName {Name} failed {Code}", displayName, (int)resp.StatusCode);
+                    _logger.LogDebug("FindApplicationAppIdsByDisplayName {DisplayName} failed {Code}",
+                        LogRedactionService.RedactAgentName(displayName), (int)resp.StatusCode);
                     return new ApplicationDisplayNameSearchResult(null, SignInFailed: false);
                 }
 
@@ -1185,7 +1222,8 @@ public class GraphApiService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Failed to find application by display name {Name}", displayName);
+            _logger.LogDebug(ex, "Failed to find application by display name {DisplayName}",
+                LogRedactionService.RedactAgentName(displayName));
             return new ApplicationDisplayNameSearchResult(null, SignInFailed: false);
         }
     }
@@ -1200,17 +1238,35 @@ public class GraphApiService
         string tenantId, string appId, CancellationToken ct = default, IEnumerable<string>? scopes = null,
         bool logWarningOnCreateFailure = true)
     {
+        var redactedTenant = LogRedactionService.RedactTenantId(tenantId);
+        var redactedAppId = LogRedactionService.RedactObjectId(appId);
+
         // Try existing
         var spId = await LookupServicePrincipalByAppIdAsync(tenantId, appId, ct, scopes);
-        if (!string.IsNullOrWhiteSpace(spId)) return spId;
+        if (!string.IsNullOrWhiteSpace(spId))
+        {
+            _logger.LogDebug(
+                "Service principal verified (tenant: {TenantId}, appId: {AppId}, spId: {SpId}, outcome: existing).",
+                redactedTenant, redactedAppId, LogRedactionService.RedactObjectId(spId));
+            return spId;
+        }
 
         // Create SP for this application (suppresses warning log when logWarningOnCreateFailure is false)
-        var created = await GraphPostAsync(tenantId, "/v1.0/servicePrincipals", new { appId }, ct, scopes,
+        using var created = await GraphPostAsync(tenantId, "/v1.0/servicePrincipals", new { appId }, ct, scopes,
             logWarningOnFailure: logWarningOnCreateFailure);
         if (created == null || !created.RootElement.TryGetProperty("id", out var idProp))
+        {
+            _logger.LogDebug(
+                "Service principal provisioning failed (tenant: {TenantId}, appId: {AppId}, outcome: failed).",
+                redactedTenant, redactedAppId);
             return null;
+        }
 
-        return idProp.GetString();
+        var createdSpId = idProp.GetString();
+        _logger.LogDebug(
+            "Service principal provisioned (tenant: {TenantId}, appId: {AppId}, spId: {SpId}, outcome: created).",
+            redactedTenant, redactedAppId, LogRedactionService.RedactObjectId(createdSpId));
+        return createdSpId;
     }
 
     /// <summary>
@@ -2071,8 +2127,16 @@ public class GraphApiService
         // an agent registration managed by another AppId."
         payload["managedByAppId"] = Constants.AuthenticationConstants.AgentXAppId;
 
-        _logger.LogDebug("POST {Url}", AgentRegistrationsPath);
-        _logger.LogDebug("Body: {Body}", JsonSerializer.Serialize(payload));
+        // Log a sanitized diagnostic projection instead of raw payload JSON (which carries agent description/displayName).
+        _logger.LogDebug(
+            "POST {Url} (registrationId: {RegistrationId}, displayName: {DisplayName}, blueprintId: {BlueprintId}, identityId: {IdentitySpId}, managedByAppId: {ManagedByAppId}, hasDescription: {HasDescription})",
+            AgentRegistrationsPath,
+            LogRedactionService.RedactObjectId(payload["id"]?.ToString()),
+            LogRedactionService.RedactAgentName(displayName),
+            LogRedactionService.RedactObjectId(blueprintId),
+            LogRedactionService.RedactObjectId(agentIdentityId),
+            Constants.AuthenticationConstants.AgentXAppId,
+            !string.IsNullOrWhiteSpace(description));
 
         var isRetry = false;
         var response = await _retryHelper.ExecuteWithRetryAsync<GraphResponse>(
@@ -2098,12 +2162,15 @@ public class GraphApiService
 
         if (response.IsSuccess)
         {
-            _logger.LogDebug("Agent registration response body: {Body}", response.Body);
-
             string? registrationId = null;
             if (response.Json != null && response.Json.RootElement.TryGetProperty("id", out var idProp))
                 registrationId = idProp.GetString();
             registrationId ??= payload["id"]?.ToString();
+
+            _logger.LogDebug(
+                "Agent registration succeeded (registrationId: {RegistrationId}, status: {StatusCode}).",
+                LogRedactionService.RedactObjectId(registrationId),
+                response.StatusCode);
 
             response.Json?.Dispose();
             return (registrationId, false);
@@ -2114,11 +2181,13 @@ public class GraphApiService
         // Extract the existing registration ID from the response body and return it.
         if (response.StatusCode == 409)
         {
-            _logger.LogDebug("Agent registration returned 409 Conflict (sourceAgentId already exists). Body: {Body}", response.Body);
-
             string? existingId = null;
             if (response.Json != null && response.Json.RootElement.TryGetProperty("id", out var existingIdProp))
                 existingId = existingIdProp.GetString();
+
+            _logger.LogDebug(
+                "Agent registration returned 409 Conflict (existingRegistrationId: {RegistrationId}).",
+                LogRedactionService.RedactObjectId(existingId));
 
             response.Json?.Dispose();
 
@@ -2164,12 +2233,18 @@ public class GraphApiService
 
         _logger.LogInformation("DELETE {GraphBaseUrl}{Path}/{RegistrationId}", _graphBaseUrl, AgentRegistrationsPath, registrationId);
 
-        return await GraphDeleteAsync(
+        var outcome = await GraphDeleteWithOutcomeAsync(
             tenantId,
             $"{AgentRegistrationsPath}/{registrationId}",
             ct,
             treatNotFoundAsSuccess: true,
             scopes: scopes);
+        _logger.LogDebug(
+            "Agent registration cleanup outcome (tenant: {TenantId}, registrationId: {RegistrationId}, outcome: {Outcome}).",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(registrationId),
+            FormatDeleteOutcome(outcome));
+        return outcome != GraphDeleteOutcome.Failed;
     }
 
     /// <summary>
@@ -2226,12 +2301,18 @@ public class GraphApiService
 
         _logger.LogInformation("DELETE {GraphBaseUrl}/beta/agentRegistry/agentInstances/{InstanceId}", _graphBaseUrl, instanceId);
 
-        return await GraphDeleteAsync(
+        var outcome = await GraphDeleteWithOutcomeAsync(
             tenantId,
             $"/beta/agentRegistry/agentInstances/{instanceId}",
             ct,
             treatNotFoundAsSuccess: true,
             scopes: scopes);
+        _logger.LogDebug(
+            "Agent instance cleanup outcome (tenant: {TenantId}, instanceId: {InstanceId}, outcome: {Outcome}).",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(instanceId),
+            FormatDeleteOutcome(outcome));
+        return outcome != GraphDeleteOutcome.Failed;
     }
 
     /// <summary>
@@ -2363,7 +2444,8 @@ public class GraphApiService
                     var scp = TryDecodeTokenClaim(previewToken, "scp");
                     var upn = TryDecodeTokenClaim(previewToken, "upn") ?? TryDecodeTokenClaim(previewToken, "unique_name");
                     _logger.LogDebug("Agent identity token scp : {Scp}", scp ?? "(missing)");
-                    _logger.LogDebug("Agent identity token upn : {Upn}", upn ?? "(missing)");
+                    _logger.LogDebug("Agent identity token upn : {Upn}",
+                        LogRedactionService.RedactUserIdentifier(upn ?? "(missing)"));
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

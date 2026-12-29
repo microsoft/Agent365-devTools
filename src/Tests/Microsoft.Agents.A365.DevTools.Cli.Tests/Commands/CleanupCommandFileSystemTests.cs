@@ -152,10 +152,175 @@ public class CleanupCommandFileSystemTests
             // Act
             var result = await command.InvokeAsync(new[] { "cleanup" });
 
-            // Assert
-            result.Should().Be(0, because: "cleanup exits 0 even when partial failures occur");
+            // Assert -- exit-code contract: partial cleanup failures must return exit code 1 while
+            // preserving a365.config.json so the operator can diagnose and retry.
+            result.Should().Be(1,
+                because: "failed resource deletion during full cleanup must exit 1 so callers and audit logs accurately reflect failure");
             File.Exists(configFilePath).Should().BeTrue(
                 because: "a365.config.json must be preserved when cleanup does not fully succeed");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalDir;
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CleanupInstance_WhenDeleteAgentIdentityFails_ExitsWithCode1PreservesConfigAndLogsFailedOutcome()
+    {
+        // Requirement update (Finding #2): instance cleanup routes identity SP and agent user deletion
+        // through AgentBlueprintService (Graph DELETE) rather than 'az ad app delete'.
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-cleanup-inst-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var originalDir = Environment.CurrentDirectory;
+        var genPath = Path.Combine(tempDir, "a365.generated.config.json");
+        var originalJson = """{"AgenticAppId":"37fc1c47-5eda-46ca-93b2-76baba49e605"}""";
+        await File.WriteAllTextAsync(genPath, originalJson);
+
+        var config = new Agent365Config
+        {
+            TenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520",
+            AgentBlueprintDisplayName = "DemoBot Blueprint",
+            AgentBlueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgenticUserId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42"
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<CleanupCommand>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var blueprintService = BuildAgentBlueprintService();
+        blueprintService.DeleteAgentIdentityAsync(config.TenantId, config.AgenticAppId!, Arg.Any<CancellationToken>())
+            .Returns(false);
+
+        try
+        {
+            Environment.CurrentDirectory = tempDir;
+            var command = CleanupCommand.CreateCommand(
+                logger, _mockConfigService, _mockBackendConfigurator,
+                _mockExecutor, blueprintService, _mockConfirmationProvider, _federatedCredentialService, _mockAuthValidator);
+
+            var result = await command.InvokeAsync(["cleanup", "instance", "--yes"]);
+
+            result.Should().Be(1,
+                because: "a failed identity SP deletion must fail cleanup instance instead of reporting success (Rule 4)");
+            (await File.ReadAllTextAsync(genPath)).Should().Be(originalJson,
+                because: "generated configuration must be preserved when instance cleanup fails");
+            loggedMessages.Should().Contain(m => m.Contains("outcome: failed", StringComparison.Ordinal),
+                because: "forensic audit logs must record outcome: failed when deletion fails");
+            loggedMessages.Should().NotContain(m => m.Contains("outcome: succeeded", StringComparison.Ordinal),
+                because: "forensic audit logs must never claim succeeded after a deletion failure");
+            await _mockExecutor.DidNotReceive().ExecuteAsync(
+                "az", Arg.Is<string>(a => a.Contains("ad app delete")),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalDir;
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CleanupAll_WhenAzUserDeleteFails_ThenRetriedWithAlreadyAbsent404_SucceedsOnRetry()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"a365-cleanup-retry-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var originalDir = Environment.CurrentDirectory;
+        var genPath = Path.Combine(tempDir, "a365.generated.config.json");
+        await File.WriteAllTextAsync(genPath, """{"AgenticUserId":"6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42"}""");
+
+        var config = new Agent365Config
+        {
+            TenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520",
+            AgentBlueprintDisplayName = "DemoBot Blueprint",
+            AgentBlueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34",
+            AgenticAppId = "37fc1c47-5eda-46ca-93b2-76baba49e605",
+            AgenticUserId = "6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42"
+        };
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<CleanupCommand>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        // Attempt 1: blueprint & identity delete succeed, az ad user delete fails with real error.
+        _mockExecutor.ExecuteAsync(
+                "az", Arg.Is<string>(a => a.Contains("ad user delete")),
+                Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new CommandResult { ExitCode = 1, StandardError = "Delete denied" }));
+
+        var blueprintService = BuildAgentBlueprintService();
+
+        try
+        {
+            Environment.CurrentDirectory = tempDir;
+            var command = CleanupCommand.CreateCommand(
+                logger, _mockConfigService, _mockBackendConfigurator,
+                _mockExecutor, blueprintService, _mockConfirmationProvider, _federatedCredentialService, _mockAuthValidator);
+
+            var firstResult = await command.InvokeAsync(["cleanup", "--yes"]);
+
+            firstResult.Should().Be(1,
+                because: "a failed az ad user delete during full cleanup must return exit code 1 (Rule 4)");
+            File.Exists(genPath).Should().BeTrue(
+                because: "local generated configuration must be preserved when az ad user delete fails");
+            loggedMessages.Should().Contain(m => m.Contains("outcome: failed", StringComparison.Ordinal),
+                because: "forensic audit logs must report outcome: failed on any resource deletion failure");
+
+            // Attempt 2 (retry): Entra resources are already gone (HTTP 404 -> AlreadyAbsent; az returns ResourceNotFound).
+            loggedMessages.Clear();
+            var retryGraph = Substitute.ForPartsOf<GraphApiService>(
+                Substitute.For<ILogger<GraphApiService>>(),
+                _mockExecutor,
+                (Func<Task<string?>>)(() => Task.FromResult<string?>(null)));
+            retryGraph.GraphDeleteWithOutcomeAsync(
+                    Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<bool>(), Arg.Any<IEnumerable<string>?>())
+                .Returns(Task.FromResult(GraphApiService.GraphDeleteOutcome.AlreadyAbsent));
+            var retryBlueprintService = new AgentBlueprintService(
+                Substitute.For<ILogger<AgentBlueprintService>>(),
+                retryGraph);
+            var retryFic = Substitute.For<FederatedCredentialService>(
+                Substitute.For<ILogger<FederatedCredentialService>>(),
+                retryGraph);
+
+            _mockExecutor.ExecuteAsync(
+                    "az", Arg.Is<string>(a => a.Contains("ad user delete")),
+                    Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(new CommandResult
+                {
+                    ExitCode = 1,
+                    StandardError = "ERROR: Request_ResourceNotFound: Resource '6a0f6b0e-5d1c-4c0e-9a3b-2f7d8e9c1b42' does not exist."
+                }));
+
+            var retryCommand = CleanupCommand.CreateCommand(
+                logger, _mockConfigService, _mockBackendConfigurator,
+                _mockExecutor, retryBlueprintService, _mockConfirmationProvider, retryFic, _mockAuthValidator);
+
+            var retryResult = await retryCommand.InvokeAsync(["cleanup", "--yes"]);
+
+            retryResult.Should().Be(0,
+                because: "retrying cleanup after a partial failure must treat 404 / ResourceNotFound as already-absent and succeed");
+            File.Exists(genPath).Should().BeFalse(
+                because: "once the retry succeeds cleanly, local generated config is backed up and removed");
+            loggedMessages.Should().Contain(m => m.Contains("alreadyAbsentIdentitySps: 1", StringComparison.Ordinal)
+                    && m.Contains("deletedIdentitySps: 0", StringComparison.Ordinal),
+                because: "a 404 retry must count the identity SP under alreadyAbsentIdentitySps rather than deletedIdentitySps");
+            loggedMessages.Should().Contain(m => m.Contains("was already absent in Entra ID", StringComparison.Ordinal),
+                because: "404 resources should be reported as already absent rather than claiming they were deleted");
+            loggedMessages.Should().NotContain(m => m.Contains("Agent blueprint application deleted successfully", StringComparison.Ordinal),
+                because: "a 404 blueprint delete must not emit contradictory 'deleted successfully' output");
         }
         finally
         {

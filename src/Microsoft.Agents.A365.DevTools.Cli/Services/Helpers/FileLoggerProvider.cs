@@ -1,18 +1,107 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services.Helpers;
 
 /// <summary>
 /// Simple file logger provider for structured log files.
-/// Writes log entries with timestamps and log levels.
-/// Always logs at Trace level for comprehensive debugging information.
+/// Writes sanitized log entries with timestamps and log levels so local runtime logs
+/// retain forensic correlation without recording raw tokens, UPNs, tenant IDs, agent names, or object IDs.
 /// </summary>
 public sealed class FileLoggerProvider : ILoggerProvider
 {
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+
+    private static readonly Regex PlaceholderPattern = new(
+        @"\{\{|\}\}|\{([^}:,]+)((?:,[^}:]+)?(?::[^}]+)?)\}",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex DiagnosticPrefixPattern = new(
+        @"(?:Trace\s*Id|Correlation\s*Id(?:\s*\(x-ms-correlation-id\))?|x-ms-correlation-id|request-id|client-request-id)[""']?\s*[:=]\s*[""']?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly HashSet<string> TenantPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TenantId",
+        "Tenant",
+        "OldTenant",
+        "NewTenant",
+        "ReturnedTenant",
+        "RequestedTenant"
+    };
+
+    private static readonly HashSet<string> UserPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "User",
+        "UserName",
+        "Upn",
+        "LoginHint",
+        "ReturnedUser",
+        "RequestedUser",
+        "Email",
+        "ManagerEmail"
+    };
+
+    private static readonly HashSet<string> AgentNamePropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AgentName",
+        "AgentDisplayName",
+        "BlueprintDisplayName",
+        "BlueprintName",
+        "InstanceDisplayName",
+        "DisplayName",
+        "BotName",
+        "AppName",
+        "CredentialName",
+        "PublicClients",
+        "A365Proxy"
+    };
+
+    private static readonly HashSet<string> ObjectIdPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BlueprintId",
+        "BlueprintAppId",
+        "BlueprintSpId",
+        "Blueprint",
+        "SpId",
+        "SpObjectId",
+        "IdentitySpId",
+        "UserId",
+        "AgentUserId",
+        "InstanceId",
+        "RegistrationId",
+        "RegId",
+        "ObjectId",
+        "StoredObjectId",
+        "SelectedObjectId",
+        "ResourceId",
+        "ResourceAppId",
+        "ResourceSpId",
+        "ClientSpId",
+        "ApplicationId",
+        "AppObjectId",
+        "ConfigId",
+        "ResolvedId",
+        "CachedId",
+        "OldId",
+        "NewId",
+        "ClientAppId",
+        "ClientId",
+        "AppId",
+        "BotId",
+        "MsiId",
+        "CredentialId",
+        "SubscriptionId",
+        "Id"
+    };
+
     private readonly string _filePath;
     private readonly LogLevel _minimumLevel;
     private readonly ConcurrentDictionary<string, FileLogger> _loggers = new();
@@ -79,11 +168,13 @@ public sealed class FileLoggerProvider : ILoggerProvider
                 return;
             }
 
-            var message = formatter(state, exception);
+            var message = FormatSanitizedMessage(state, exception, formatter);
             if (string.IsNullOrEmpty(message))
             {
                 return;
             }
+
+            var sanitizedMessage = LogRedactionService.SanitizeRuntimeLogLine(message);
 
             var logLevelString = logLevel switch
             {
@@ -97,11 +188,11 @@ public sealed class FileLoggerProvider : ILoggerProvider
             };
 
             var timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
-            var logEntry = $"[{timestamp}] [{logLevelString}] {message}";
+            var logEntry = $"[{timestamp}] [{logLevelString}] {sanitizedMessage}";
 
             if (exception != null)
             {
-                logEntry += Environment.NewLine + exception;
+                logEntry += Environment.NewLine + LogRedactionService.SanitizeRuntimeLogLine(exception.ToString());
             }
 
             // Thread-safe file writing
@@ -118,5 +209,156 @@ public sealed class FileLoggerProvider : ILoggerProvider
                 }
             }
         }
+
+        private static string FormatSanitizedMessage<TState>(
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (state is not IReadOnlyList<KeyValuePair<string, object?>> properties || properties.Count <= 1)
+            {
+                return formatter(state, exception);
+            }
+
+            string? originalFormat = null;
+            var hasSensitiveProperty = false;
+            for (var i = 0; i < properties.Count; i++)
+            {
+                var kvp = properties[i];
+                if (string.Equals(kvp.Key, "{OriginalFormat}", StringComparison.Ordinal))
+                {
+                    originalFormat = kvp.Value as string;
+                }
+                else if (IsSensitivePropertyKey(kvp.Key))
+                {
+                    hasSensitiveProperty = true;
+                }
+            }
+
+            if (!hasSensitiveProperty || string.IsNullOrEmpty(originalFormat))
+            {
+                return formatter(state, exception);
+            }
+
+            try
+            {
+                var positionalIndex = 0;
+                return PlaceholderPattern.Replace(originalFormat, match =>
+                {
+                    if (match.Value == "{{")
+                        return "{";
+                    if (match.Value == "}}")
+                        return "}";
+
+                    var key = match.Groups[1].Value;
+                    var formatSuffix = match.Groups[2].Value;
+
+                    object? rawValue = null;
+                    if (positionalIndex < properties.Count
+                        && string.Equals(properties[positionalIndex].Key, key, StringComparison.Ordinal))
+                    {
+                        rawValue = properties[positionalIndex].Value;
+                    }
+                    else
+                    {
+                        for (var i = 0; i < properties.Count; i++)
+                        {
+                            if (string.Equals(properties[i].Key, key, StringComparison.Ordinal))
+                            {
+                                rawValue = properties[i].Value;
+                                break;
+                            }
+                        }
+                    }
+
+                    positionalIndex++;
+
+                    var value = SanitizePropertyValue(key, rawValue, originalFormat, match.Index);
+                    if (value is null)
+                        return "(null)";
+
+                    return string.IsNullOrEmpty(formatSuffix)
+                        ? Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
+                        : string.Format(CultureInfo.InvariantCulture, $"{{0{formatSuffix}}}", value);
+                });
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Fail closed: never fall back to unredacted formatter output when sensitive properties exist.
+                return LogRedactionService.RedactionTimeoutPlaceholder;
+            }
+            catch
+            {
+                // Fail closed so sensitive structured properties are never written raw on a format error.
+                return "<log-formatting-redacted>";
+            }
+        }
+
+        private static bool IsSensitivePropertyKey(string key) =>
+            TenantPropertyNames.Contains(key)
+            || UserPropertyNames.Contains(key)
+            || AgentNamePropertyNames.Contains(key)
+            || ObjectIdPropertyNames.Contains(key)
+            || string.Equals(key, "Name", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "SubscriptionName", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "CommandLine", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "Args", StringComparison.OrdinalIgnoreCase);
+
+        private static object? SanitizePropertyValue(
+            string key,
+            object? value,
+            string originalFormat,
+            int placeholderIndex)
+        {
+            if (value is null)
+                return null;
+
+            var stringValue = Convert.ToString(value, CultureInfo.InvariantCulture);
+            if (string.IsNullOrWhiteSpace(stringValue))
+                return value;
+
+            if (string.Equals(key, "CommandLine", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "Args", StringComparison.OrdinalIgnoreCase))
+            {
+                return LogRedactionService.SanitizeRuntimeLogLine(stringValue);
+            }
+
+            if (TenantPropertyNames.Contains(key))
+                return LogRedactionService.RedactTenantId(stringValue);
+
+            if (UserPropertyNames.Contains(key))
+                return LogRedactionService.RedactUserIdentifier(stringValue);
+
+            if (string.Equals(key, "SubscriptionName", StringComparison.OrdinalIgnoreCase))
+                return LogRedactionService.HashIdentifier("sub", stringValue);
+
+            if (AgentNamePropertyNames.Contains(key))
+                return LogRedactionService.RedactAgentName(stringValue);
+
+            if (string.Equals(key, "Name", StringComparison.OrdinalIgnoreCase)
+                && IsSensitiveNameContext(originalFormat))
+            {
+                return LogRedactionService.RedactAgentName(stringValue);
+            }
+
+            if (ObjectIdPropertyNames.Contains(key))
+            {
+                // Preserve diagnostic IDs (e.g. "CorrelationId: {Id}") so traces remain linkable.
+                if (string.Equals(key, "Id", StringComparison.OrdinalIgnoreCase)
+                    && DiagnosticPrefixPattern.IsMatch(originalFormat[..placeholderIndex]))
+                {
+                    return value;
+                }
+
+                return LogRedactionService.RedactObjectId(stringValue);
+            }
+
+            return value;
+        }
+
+        private static bool IsSensitiveNameContext(string originalFormat) =>
+            originalFormat.Contains("blueprint", StringComparison.OrdinalIgnoreCase)
+            || originalFormat.Contains("federated credential", StringComparison.OrdinalIgnoreCase)
+            || originalFormat.Contains("FindApplication", StringComparison.OrdinalIgnoreCase);
     }
 }

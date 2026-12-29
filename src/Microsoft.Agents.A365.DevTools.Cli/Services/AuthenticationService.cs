@@ -148,7 +148,8 @@ public class AuthenticationService : IAuthenticationService
                 _logger.LogWarning(
                     "Authentication returned token for tenant {ReturnedTenant} but {RequestedTenant} is required. " +
                     "Clearing cached credentials and retrying...",
-                    returnedTid, tenantId);
+                    returnedTid,
+                    tenantId);
                 await ClearMsalCacheAsync();
                 // Retry once with the same parameters — MSAL disk cache is now empty so WAM
                 // gets a clean slate and will either pick the correct account or prompt.
@@ -179,7 +180,8 @@ public class AuthenticationService : IAuthenticationService
             {
                 _logger.LogDebug(
                     "Authentication returned token for {ReturnedUser} but {RequestedUser} was requested.",
-                    returnedUpn, userId);
+                    LogRedactionService.RedactUserIdentifier(returnedUpn),
+                    LogRedactionService.RedactUserIdentifier(userId));
             }
         }
 
@@ -269,12 +271,17 @@ public class AuthenticationService : IAuthenticationService
                 _logger.LogDebug("Token scope: {Scope}", scope);
             }
 
-            _logger.LogDebug("Authenticating for tenant: {TenantId}", effectiveTenantId);
-
             // Use provided client ID or default to PowerShell client ID
-            effectiveClientId = string.IsNullOrWhiteSpace(clientId) 
-                ? AuthenticationConstants.PowershellClientId 
+            effectiveClientId = string.IsNullOrWhiteSpace(clientId)
+                ? AuthenticationConstants.PowershellClientId
                 : clientId;
+
+            _logger.LogDebug(
+                "Starting sign-in for tenant {TenantId} (mode: {AuthMode}, clientApp: {ClientAppId}, loginHint: {LoginHint})",
+                LogRedactionService.RedactTenantId(effectiveTenantId),
+                useInteractiveBrowser ? "interactive" : "device-code",
+                LogRedactionService.RedactObjectId(effectiveClientId),
+                LogRedactionService.RedactUserIdentifier(loginHint));
 
             TokenCredential credential;
 
@@ -310,7 +317,11 @@ public class AuthenticationService : IAuthenticationService
                     effectiveClientId, effectiveTenantId, authorityHost);
                 tokenResult = await deviceCodeCredential.GetTokenAsync(tokenRequestContext, ct);
             }
-            _logger.LogDebug("Authentication successful!");
+            _logger.LogDebug(
+                "Sign-in succeeded (tenant: {TenantId}, clientApp: {ClientAppId}, expiresOn: {ExpiresOn:O})",
+                LogRedactionService.RedactTenantId(effectiveTenantId),
+                LogRedactionService.RedactObjectId(effectiveClientId),
+                tokenResult.ExpiresOn);
 
             return new TokenInfo
             {
@@ -682,22 +693,37 @@ public class AuthenticationService : IAuthenticationService
         string? fallbackUserId,
         string resourceUrl)
     {
-        var user = TryExtractUpnFromJwt(accessToken) ?? fallbackUserId ?? "(unknown)";
-        var tenant = JwtHelper.TryDecodeClaim(accessToken, "tid") ?? fallbackTenantId ?? "(unknown)";
+        var observedUser = TryExtractUpnFromJwt(accessToken);
+        var observedTenant = JwtHelper.TryDecodeClaim(accessToken, "tid");
+        var effectiveUser = observedUser ?? "(unknown)";
+        var effectiveTenant = observedTenant ?? "(unknown)";
+        var observedUserPseudonym = string.IsNullOrWhiteSpace(observedUser)
+            ? "unknown"
+            : LogRedactionService.RedactUserIdentifier(observedUser);
+        var observedTenantPseudonym = string.IsNullOrWhiteSpace(observedTenant)
+            ? "unknown"
+            : LogRedactionService.RedactTenantId(observedTenant);
+        var resourceDisplay = Guid.TryParse(resourceUrl, out _)
+            ? LogRedactionService.RedactObjectId(resourceUrl)
+            : resourceUrl;
 
-        if (TryClaimContextChange(user, tenant))
+        if (TryClaimContextChange(effectiveUser, effectiveTenant))
         {
+            // Keep interactive stdout readable for operator verification; FileLoggerProvider pseudonymizes {User} and {TenantId}.
+            // Report "(unknown)" rather than claiming an unverified loginHint when JWT claims cannot be decoded.
             _logger.LogInformation(
                 "Authentication context: API calls will use user {User} in tenant {TenantId}",
-                user,
-                tenant);
+                effectiveUser,
+                effectiveTenant);
         }
 
         _logger.LogDebug(
-            "Resolved access token for {ResourceUrl} using user {User} in tenant {TenantId}",
-            resourceUrl,
-            user,
-            tenant);
+            "Token issued for {ResourceUrl} (requestedTenant: {RequestedTenant}, observedTenant: {TenantId}, requestedLoginHint: {LoginHint}, observedUser: {User})",
+            resourceDisplay,
+            LogRedactionService.RedactTenantId(fallbackTenantId),
+            observedTenantPseudonym,
+            LogRedactionService.RedactUserIdentifier(fallbackUserId),
+            observedUserPseudonym);
     }
 
     /// <summary>

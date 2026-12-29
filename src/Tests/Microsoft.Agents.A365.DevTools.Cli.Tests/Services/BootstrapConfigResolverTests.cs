@@ -310,6 +310,63 @@ public class BootstrapConfigResolverTests : IDisposable
             because: "the blueprint ID must be populated from the Entra lookup in cleanup mode");
     }
 
+    [Fact]
+    public async Task ResolveAsync_InCleanupMode_DebugAuditLogsPseudonymizeTenantAgentAndObjectIds()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string agentName = "ConfidentialHRBot";
+        const string blueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+        var configFile = new FileInfo(Path.Combine(_tempDir, "a365.config.json"));
+
+        _graphApiService.FindApplicationByDisplayNameAsync(
+                tenantId,
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>())
+            .Returns(callInfo =>
+            {
+                var displayName = callInfo.ArgAt<string>(1);
+                return Task.FromResult<string?>(
+                    displayName.Equals($"{agentName} Blueprint", StringComparison.Ordinal)
+                        ? blueprintId
+                        : _validClientAppId);
+            });
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger>();
+        logger.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+        using var loggerFactory = Substitute.For<ILoggerFactory>();
+        loggerFactory.CreateLogger(Arg.Any<string>()).Returns(logger);
+
+        var resolver = new BootstrapConfigResolver(_configService, _executor, _graphApiService, loggerFactory);
+
+        var result = await resolver.ResolveAsync(
+            agentName: agentName,
+            tenantIdFlag: tenantId,
+            configFile: configFile,
+            isCleanupMode: true);
+
+        result.Should().NotBeNull();
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactTenantId(tenantId), StringComparison.Ordinal),
+            because: "cleanup bootstrap lookup logs must retain a deterministic tenant pseudonym");
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactAgentName(agentName), StringComparison.Ordinal),
+            because: "cleanup bootstrap lookup logs must retain a deterministic agent-name pseudonym");
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactObjectId(blueprintId), StringComparison.Ordinal),
+            because: "cleanup bootstrap lookup logs must retain a deterministic blueprint-ID pseudonym");
+        loggedMessages.Should().NotContain(m => m.Contains(tenantId, StringComparison.OrdinalIgnoreCase),
+            because: "bootstrap cleanup logs must never expose raw tenant IDs");
+        loggedMessages.Should().NotContain(m => m.Contains(agentName, StringComparison.OrdinalIgnoreCase),
+            because: "bootstrap cleanup logs must never expose raw agent names");
+        loggedMessages.Should().NotContain(m => m.Contains(blueprintId, StringComparison.OrdinalIgnoreCase),
+            because: "bootstrap cleanup logs must never expose raw resolved blueprint object IDs");
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("AzureADMyOrg")]

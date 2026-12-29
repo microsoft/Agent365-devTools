@@ -289,7 +289,7 @@ internal static class AllSubcommand
                     {
                         // Print banner first so it appears before any auth output
                         var bootstrapRawArgs = context.ParseResult.Tokens.Select(t => t.Value).ToArray();
-                        logger.LogInformation("Running \"a365 {Args}\"...", string.Join(" ", bootstrapRawArgs));
+                        logger.LogInformation("Running \"{CommandLine}\"...", CommandStringHelper.FormatForConsole("a365", bootstrapRawArgs));
                         logger.LogInformation("");
 
                         // Real run: resolve client app ID from Entra
@@ -308,8 +308,8 @@ internal static class AllSubcommand
                         {
                             logger.LogInformation("TenantId:             {TenantId}", nonDwConfig.TenantId);
                             logger.LogInformation("ClientAppId:          {ClientAppId}", nonDwConfig.ClientAppId);
-                            logger.LogInformation("BlueprintDisplayName: {Name}", nonDwConfig.AgentBlueprintDisplayName);
-                            logger.LogInformation("IdentityDisplayName:  {Name}", nonDwConfig.AgentIdentityDisplayName);
+                            logger.LogInformation("BlueprintDisplayName: {BlueprintDisplayName}", nonDwConfig.AgentBlueprintDisplayName);
+                            logger.LogInformation("IdentityDisplayName:  {DisplayName}", nonDwConfig.AgentIdentityDisplayName);
                         }
                         logger.LogInformation("");
 
@@ -521,7 +521,7 @@ internal static class AllSubcommand
                 if (isBootstrap)
                 {
                     var banner = context.ParseResult.Tokens.Select(t => t.Value).ToArray();
-                    logger.LogInformation("Running \"a365 {Args}\"...", string.Join(" ", banner));
+                    logger.LogInformation("Running \"{CommandLine}\"...", CommandStringHelper.FormatForConsole("a365", banner));
                     logger.LogInformation("");
                     var btTenantId = tenantIdFlag;
                     if (string.IsNullOrWhiteSpace(btTenantId))

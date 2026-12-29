@@ -88,7 +88,8 @@ public sealed class InteractiveGraphAuthService
         // Return cached client if available for the same tenant
         if (_cachedClient != null && _cachedTenantId == tenantId)
         {
-            _logger.LogDebug("Reusing cached Graph client for tenant {TenantId}", tenantId);
+            _logger.LogDebug("Reusing cached Graph client for tenant {TenantId}",
+                LogRedactionService.RedactTenantId(tenantId));
             return _cachedClient;
         }
 
@@ -99,10 +100,16 @@ public sealed class InteractiveGraphAuthService
         // Resolve credential inside try/catch so factory exceptions are wrapped consistently.
         var tokenContext = new TokenRequestContext(_requiredScopes);
         TokenCredential? credential = null;
+        AccessToken acquiredToken;
         try
         {
             // Resolve the current az CLI user so MSAL/WAM targets the correct identity.
             var loginHint = await _loginHintResolver();
+            _logger.LogDebug(
+                "Starting interactive Graph sign-in (tenant: {TenantId}, clientApp: {ClientAppId}, loginHint: {LoginHint}).",
+                LogRedactionService.RedactTenantId(tenantId),
+                LogRedactionService.RedactObjectId(_clientAppId),
+                LogRedactionService.RedactUserIdentifier(loginHint));
 
             // Resolve credential: use injected factory (for tests) or default MsalBrowserCredential
             credential = _credentialFactory?.Invoke(_clientAppId, tenantId)
@@ -114,7 +121,7 @@ public sealed class InteractiveGraphAuthService
                     authority: $"{_authorityHost}/{tenantId}",
                     loginHint: loginHint);
 
-            await credential.GetTokenAsync(tokenContext, cancellationToken);
+            acquiredToken = await credential.GetTokenAsync(tokenContext, cancellationToken);
         }
         catch (MsalAuthenticationFailedException ex) when (ex.Message.Contains("invalid_grant", StringComparison.Ordinal))
         {
@@ -154,6 +161,11 @@ public sealed class InteractiveGraphAuthService
         // Token acquired successfully — log and construct the client.
         // MsalBrowserCredential caches the MSAL account, so subsequent GetTokenAsync calls
         // from GraphServiceClient will hit the silent cache without re-prompting.
+        _logger.LogDebug(
+            "Interactive Graph sign-in succeeded (tenant: {TenantId}, clientApp: {ClientAppId}, expiresOn: {ExpiresOn:O}).",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(_clientAppId),
+            acquiredToken.ExpiresOn);
         _logger.LogInformation("Successfully authenticated to Microsoft Graph!");
 
         var graphClient = new GraphServiceClient(credential!, _requiredScopes);

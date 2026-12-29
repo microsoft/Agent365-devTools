@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
 
+### Fixed
+
+- Local CLI logs now pseudonymize tenant IDs, user UPNs and login hints, agent names, and tenant-specific object IDs across cleanup, sign-in, token issuance, bootstrap lookups, and automatic client app updates while preserving correlation and well-known public resource IDs (#548).
+- `a365 cleanup` now exits with a non-zero exit code and preserves local configuration when resource deletion fails, while treating already-deleted resources as idempotent on retries (#548).
+
 ## [3.0.0] - 2026-12-08
 
 ### Breaking Changes

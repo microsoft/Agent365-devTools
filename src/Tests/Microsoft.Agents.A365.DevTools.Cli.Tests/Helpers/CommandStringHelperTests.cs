@@ -3,6 +3,7 @@
 
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Helpers;
+using Microsoft.Agents.A365.DevTools.Cli.Services;
 using Xunit;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Helpers;
@@ -172,5 +173,147 @@ public class CommandStringHelperTests
 
         result.Should().Be("a365",
             because: "the diagnostic command line should not include a trailing space when no arguments were supplied");
+    }
+
+    [Fact]
+    public void FormatForDisplay_CleanupTenantAndAgentNameOptions_PseudonymizesSensitiveValues()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string agentName = "ContosoPayrollBot";
+
+        var result = CommandStringHelper.FormatForDisplay(
+            "a365",
+            ["cleanup", "--agent-name", agentName, "--tenant-id", tenantId]);
+
+        result.Should().NotContain(agentName,
+            because: "the log run-start separator must not leak raw agent names");
+        result.Should().NotContain(tenantId,
+            because: "the log run-start separator must not leak raw tenant IDs");
+        result.Should().Contain($"--agent-name {LogRedactionService.RedactAgentName(agentName)}",
+            because: "agent names must be deterministically pseudonymized in the log separator for forensic correlation");
+        result.Should().Contain($"--tenant-id {LogRedactionService.RedactTenantId(tenantId)}",
+            because: "tenant IDs must be deterministically pseudonymized in the log separator for forensic correlation");
+    }
+
+    [Fact]
+    public void FormatForDisplay_ShortAgentNameInlineTenantAndAuthToken_AllSanitized()
+    {
+        const string tenantDomain = "contoso.onmicrosoft.com";
+        const string agentName = "HRBot";
+        const string rawToken = "secret-bearer-token-value";
+        const string blueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+
+        var result = CommandStringHelper.FormatForDisplay(
+            "a365",
+            [
+                "cleanup",
+                "-n", agentName,
+                $"--tenant-id={tenantDomain}",
+                "--auth-token", rawToken,
+                "--agent-blueprint-id", blueprintId
+            ]);
+
+        result.Should().NotContain(agentName,
+            because: "short-flag -n agent name values must be pseudonymized consistently with --agent-name");
+        result.Should().NotContain(tenantDomain,
+            because: "inline --tenant-id= values must be pseudonymized consistently with separate values");
+        result.Should().NotContain(rawToken,
+            because: "--auth-token carries a secret and must be redacted");
+        result.Should().NotContain(blueprintId,
+            because: "tenant-specific blueprint IDs passed on the command line must be pseudonymized");
+        result.Should().Contain("--auth-token <redacted>",
+            because: "secret-bearing CLI flags must use the <redacted> placeholder");
+        result.Should().Contain($"-n {LogRedactionService.RedactAgentName(agentName)}",
+            because: "short-flag agent names must emit deterministic agent:<8-hex> pseudonyms");
+        result.Should().Contain($"--tenant-id={LogRedactionService.RedactTenantId(tenantDomain)}",
+            because: "inline tenant options must emit deterministic tid:<8-hex> pseudonyms");
+    }
+
+    [Fact]
+    public void FormatForDisplay_ColonDelimitersAndBundledShortAgentName_AllSanitized()
+    {
+        const string tenantDomain = "example.org";
+        const string secret = "super-secret-token";
+        const string blueprintId = "48e7c63c-15f8-42ff-9df9-7adb43889e34";
+
+        var result = CommandStringHelper.FormatForDisplay(
+            "a365",
+            [
+                "cleanup",
+                "--agent-name:AlphaBot",
+                "-n:BetaBot",
+                "-nGammaBot",
+                $"--tenant-id:{tenantDomain}",
+                $"--auth-token:{secret}",
+                $"--agent-blueprint-id:{blueprintId}"
+            ]);
+
+        result.Should().NotContain("AlphaBot",
+            because: "System.CommandLine accepts ':' option delimiters so --agent-name:X must be pseudonymized");
+        result.Should().NotContain("BetaBot",
+            because: "colon-delimited short option -n:X must be pseudonymized");
+        result.Should().NotContain("GammaBot",
+            because: "attached short option -nX must be pseudonymized");
+        result.Should().NotContain(tenantDomain,
+            because: "colon-delimited --tenant-id:example.org must be pseudonymized");
+        result.Should().NotContain(secret,
+            because: "colon-delimited --auth-token:secret must be redacted");
+        result.Should().NotContain(blueprintId,
+            because: "colon-delimited --agent-blueprint-id:<guid> must be pseudonymized");
+
+        result.Should().Contain($"--agent-name:{LogRedactionService.RedactAgentName("AlphaBot")}",
+            because: "colon delimiter must be preserved alongside the deterministic agent pseudonym");
+        result.Should().Contain($"-n:{LogRedactionService.RedactAgentName("BetaBot")}",
+            because: "colon delimiter on -n must be preserved alongside the deterministic agent pseudonym");
+        result.Should().Contain($"-n{LogRedactionService.RedactAgentName("GammaBot")}",
+            because: "attached -n<value> must be replaced with the deterministic agent pseudonym");
+        result.Should().Contain($"--tenant-id:{LogRedactionService.RedactTenantId(tenantDomain)}",
+            because: "colon-delimited tenant IDs must emit deterministic tid:<8-hex> pseudonyms");
+        result.Should().Contain("--auth-token:<redacted>",
+            because: "colon-delimited secret options must emit <redacted>");
+    }
+
+    [Fact]
+    public void FormatArgumentsForDisplay_MultiwordAgentName_PseudonymizesEntireValueBeforeJoining()
+    {
+        var result = CommandStringHelper.FormatArgumentsForDisplay(
+            ["setup", "all", "--agent-name", "Demo Agent", "--tenant-id", "example.org"]);
+
+        result.Should().NotContain("Demo",
+            because: "the first word of a multiword --agent-name must not leak in banners");
+        result.Should().NotContain("Agent",
+            because: "formatting the token array before joining must pseudonymize the entire multiword agent name atomically");
+        result.Should().NotContain("example.org",
+            because: "custom verified tenant domains passed to --tenant-id must be pseudonymized");
+        result.Should().Contain($"--agent-name {LogRedactionService.RedactAgentName("Demo Agent")}",
+            because: "multiword agent names must produce a single deterministic agent:<8-hex> pseudonym");
+    }
+
+    [Fact]
+    public void FormatForDisplay_CombinedShortOptions_RedactsVnAttachedAndSeparatedValues()
+    {
+        var attached = CommandStringHelper.FormatForDisplay("a365", ["cleanup", "-vnDemoAgent"]);
+        var separated = CommandStringHelper.FormatForDisplay("a365", ["cleanup", "-vn", "DemoAgent"]);
+        var colon = CommandStringHelper.FormatForDisplay("a365", ["cleanup", "-yn:DemoAgent"]);
+
+        var expectedAlias = LogRedactionService.RedactAgentName("DemoAgent");
+
+        attached.Should().Be($"a365 cleanup -vn{expectedAlias}",
+            because: "System.CommandLine bundles short flags like -vnDemoAgent so the attached agent name must be pseudonymized");
+        separated.Should().Be($"a365 cleanup -vn {expectedAlias}",
+            because: "bundled short flags ending in -n consume the next token as the agent name");
+        colon.Should().Be($"a365 cleanup -yn:{expectedAlias}",
+            because: "colon-delimited bundled short flags ending in -n must pseudonymize the inline value");
+    }
+
+    [Fact]
+    public void FormatForConsole_QuotesMultiwordValuesAndMasksOnlySecrets()
+    {
+        var result = CommandStringHelper.FormatForConsole(
+            "a365",
+            ["setup", "all", "--agent-name", "Demo Agent", "--tenant-id", "example.org", "--auth-token", "raw-secret"]);
+
+        result.Should().Be("a365 setup all --agent-name 'Demo Agent' --tenant-id example.org --auth-token <redacted>",
+            because: "interactive console banners should stay copyable for operators while masking secret options");
     }
 }

@@ -362,5 +362,44 @@ public class InteractiveGraphAuthServiceTests
         await act.Should().ThrowAsync<GraphApiException>();
     }
 
+    [Fact]
+    public async Task GetAuthenticatedGraphClientAsync_SignInAndCacheReuseLogs_RedactTenantAndLoginHint()
+    {
+        const string loginHint = "dev.user@contoso.onmicrosoft.com";
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<InteractiveGraphAuthService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var workingCredential = new StubTokenCredential("token-value", DateTimeOffset.UtcNow.AddHours(1));
+        var sut = new InteractiveGraphAuthService(
+            logger,
+            ValidGuid,
+            credentialFactory: (_, _) => workingCredential,
+            loginHintResolver: () => Task.FromResult<string?>(loginHint));
+
+        await sut.GetAuthenticatedGraphClientAsync(ValidTenantId);
+        await sut.GetAuthenticatedGraphClientAsync(ValidTenantId);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Starting interactive Graph sign-in", StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactTenantId(ValidTenantId), StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactUserIdentifier(loginHint), StringComparison.Ordinal),
+            because: "interactive Graph sign-in events must log pseudonymized tenant and loginHint");
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Reusing cached Graph client", StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactTenantId(ValidTenantId), StringComparison.Ordinal),
+            because: "cached Graph client reuse logs must pseudonymize the tenant ID");
+        loggedMessages.Should().NotContain(m => m.Contains(ValidTenantId, StringComparison.OrdinalIgnoreCase),
+            because: "raw tenant IDs must not appear in interactive Graph auth logs");
+        loggedMessages.Should().NotContain(m => m.Contains(loginHint, StringComparison.OrdinalIgnoreCase),
+            because: "raw login hints must not appear in interactive Graph auth logs");
+    }
+
     #endregion
 }

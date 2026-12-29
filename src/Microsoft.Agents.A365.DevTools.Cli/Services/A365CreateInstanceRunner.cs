@@ -554,7 +554,7 @@ public sealed class A365CreateInstanceRunner
         try
         {
             _logger.LogInformation("Creating Agent Identity using Graph API (CorrelationId: {CorrelationId})...", correlationId);
-            _logger.LogInformation("  - Display Name: {Name}", displayName);
+            _logger.LogInformation("  - Display Name: {DisplayName}", displayName);
             _logger.LogInformation("  - Agent Blueprint ID: {Id}", agentBlueprintId);
             _logger.LogInformation("  - Authenticating using blueprint client credentials...");
 
@@ -768,7 +768,7 @@ public sealed class A365CreateInstanceRunner
         try
         {
             _logger.LogInformation("Creating Agent User using Graph API (CorrelationId: {CorrelationId})...", correlationId);
-            _logger.LogInformation("  - Display Name: {Name}", displayName);
+            _logger.LogInformation("  - Display Name: {DisplayName}", displayName);
             _logger.LogInformation("  - User Principal Name: {UPN}", userPrincipalName);
             _logger.LogInformation("  - Agent Identity ID: {Id}", agenticAppId);
 
@@ -794,7 +794,7 @@ public sealed class A365CreateInstanceRunner
                     var existingUser = JsonNode.Parse(existingUserJson)!.AsObject();
                     var existingUserId = existingUser["id"]!.GetValue<string>();
                     
-                    _logger.LogInformation("User already exists: {Name} ({UPN})", 
+                    _logger.LogInformation("User already exists: {DisplayName} ({UPN})", 
                         existingUser["displayName"]?.GetValue<string>(), 
                         existingUser["userPrincipalName"]?.GetValue<string>());
                     _logger.LogInformation("Using existing user instead of creating new one.");

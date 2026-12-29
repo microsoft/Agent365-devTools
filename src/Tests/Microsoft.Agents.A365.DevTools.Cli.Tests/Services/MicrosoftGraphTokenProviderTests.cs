@@ -731,4 +731,86 @@ public class MicrosoftGraphTokenProviderTests
             Arg.Any<Exception?>(),
             Arg.Any<Func<object, Exception?, string>>());
     }
+
+    [Fact]
+    public async Task GetMgGraphAccessTokenAsync_TokenIssuanceAndCacheHitLogs_RedactTenantIdAndLoginHint()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string loginHint = "operator@contoso.onmicrosoft.com";
+        const string clientAppId = AuthenticationConstants.WellKnownClientAppId;
+        var jwt = BuildJwt(new { tid = tenantId, upn = loginHint, exp = 4070908800L });
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<MicrosoftGraphTokenProvider>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        using var provider = new MicrosoftGraphTokenProvider(_executor, logger)
+        {
+            MsalTokenAcquirerOverride = (_, _, _, _) => Task.FromResult<string?>(jwt)
+        };
+
+        // Call twice to exercise both token issuance and cache-hit key logging.
+        await provider.GetMgGraphAccessTokenAsync(tenantId, ["User.Read"], clientAppId: clientAppId, loginHint: loginHint);
+        await provider.GetMgGraphAccessTokenAsync(tenantId, ["User.Read"], clientAppId: clientAppId, loginHint: loginHint);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Graph token issued", StringComparison.Ordinal)
+                && m.Contains($"requestedTenant: {LogRedactionService.RedactTenantId(tenantId)}", StringComparison.Ordinal)
+                && m.Contains($"observedTenant: {LogRedactionService.RedactTenantId(tenantId)}", StringComparison.Ordinal)
+                && m.Contains($"requestedLoginHint: {LogRedactionService.RedactUserIdentifier(loginHint)}", StringComparison.Ordinal)
+                && m.Contains($"observedUser: {LogRedactionService.RedactUserIdentifier(loginHint)}", StringComparison.Ordinal)
+                && m.Contains("expirySource: jwt-exp", StringComparison.Ordinal),
+            because: "token issuance must audit requested vs observed identity and JWT exp source with pseudonyms");
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Reusing cached Graph token", StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactTenantId(tenantId), StringComparison.Ordinal)
+                && m.Contains(LogRedactionService.RedactUserIdentifier(loginHint), StringComparison.Ordinal),
+            because: "cache-hit diagnostic logs must pseudonymize the tenant and loginHint components of the cache key");
+        loggedMessages.Should().NotContain(m => m.Contains(tenantId, StringComparison.OrdinalIgnoreCase),
+            because: "raw tenant IDs must never appear in token-provider logs");
+        loggedMessages.Should().NotContain(m => m.Contains(loginHint, StringComparison.OrdinalIgnoreCase),
+            because: "raw login hints must never appear in token-provider logs");
+        loggedMessages.Should().NotContain(m => m.Contains(jwt, StringComparison.Ordinal),
+            because: "raw tokens must never be logged");
+    }
+
+    [Fact]
+    public async Task GetMgGraphAccessTokenAsync_WhenTokenClaimsUnreadableAndDeviceCode_LogsUnknownObservedIdentityCacheFallbackAndResolvedClientApp()
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string loginHint = "operator@contoso.onmicrosoft.com";
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<MicrosoftGraphTokenProvider>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        using var provider = new MicrosoftGraphTokenProvider(_executor, logger)
+        {
+            MsalTokenAcquirerOverride = (_, _, _, _) => Task.FromResult<string?>("opaque-non-jwt-token")
+        };
+
+        await provider.GetMgGraphAccessTokenAsync(
+            tenantId, ["User.Read"], useDeviceCode: true, clientAppId: null, loginHint: loginHint);
+
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Graph token issued", StringComparison.Ordinal)
+                && m.Contains($"requestedLoginHint: {LogRedactionService.RedactUserIdentifier(loginHint)}", StringComparison.Ordinal)
+                && m.Contains("observedUser: unknown", StringComparison.Ordinal)
+                && m.Contains("observedTenant: unknown", StringComparison.Ordinal)
+                && m.Contains($"clientApp: {AuthenticationConstants.GraphPowershellClientId}", StringComparison.Ordinal)
+                && m.Contains("expirySource: cache-fallback", StringComparison.Ordinal),
+            because: "when token claims cannot be decoded, audit logs must not conflate requested hints with observed token claims, must report cache-fallback expiry, and must log the effective resolved client app ID");
+    }
 }

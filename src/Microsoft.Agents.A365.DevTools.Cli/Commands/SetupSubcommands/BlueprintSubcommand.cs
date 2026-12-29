@@ -1259,7 +1259,9 @@ internal static class BlueprintSubcommand
             // AgentIdentityBlueprintPrincipal.Create is required for POST /v1.0/serviceprincipals/graph.agentIdentityBlueprintPrincipal.
             // AgentIdentityBlueprint.ReadWrite.All is the umbrella for blueprint app operations but does NOT cover
             // blueprint SP creation — that is a separate resource requiring Principal.Create (confirmed Run 1, 2026-05-08).
-            logger.LogDebug("Acquiring blueprint httpClient token — scope: AgentIdentityBlueprintPrincipal.Create, loginHint: {LoginHint}", blueprintLoginHint ?? "(none)");
+            logger.LogDebug(
+                "Acquiring blueprint httpClient token — scope: AgentIdentityBlueprintPrincipal.Create, loginHint: {LoginHint}",
+                LogRedactionService.RedactUserIdentifier(blueprintLoginHint));
             var graphToken = await AcquireMsalGraphTokenAsync(tenantId, setupConfig.ClientAppId, logger, ct,
                 scope: AuthenticationConstants.AgentIdentityBlueprintPrincipalCreateScope,
                 loginHint: blueprintLoginHint,
@@ -2164,7 +2166,7 @@ internal static class BlueprintSubcommand
             var scp = doc.RootElement.TryGetProperty("scp", out var scpEl) ? scpEl.GetString() : "(absent)";
             var upn = doc.RootElement.TryGetProperty("upn", out var upnEl) ? upnEl.GetString()
                 : doc.RootElement.TryGetProperty("unique_name", out var unEl) ? unEl.GetString() : "(absent)";
-            logger.LogDebug("Token scp: {Scp} | upn: {Upn}", scp, upn);
+            logger.LogDebug("Token scp: {Scp} | upn: {Upn}", scp, LogRedactionService.RedactUserIdentifier(upn));
         }
         catch { /* non-fatal */ }
     }
@@ -2714,7 +2716,7 @@ internal static class BlueprintSubcommand
                         // Check if credential already exists
                         if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
                         {
-                            logger.LogInformation("Federated Identity Credential already exists (name: {Name})", credentialName);
+                            logger.LogInformation("Federated Identity Credential already exists (name: {CredentialName})", credentialName);
                             return (success: true, error: string.Empty, shouldRetry: false);
                         }
 
@@ -2737,7 +2739,7 @@ internal static class BlueprintSubcommand
                 {
                     using (logger.Indent())
                     {
-                        logger.LogInformation("Credential Name: {Name}", credentialName);
+                        logger.LogInformation("Credential Name: {CredentialName}", credentialName);
                         logger.LogInformation("Issuer: https://login.microsoftonline.com/{TenantId}/v2.0", tenantId);
                         logger.LogInformation("Subject (MSI Principal ID): {MsiId}", msiPrincipalId);
                     }

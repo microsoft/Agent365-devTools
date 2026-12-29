@@ -48,20 +48,24 @@ public class AzureAuthValidator
             var subscriptionName = root.GetProperty("name").GetString() ?? string.Empty;
             var userName = root.GetProperty("user").GetProperty("name").GetString() ?? string.Empty;
 
-            _logger.LogDebug("Azure CLI authenticated as: {UserName}", userName);
-            _logger.LogDebug("   Active subscription: {SubscriptionName} ({SubscriptionId})", 
-                subscriptionName, subscriptionId);
+            _logger.LogDebug("Azure CLI authenticated as: {UserName}", LogRedactionService.RedactUserIdentifier(userName));
+            _logger.LogDebug("   Active subscription: {SubscriptionName} ({SubscriptionId})",
+                LogRedactionService.HashIdentifier("sub", subscriptionName),
+                LogRedactionService.RedactObjectId(subscriptionId));
 
             // Validate subscription if specified
             if (!string.IsNullOrEmpty(expectedSubscriptionId))
             {
                 if (!string.Equals(subscriptionId, expectedSubscriptionId, StringComparison.OrdinalIgnoreCase))
                 {
-                    _logger.LogDebug("Subscription mismatch — expected: {Expected}, current: {Current}", expectedSubscriptionId, subscriptionId);
+                    _logger.LogDebug("Subscription mismatch — expected: {Expected}, current: {Current}",
+                        LogRedactionService.RedactObjectId(expectedSubscriptionId),
+                        LogRedactionService.RedactObjectId(subscriptionId));
                     return false;
                 }
-                
-                _logger.LogDebug("Using correct subscription: {SubscriptionId}", expectedSubscriptionId);
+
+                _logger.LogDebug("Using correct subscription: {SubscriptionId}",
+                    LogRedactionService.RedactObjectId(expectedSubscriptionId));
             }
 
             return true;

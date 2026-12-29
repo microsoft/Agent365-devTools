@@ -286,6 +286,13 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
             return null;
         }
 
+        _logger.LogDebug(
+            "Bootstrap config resolved (tenant: {TenantId}, clientApp: {ClientAppId}, agent: {AgentName}, environment: {Environment}).",
+            LogRedactionService.RedactTenantId(tenantId),
+            LogRedactionService.RedactObjectId(clientAppId),
+            LogRedactionService.RedactAgentName(agentName),
+            environment);
+
         return config;
     }
 
@@ -323,7 +330,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                 tenantId, blueprintDisplayName, ct);
             if (string.IsNullOrWhiteSpace(resolvedBlueprintId))
                 _logger.LogWarning(
-                    "Blueprint '{Name}' not found in Entra.",
+                    "Blueprint '{BlueprintDisplayName}' not found in Entra.",
                     blueprintDisplayName);
         }
 
@@ -365,7 +372,7 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
                     // --agent-name would otherwise silently delete the previous agent's resources.
                     // Refuse to proceed and require the user to be explicit.
                     _logger.LogError(
-                        "Blueprint '{Name}' not found in Entra, and the local a365.generated.config.json references a different blueprint ({ConfigId}).",
+                        "Blueprint '{BlueprintDisplayName}' not found in Entra, and the local a365.generated.config.json references a different blueprint ({ConfigId}).",
                         blueprintDisplayName, configBlueprintId);
                     _logger.LogInformation("");
                     _logger.LogInformation("To clean up the blueprint referenced by the local config, run without --agent-name:");
@@ -410,12 +417,13 @@ internal sealed class BootstrapConfigResolver : IBootstrapConfigResolver
         config.AgenticAppId = agenticAppId;
 
         _logger.LogDebug("Bootstrap cleanup config:");
-        _logger.LogDebug("  TenantId:        {TenantId}", tenantId);
-        _logger.LogDebug("  ClientAppId:     {ClientAppId}", resolvedClientAppId);
-        _logger.LogDebug("  BlueprintId:     {BlueprintId}", blueprintId ?? "(not found)");
-        _logger.LogDebug("  BlueprintSP:     {SpId}", agentBlueprintSpObjectId ?? "(not found)");
-        _logger.LogDebug("  AgentIdentitySP: {SpId}", agenticAppId ?? "(not found)");
-        _logger.LogDebug("  RegistrationId:  {RegId}", agentRegistrationId ?? "(not found)");
+        _logger.LogDebug("  TenantId:        {TenantId}", LogRedactionService.RedactTenantId(tenantId));
+        _logger.LogDebug("  Agent:           {AgentName}", LogRedactionService.RedactAgentName(agentName));
+        _logger.LogDebug("  ClientAppId:     {ClientAppId}", LogRedactionService.RedactObjectId(resolvedClientAppId));
+        _logger.LogDebug("  BlueprintId:     {BlueprintId}", LogRedactionService.RedactObjectId(blueprintId ?? "(not found)"));
+        _logger.LogDebug("  BlueprintSP:     {SpId}", LogRedactionService.RedactObjectId(agentBlueprintSpObjectId ?? "(not found)"));
+        _logger.LogDebug("  AgentIdentitySP: {SpId}", LogRedactionService.RedactObjectId(agenticAppId ?? "(not found)"));
+        _logger.LogDebug("  RegistrationId:  {RegId}", LogRedactionService.RedactObjectId(agentRegistrationId ?? "(not found)"));
 
         return config;
     }

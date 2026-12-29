@@ -483,8 +483,8 @@ public class FederatedCredentialService
                     continue;
                 }
 
-                _logger.LogInformation("Deleting federated credential: {Name}", credential.Name ?? credential.Id);
-                
+                _logger.LogInformation("Deleting federated credential: {CredentialName}", credential.Name ?? credential.Id);
+
                 var deleted = await DeleteFederatedCredentialAsync(
                     tenantId,
                     blueprintObjectId,
@@ -493,11 +493,11 @@ public class FederatedCredentialService
 
                 if (deleted)
                 {
-                    _logger.LogInformation("Federated credential deleted: {Name}", credential.Name ?? credential.Id);
+                    _logger.LogInformation("Federated credential deleted: {CredentialName}", credential.Name ?? credential.Id);
                 }
                 else
                 {
-                    _logger.LogWarning("Failed to delete federated credential: {Name}", credential.Name ?? credential.Id);
+                    _logger.LogWarning("Failed to delete federated credential: {CredentialName}", credential.Name ?? credential.Id);
                     allSuccess = false;
                 }
             }

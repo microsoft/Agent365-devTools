@@ -324,6 +324,46 @@ public class MsalBrowserCredentialTests
     }
 
     [Fact]
+    public async Task GetTokenAsync_WithLoginHint_LogsPseudonymizedLoginHintAndTenantId()
+    {
+        const string loginHint = "alice@contoso.onmicrosoft.com";
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger>();
+        logger.When(l => l.Log(
+                Arg.Any<Microsoft.Extensions.Logging.LogLevel>(),
+                Arg.Any<EventId>(),
+                Arg.Any<object>(),
+                Arg.Any<Exception?>(),
+                Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var acquirer = CreateEmptyAcquirer();
+        acquirer.OperatingSystemAccountResult = CreateAccessToken();
+        acquirer.WamResult = CreateAccessToken();
+
+        var credential = new MsalBrowserCredential(
+            AuthenticationConstants.WellKnownClientAppId,
+            ValidTenantId,
+            MsalBrowserCredential.InteractiveAuthenticationMode.Wam,
+            acquirer,
+            logger: logger,
+            loginHint: loginHint);
+
+        await credential.GetTokenAsync(
+            new TokenRequestContext(["https://graph.microsoft.com/User.Read"]),
+            CancellationToken.None);
+
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactUserIdentifier(loginHint), StringComparison.Ordinal),
+            because: "sign-in diagnostics must retain a deterministic login-hint pseudonym for security correlation");
+        loggedMessages.Should().Contain(m => m.Contains(LogRedactionService.RedactTenantId(ValidTenantId), StringComparison.Ordinal),
+            because: "token issuance logs must retain a deterministic tenant pseudonym");
+        loggedMessages.Should().NotContain(m => m.Contains(loginHint, StringComparison.OrdinalIgnoreCase),
+            because: "CLI logs must not record raw login hints");
+        loggedMessages.Should().NotContain(m => m.Contains(ValidTenantId, StringComparison.OrdinalIgnoreCase),
+            because: "CLI logs must not record raw tenant IDs");
+    }
+
+    [Fact]
     public void WamShouldOnlyBeEnabledOnWindows()
     {
         // This test documents the expected platform behavior:
@@ -391,6 +431,7 @@ public class MsalBrowserCredentialTests
         public AccessToken DeviceCodeResult { get; set; }
         public AccessToken SystemBrowserResult { get; set; }
         public AccessToken WamResult { get; set; }
+        public AccessToken? OperatingSystemAccountResult { get; set; }
         public Exception? OperatingSystemAccountFailure { get; set; }
         public int DeviceCodeCalls { get; private set; }
         public int SystemBrowserCalls { get; private set; }
@@ -412,7 +453,9 @@ public class MsalBrowserCredentialTests
             CancellationToken cancellationToken) =>
             OperatingSystemAccountFailure is not null
                 ? Task.FromException<AccessToken>(OperatingSystemAccountFailure)
-                : throw new InvalidOperationException("An operating-system account result was not configured.");
+                : OperatingSystemAccountResult.HasValue
+                    ? Task.FromResult(OperatingSystemAccountResult.Value)
+                    : throw new InvalidOperationException("An operating-system account result was not configured.");
 
         public Task<AccessToken> AcquireWamAsync(
             string[] scopes,

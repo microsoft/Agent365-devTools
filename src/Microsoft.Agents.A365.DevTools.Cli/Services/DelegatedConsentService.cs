@@ -54,8 +54,8 @@ public sealed class DelegatedConsentService
         try
         {
             _logger.LogInformation("Verifying consent for agent blueprint operations...");
-            _logger.LogDebug("    Client App ID: {AppId}", callingAppId);
-            _logger.LogDebug("    Tenant ID: {TenantId}", tenantId);
+            _logger.LogDebug("    Client App ID: {AppId}", LogRedactionService.RedactObjectId(callingAppId));
+            _logger.LogDebug("    Tenant ID: {TenantId}", LogRedactionService.RedactTenantId(tenantId));
             _logger.LogDebug("    Required Scope: {Scope}", TargetScope);
 
             // Validate inputs

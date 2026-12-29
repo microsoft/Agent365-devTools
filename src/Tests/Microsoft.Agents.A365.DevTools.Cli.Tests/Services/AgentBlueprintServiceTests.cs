@@ -2212,6 +2212,49 @@ public class AgentBlueprintServiceTests
         exception.Which.Message.Should().NotContain("HTTP 0",
             because: "status zero represents absence of an HTTP response rather than an HTTP protocol status");
     }
+
+    [Theory]
+    [InlineData(GraphApiService.GraphDeleteOutcome.Deleted, true, "outcome: deleted")]
+    [InlineData(GraphApiService.GraphDeleteOutcome.AlreadyAbsent, true, "outcome: already-absent")]
+    [InlineData(GraphApiService.GraphDeleteOutcome.Failed, false, "outcome: failed")]
+    public async Task DeleteAgentIdentityAsync_DistinguishesDeletedAlreadyAbsentAndFailed(
+        GraphApiService.GraphDeleteOutcome deleteOutcome,
+        bool expectedReturn,
+        string expectedLogFragment)
+    {
+        const string tenantId = "bc51ddf2-9c8b-45e7-8e08-c7ac238f6520";
+        const string appId = "06f722e1-3d94-471e-8758-d965ef268d5d";
+
+        var loggedMessages = new List<string>();
+        var logger = Substitute.For<ILogger<AgentBlueprintService>>();
+        logger.When(l => l.Log(
+                Arg.Any<LogLevel>(), Arg.Any<EventId>(), Arg.Any<object>(),
+                Arg.Any<Exception?>(), Arg.Any<Func<object, Exception?, string>>()))
+            .Do(ci => loggedMessages.Add(ci.ArgAt<object>(2)?.ToString() ?? string.Empty));
+
+        var (_, graph) = BuildServiceWithMockedGraph();
+        graph.GraphDeleteWithOutcomeAsync(
+                tenantId,
+                $"/beta/servicePrincipals/{appId}",
+                Arg.Any<CancellationToken>(),
+                true,
+                Arg.Any<IEnumerable<string>?>())
+            .Returns(Task.FromResult(deleteOutcome));
+
+        var service = new AgentBlueprintService(logger, graph);
+        var result = await service.DeleteAgentIdentityAsync(tenantId, appId);
+
+        result.Should().Be(expectedReturn,
+            because: "already-absent (HTTP 404) remains idempotent success for callers while real failures return false");
+        service.LastIdentityDeleteOutcome.Should().Be(deleteOutcome,
+            because: "callers use LastIdentityDeleteOutcome to count only confirmed deletions separately from 404s");
+        loggedMessages.Should().Contain(m =>
+                m.Contains("Agent identity deletion outcome", StringComparison.Ordinal)
+                && m.Contains(expectedLogFragment, StringComparison.Ordinal),
+            because: "forensic audit logs must distinguish deleted, already-absent (404), and failed outcomes");
+        loggedMessages.Should().NotContain(m => m.Contains(tenantId, StringComparison.OrdinalIgnoreCase),
+            because: "deletion debug audit logs must pseudonymize the tenant ID");
+    }
 }
 
 // Simple fake handler that returns queued responses sequentially. Also captures the request

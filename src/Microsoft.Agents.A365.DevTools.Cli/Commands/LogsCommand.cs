@@ -14,18 +14,20 @@ public class LogsCommand
 {
     public static Command CreateCommand(
         ILogger<LogsCommand> logger,
-        ILogRedactionService logRedactionService)
+        ILogRedactionService logRedactionService,
+        string? logsDirectory = null)
     {
         var logsCommand = new Command(CommandNames.Logs, "Manage CLI diagnostic logs");
 
-        logsCommand.AddCommand(CreateExportCommand(logger, logRedactionService));
+        logsCommand.AddCommand(CreateExportCommand(logger, logRedactionService, logsDirectory));
 
         return logsCommand;
     }
 
     private static Command CreateExportCommand(
         ILogger<LogsCommand> logger,
-        ILogRedactionService logRedactionService)
+        ILogRedactionService logRedactionService,
+        string? logsDirectory = null)
     {
         var commandArg = new Argument<string?>(
             name: "command",
@@ -62,37 +64,45 @@ public class LogsCommand
                 return;
             }
 
-            var logsDir = ConfigService.GetLogsDirectory();
+            var logsDir = string.IsNullOrWhiteSpace(logsDirectory)
+                ? ConfigService.GetLogsDirectory()
+                : logsDirectory;
 
             IEnumerable<(string name, string logPath)> targets;
 
             if (!string.IsNullOrWhiteSpace(commandName))
             {
-                if (!Regex.IsMatch(commandName, @"^[a-z0-9-]+$"))
+                if (!Regex.IsMatch(commandName, @"^[a-z0-9-]+$")
+                    || !CommandNames.IsRecognizedLogCommandName(commandName))
                 {
-                    logger.LogError("Invalid command name '{CliCommand}'. Use lowercase letters, digits, and hyphens only.", commandName);
+                    logger.LogError(
+                        "Invalid or unrecognized command name '{CliCommand}'. Allowed command logs: {Allowed}.",
+                        commandName,
+                        string.Join(", ", CommandNames.RecognizedRootCommands.OrderBy(c => c, StringComparer.Ordinal)));
                     context.ExitCode = 1;
                     return;
                 }
 
-                targets = [(commandName, ConfigService.GetCommandLogPath(commandName))];
+                targets = [(commandName, Path.Combine(logsDir, $"a365.{commandName}.log"))];
             }
             else
             {
-                // Discover all a365.*.log files, excluding previously exported redacted copies
-                // (a365.*.redacted.log). The glob alone matches both, so filter out names whose
-                // base ends with ".redacted" (e.g. a365.setup.redacted) before processing.
-                targets = Directory.EnumerateFiles(logsDir, "a365.*.log")
-                    .Where(path => !Path.GetFileNameWithoutExtension(path)
-                        .EndsWith(".redacted", StringComparison.OrdinalIgnoreCase))
-                    .Select(path =>
-                    {
-                        var fileName = Path.GetFileNameWithoutExtension(path); // e.g. a365.setup
-                        var name = fileName.StartsWith("a365.", StringComparison.OrdinalIgnoreCase)
-                            ? fileName["a365.".Length..]
-                            : fileName;
-                        return (name, path);
-                    });
+                // Discover recognized a365.<command>.log files, excluding exported copies and
+                // unrecognized filenames so stray option-derived names are never re-exported.
+                targets = Directory.Exists(logsDir)
+                    ? Directory.EnumerateFiles(logsDir, "a365.*.log")
+                        .Where(path => !Path.GetFileNameWithoutExtension(path)
+                            .EndsWith(".redacted", StringComparison.OrdinalIgnoreCase))
+                        .Select(path =>
+                        {
+                            var fileName = Path.GetFileNameWithoutExtension(path); // e.g. a365.setup
+                            var name = fileName.StartsWith("a365.", StringComparison.OrdinalIgnoreCase)
+                                ? fileName["a365.".Length..]
+                                : fileName;
+                            return (name, path);
+                        })
+                        .Where(item => CommandNames.IsRecognizedLogCommandName(item.name))
+                    : [];
             }
 
             var exported = 0;

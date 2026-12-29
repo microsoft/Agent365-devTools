@@ -158,7 +158,7 @@ public class ManifestTemplateService
 
                 nameObj["short"] = agentDisplayName;
                 nameObj["full"] = agentDisplayName;
-                _logger.LogInformation("Updated manifest name to: {Name}", agentDisplayName);
+                _logger.LogInformation("Updated manifest name to: {DisplayName}", agentDisplayName);
             }
 
             // Update bots[0].botId

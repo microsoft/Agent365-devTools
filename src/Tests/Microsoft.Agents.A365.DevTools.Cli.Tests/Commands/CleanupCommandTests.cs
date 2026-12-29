@@ -534,8 +534,9 @@ public class CleanupCommandTests
         // Act
         var result = await command.InvokeAsync(args);
 
-        // Assert
-        result.Should().Be(0);
+        // Assert -- exit-code contract: terminal blueprint deletion failure must exit 1.
+        result.Should().Be(1,
+            because: "blueprint deletion failure is a terminal failure branch and must return exit code 1");
 
         await spyService.Received(1).DeleteAgentUserAsync(
             config.TenantId, "user-id-1", Arg.Any<CancellationToken>());
@@ -1107,5 +1108,27 @@ public class CleanupCommandTests
         {
             Console.SetIn(originalIn);
         }
+    }
+
+    [Fact]
+    public async Task CleanupBlueprint_WhenInstanceQueryThrows_ExitsWithCode1()
+    {
+        var config = CreateValidConfig();
+        _mockConfigService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+        var spyService = Substitute.ForPartsOf<AgentBlueprintService>(
+            Substitute.For<ILogger<AgentBlueprintService>>(),
+            _graphApiService);
+        spyService.GetAgentInstancesForBlueprintAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(), Arg.Any<bool>())
+            .Returns<Task<IReadOnlyList<AgentInstanceInfo>>>(_ => throw new InvalidOperationException("Graph unavailable"));
+
+        var command = CleanupCommand.CreateCommand(
+            _mockLogger, _mockConfigService, _mockBackendConfigurator,
+            _mockExecutor, spyService, _mockConfirmationProvider, _federatedCredentialService, _mockAuthValidator);
+
+        var result = await command.InvokeAsync(["cleanup", "blueprint", "--yes"]);
+
+        result.Should().Be(1,
+            because: "aborting blueprint cleanup when the instance query fails is a failure path and must return exit code 1 (Rule 4)");
     }
 }
