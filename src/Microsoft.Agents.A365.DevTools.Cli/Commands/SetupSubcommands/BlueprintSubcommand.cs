@@ -2382,6 +2382,10 @@ internal static class BlueprintSubcommand
         ILogger logger,
         CancellationToken ct = default)
     {
+        // Validate cloud endpoints before decrypting the stored client secret.
+        var tokenUrl = ConfigConstants.BuildTokenEndpointUrl(graphService.AuthorityHost, tenantId);
+        var graphBaseUrl = ConfigConstants.NormalizeGraphBaseUrl(graphService.GraphBaseUrl);
+
         // Decrypt the secret if it's protected (do this once outside the loop)
         var plaintextSecret = SecretProtectionHelper.UnprotectSecret(
             clientSecret,
@@ -2392,8 +2396,6 @@ internal static class BlueprintSubcommand
         using var httpClient = new HttpClient();
         httpClient.Timeout = TimeSpan.FromSeconds(ClientSecretValidationTimeoutSeconds);
 
-        var tokenUrl = ConfigConstants.BuildTokenEndpointUrl(graphService.AuthorityHost, tenantId);
-
         for (int attempt = 1; attempt <= ClientSecretValidationMaxRetries; attempt++)
         {
             try
@@ -2402,7 +2404,7 @@ internal static class BlueprintSubcommand
                 {
                     ["client_id"] = clientId,
                     ["client_secret"] = plaintextSecret,
-                    ["scope"] = $"{graphService.GraphBaseUrl}/.default",
+                    ["scope"] = $"{graphBaseUrl}/.default",
                     ["grant_type"] = "client_credentials"
                 });
 

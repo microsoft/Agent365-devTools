@@ -175,12 +175,12 @@ public class AzRestS2SRunnerTests
 
         var (attempted, succeeded) = await AzRestS2SRunner.TryRunAsync(
             _executor, BlueprintSpId, new[] { ObsSpec() }, _logger,
-            ct: default, graphBaseUrl: "https://graph.example");
+            ct: default, graphBaseUrl: "https://graph.microsoft.us");
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue();
         await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("https://graph.example/v1.0")
+            "az", Arg.Is<string>(s => s.Contains("https://graph.microsoft.us/v1.0")
                 && s.Contains("--method POST") && s.Contains($"/servicePrincipals/{BlueprintSpId}/appRoleAssignments")),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
     }

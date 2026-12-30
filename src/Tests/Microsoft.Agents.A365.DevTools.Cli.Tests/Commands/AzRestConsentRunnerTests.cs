@@ -157,12 +157,12 @@ public class AzRestConsentRunnerTests
 
         var (attempted, succeeded) = await AzRestConsentRunner.TryRunAsync(
             _executor, BlueprintSpId, new[] { ObsSpec() }, _logger,
-            ct: default, graphBaseUrl: "https://graph.example");
+            ct: default, graphBaseUrl: "https://graph.microsoft.us");
 
         attempted.Should().BeTrue();
         succeeded.Should().BeTrue();
         await _executor.Received().ExecuteAsync(
-            "az", Arg.Is<string>(s => s.Contains("https://graph.example/v1.0/oauth2PermissionGrants")
+            "az", Arg.Is<string>(s => s.Contains("https://graph.microsoft.us/v1.0/oauth2PermissionGrants")
                 && s.Contains("--method POST") && !s.Contains($"/{ExistingGrantId}")),
             Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         await _executor.DidNotReceive().ExecuteAsync(

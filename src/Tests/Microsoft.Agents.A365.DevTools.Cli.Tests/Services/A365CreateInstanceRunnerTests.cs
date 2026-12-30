@@ -230,7 +230,10 @@ public sealed class A365CreateInstanceRunnerTests : IDisposable
 
     [Theory]
     [InlineData("\"graphBaseUrl\": \"https://graph.example/us\"", "Graph base URL")]
+    [InlineData("\"graphBaseUrl\": \"https://attacker.example\"", "Graph base URL")]
     [InlineData("\"authorityHost\": \"http://login.example.com\"", "Authority host")]
+    [InlineData("\"authorityHost\": \"https://127.0.0.1:8443\"", "Authority host")]
+    [InlineData("\"authorityHost\": \"https://attacker.example\"", "Authority host")]
     public async Task RunAsync_WhenConfiguredCloudEndpointIsInvalid_LogsErrorAndReturnsFalse(
         string invalidEndpointProperty,
         string expectedSettingName)

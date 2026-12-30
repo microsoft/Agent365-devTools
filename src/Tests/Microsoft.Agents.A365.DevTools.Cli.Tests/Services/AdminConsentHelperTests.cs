@@ -32,12 +32,12 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Services
             var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var result = await AdminConsentHelper.PollAdminConsentAsync(
                 executor, logger, ValidBlueprintAppId, "Test", 10, 1, cts.Token,
-                graphBaseUrl: "https://graph.example");
+                graphBaseUrl: "https://graph.microsoft.us");
 
             result.Should().BeTrue();
             await executor.Received(2).ExecuteAsync(
                 "az",
-                Arg.Is<string>(args => args.Contains("https://graph.example/v1.0", StringComparison.Ordinal)),
+                Arg.Is<string>(args => args.Contains("https://graph.microsoft.us/v1.0", StringComparison.Ordinal)),
                 Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         }
 

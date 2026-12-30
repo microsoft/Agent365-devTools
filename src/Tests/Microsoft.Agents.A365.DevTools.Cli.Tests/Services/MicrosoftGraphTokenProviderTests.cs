@@ -275,14 +275,14 @@ public class MicrosoftGraphTokenProviderTests
 
         // Act
         var token = await provider.GetMgGraphAccessTokenAsync(
-            tenantId, scopes, false, clientAppId, graphBaseUrl: "https://graph.example",
-            authorityHost: "https://login.example");
+            tenantId, scopes, false, clientAppId, graphBaseUrl: "https://graph.microsoft.us",
+            authorityHost: "https://login.microsoftonline.us");
 
         // Assert
         token.Should().Be(msalToken);
         requestedScopes.Should().Equal(
-            new[] { "https://graph.example/AgentIdentityBlueprint.DeleteRestore.All" },
-            because: "short scope names must be normalized to fully-qualified URIs by prepending the configured Graph base URL before being passed to MSAL");
+            new[] { "https://graph.microsoft.us/AgentIdentityBlueprint.DeleteRestore.All" },
+            because: "short scope names must be normalized to fully-qualified URIs by prepending the configured allowed Microsoft Graph base URL before being passed to MSAL");
         await _executor.DidNotReceive().ExecuteWithStreamingAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string?>(),
             Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<Func<string, string?>?>(),
@@ -366,14 +366,14 @@ public class MicrosoftGraphTokenProviderTests
         var scopes = new[] { "User.Read" };
 
         var first = await provider.GetMgGraphAccessTokenAsync(
-            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.example");
+            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.microsoftonline.us");
         var second = await provider.GetMgGraphAccessTokenAsync(
-            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.other.example",
+            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.chinacloudapi.cn",
             forceRefresh: forceRefresh);
         var firstAgain = await provider.GetMgGraphAccessTokenAsync(
-            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.example");
+            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.microsoftonline.us");
         var secondAgain = await provider.GetMgGraphAccessTokenAsync(
-            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.other.example");
+            tenantId, scopes, clientAppId: clientAppId, authorityHost: "https://login.chinacloudapi.cn");
 
         second.Should().NotBe(first,
             because: "a token minted against one authority must never satisfy acquisition against another");
@@ -387,7 +387,7 @@ public class MicrosoftGraphTokenProviderTests
 
     [Theory]
     [InlineData(null, "https://LOGIN.MICROSOFTONLINE.COM:443/")]
-    [InlineData("https://login.example", " https://LOGIN.EXAMPLE:443/ ")]
+    [InlineData("https://login.microsoftonline.us", " https://LOGIN.MICROSOFTONLINE.US:443/ ")]
     public async Task GetMgGraphAccessTokenAsync_WithEquivalentAuthorities_ReusesCachedToken(
         string? firstAuthority, string secondAuthority)
     {

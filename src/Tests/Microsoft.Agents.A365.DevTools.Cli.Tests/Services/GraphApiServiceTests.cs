@@ -93,6 +93,36 @@ public class GraphApiServiceTests
             because: "authorization validation must request the exact delegated scopes that will be checked in the token scp claim");
     }
 
+    [Theory]
+    [InlineData("https://127.0.0.1:8443", "https://graph.microsoft.com")]
+    [InlineData("https://attacker.example", "https://graph.microsoft.us")]
+    [InlineData("https://login.microsoftonline.com", "https://attacker.example")]
+    public void ConfigureCloudEndpoints_WithUntrustedHost_ThrowsAndPreservesDefaults(
+        string authorityHost,
+        string graphBaseUrl)
+    {
+        var service = new GraphApiService(
+            _mockLogger,
+            _mockExecutor,
+            FakeAuth(),
+            tokenProvider: _mockTokenProvider,
+            loginHintResolver: () => Task.FromResult<string?>(null));
+
+        var act = () => service.ConfigureCloudEndpoints(new Agent365Config
+        {
+            Environment = "prod",
+            AuthorityHost = authorityHost,
+            GraphBaseUrl = graphBaseUrl,
+        });
+
+        act.Should().Throw<ArgumentException>(
+            because: "GraphApiService must reject untrusted authority and Graph hosts before any token or Graph call");
+        service.AuthorityHost.Should().Be(ConfigConstants.DefaultAuthorityHost,
+            because: "a rejected cloud configuration must not leave an untrusted authority host configured");
+        service.GraphBaseUrl.Should().Be(GraphApiConstants.BaseUrl,
+            because: "a rejected cloud configuration must not leave an untrusted Graph base URL configured");
+    }
+
     [Fact]
     public async Task GraphPostWithResponseAsync_Returns_Success_And_ParsesJson()
     {
