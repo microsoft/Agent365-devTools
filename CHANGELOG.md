@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Cloud `authorityHost` and `graphBaseUrl` settings now allow only official Microsoft Entra ID and Microsoft Graph HTTPS hosts on port 443, rejecting unrecognized or non-Microsoft hosts during configuration load and authentication.
+- Cloud `authorityHost` and `graphBaseUrl` settings now allow only official Microsoft Entra ID and Microsoft Graph HTTPS hosts on port 443, rejecting unrecognized or non-Microsoft hosts during configuration load and authentication (#550).
 
 ## [3.0.0] - 2026-12-08
 
