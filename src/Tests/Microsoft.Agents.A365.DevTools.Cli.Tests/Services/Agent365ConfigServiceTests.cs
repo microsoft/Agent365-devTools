@@ -742,6 +742,63 @@ public class Agent365ConfigServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("https://127.0.0.1:8443", "https://graph.microsoft.com")]
+    [InlineData("https://attacker.example", "https://graph.microsoft.com")]
+    [InlineData("https://login.microsoftonline.com", "https://attacker.example")]
+    public async Task LoadAsync_WithUntrustedCloudEndpoint_ThrowsConfigurationValidationException(
+        string authorityHost,
+        string graphBaseUrl)
+    {
+        var configPath = Path.Combine(_testDirectory, "untrusted-cloud.config.json");
+        await File.WriteAllTextAsync(
+            configPath,
+            $$"""
+            {
+              "tenantId": "12345678-1234-1234-1234-123456789012",
+              "clientAppId": "{{AuthenticationConstants.WellKnownClientAppId}}",
+              "agentIdentityDisplayName": "Test Agent",
+              "environment": "prod",
+              "authorityHost": "{{authorityHost}}",
+              "graphBaseUrl": "{{graphBaseUrl}}"
+            }
+            """);
+
+        var act = () => _service.LoadAsync(configPath, Path.Combine(_testDirectory, "untrusted-cloud.generated.json"));
+
+        await act.Should().ThrowAsync<ConfigurationValidationException>(
+            because: "version-controlled a365.config.json must not redirect authentication or Graph calls to non-Microsoft hosts");
+    }
+
+    [Fact]
+    public async Task TryResolveClientAppIdAsync_WithUntrustedAuthorityHost_DoesNotAlterGraphEndpointsOrQueryGraph()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        var originalCwd = Environment.CurrentDirectory;
+        var graph = CreateMockGraphApiService();
+        try
+        {
+            var configPath = Path.Combine(_testDirectory, ConfigConstants.DefaultConfigFileName);
+            await File.WriteAllTextAsync(
+                configPath,
+                $$"""{"tenantId":"{{tenantId}}","clientAppId":"{{AuthenticationConstants.WellKnownClientAppId}}","environment":"prod","authorityHost":"https://127.0.0.1:8443"}""");
+            Environment.CurrentDirectory = _testDirectory;
+
+            await _service.TryResolveClientAppIdAsync(graph);
+
+            graph.AuthorityHost.Should().Be(ConfigConstants.DefaultAuthorityHost,
+                because: "rejected authorityHost values must leave GraphApiService on its safe default");
+            graph.GraphBaseUrl.Should().Be(GraphApiConstants.BaseUrl,
+                because: "rejected cloud config must not redirect GraphBaseUrl");
+            await graph.DidNotReceive().LookupServicePrincipalByAppIdWithResponseAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalCwd;
+        }
+    }
+
     [Fact]
     public async Task TryResolveClientAppIdAsync_WhenConfiguredIsFirstPartyAndLookupFails_WarnsAndPreservesConfig()
     {

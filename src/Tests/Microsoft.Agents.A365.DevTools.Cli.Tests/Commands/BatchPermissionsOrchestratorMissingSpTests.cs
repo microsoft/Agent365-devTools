@@ -377,10 +377,10 @@ public class BatchPermissionsOrchestratorMissingSpTests
         // resource as the SCOPE target — a normal cross-app consent that Entra accepts.
         var spec = new ResourcePermissionSpec(TeamsMcpAppId, "Work IQ Teams MCP", new[] { "Tools.ListInvoke.All" }, SetInheritable: true);
         var url = BatchPermissionsOrchestrator.BuildPerSpBlueprintConsentUrl(
-            TenantId, BlueprintAppId, spec, authorityHost: "https://login.example");
+            TenantId, BlueprintAppId, spec, authorityHost: "https://login.microsoftonline.us");
 
-        url.Should().StartWith($"https://login.example/{TenantId}/v2.0/adminconsent",
-            because: "the per-SP recovery URL targets the v2 admin-consent endpoint scoped to the operator's tenant");
+        url.Should().StartWith($"https://login.microsoftonline.us/{TenantId}/v2.0/adminconsent",
+            because: "the per-SP recovery URL targets the v2 admin-consent endpoint on an allowed Microsoft Entra ID authority host scoped to the operator's tenant");
         url.Should().Contain($"client_id={BlueprintAppId}",
             because: "the BLUEPRINT must be the client so this is a normal cross-app consent — using the resource as client would hit AADSTS65003 token-to-self");
         url.Should().Contain(Uri.EscapeDataString($"{TeamsMcpAppId}/Tools.ListInvoke.All"),

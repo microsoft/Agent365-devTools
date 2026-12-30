@@ -79,14 +79,28 @@ public class MsalBrowserCredentialTests
     [Theory]
     [InlineData("https://login.microsoftonline.us/tenant-id")]
     [InlineData("https://login.microsoftonline.com/tenant-id")]
+    [InlineData("https://login.chinacloudapi.cn/tenant-id")]
     public void Constructor_WithCustomAuthority_ShouldSucceed(string authority)
     {
-        // Custom authority is used for government clouds (gcch/dod) where
+        // Custom authority is used for government/sovereign clouds where
         // AzureCloudInstance.AzurePublic is not appropriate.
         var credential = new MsalBrowserCredential(
             ValidClientId, ValidTenantId, redirectUri: null, authority: authority);
 
         Assert.NotNull(credential);
+    }
+
+    [Theory]
+    [InlineData("https://attacker.example/tenant-id")]
+    [InlineData("https://127.0.0.1:8443/tenant-id")]
+    [InlineData("http://login.microsoftonline.com/tenant-id")]
+    [InlineData("https://user@login.microsoftonline.com/tenant-id")]
+    [InlineData("https://login.microsoftonline.com:8443/tenant-id")]
+    [InlineData("https://login.microsoftonline.com/tenant-id?foo=bar")]
+    public void Constructor_WithUntrustedOrMalformedAuthority_ShouldThrowArgumentException(string authority)
+    {
+        Assert.Throws<ArgumentException>(() =>
+            new MsalBrowserCredential(ValidClientId, ValidTenantId, redirectUri: null, authority: authority));
     }
 
     [Theory]

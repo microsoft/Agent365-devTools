@@ -39,14 +39,15 @@ public class ConfigConstantsTests
     {
         const string key = "A365_GRAPH_BASE_URL_GCC_HIGH";
 
-        WithEnvironmentVariable(key, "https://scoped.example/", () =>
-            ConfigConstants.GetGraphBaseUrl("gcc-high", "https://config.example")
-                .Should().Be("https://scoped.example"));
+        WithEnvironmentVariable(key, "https://dod-graph.microsoft.us/", () =>
+            ConfigConstants.GetGraphBaseUrl("gcc-high", "https://graph.microsoft.us")
+                .Should().Be("https://dod-graph.microsoft.us",
+                    because: "environment-scoped Graph overrides take precedence over config while staying within the Microsoft Graph host allowlist"));
 
         WithEnvironmentVariable(key, null, () =>
-            ConfigConstants.GetGraphBaseUrl("gcc-high", "https://config.example/")
-                .Should().Be("https://config.example"));
-
+            ConfigConstants.GetGraphBaseUrl("gcc-high", "https://graph.microsoft.us/")
+                .Should().Be("https://graph.microsoft.us",
+                    because: "trailing slashes on allowed Microsoft Graph hosts must normalize to a canonical origin"));
     }
 
     [Fact]
@@ -54,14 +55,104 @@ public class ConfigConstantsTests
     {
         const string key = "A365_AUTHORITY_HOST_GCC_HIGH";
 
-        WithEnvironmentVariable(key, "https://login.scoped.example/", () =>
-            ConfigConstants.GetAuthorityHost("gcc-high", "https://login.config.example")
-                .Should().Be("https://login.scoped.example"));
+        WithEnvironmentVariable(key, "https://login.microsoftonline.us/", () =>
+            ConfigConstants.GetAuthorityHost("gcc-high", "https://login.chinacloudapi.cn")
+                .Should().Be("https://login.microsoftonline.us",
+                    because: "environment-scoped authority overrides take precedence over config while staying within the Microsoft Entra ID host allowlist"));
 
         WithEnvironmentVariable(key, null, () =>
-            ConfigConstants.GetAuthorityHost("gcc-high", "https://login.config.example/")
-                .Should().Be("https://login.config.example"));
+            ConfigConstants.GetAuthorityHost("gcc-high", "https://login.chinacloudapi.cn/")
+                .Should().Be("https://login.chinacloudapi.cn",
+                    because: "trailing slashes on allowed Microsoft Entra ID authority hosts must normalize to a canonical origin"));
+    }
 
+    [Theory]
+    [InlineData("https://login.microsoftonline.com", "https://login.microsoftonline.com")]
+    [InlineData("https://LOGIN.MICROSOFTONLINE.COM:443/", "https://login.microsoftonline.com")]
+    [InlineData("https://login.microsoftonline.us/", "https://login.microsoftonline.us")]
+    [InlineData("https://login.chinacloudapi.cn", "https://login.chinacloudapi.cn")]
+    public void AuthorityHost_AcceptsAllowedMicrosoftCloudHosts(string input, string expected)
+    {
+        WithEnvironmentVariable("A365_AUTHORITY_HOST_PROD", null, () =>
+            ConfigConstants.GetAuthorityHost("prod", input)
+                .Should().Be(expected,
+                    because: "official Microsoft Entra ID commercial and sovereign authority hosts on port 443 must be accepted and normalized"));
+    }
+
+    [Theory]
+    [InlineData("https://graph.microsoft.com", "https://graph.microsoft.com")]
+    [InlineData("https://GRAPH.MICROSOFT.COM:443/", "https://graph.microsoft.com")]
+    [InlineData("https://graph.microsoft.us/", "https://graph.microsoft.us")]
+    [InlineData("https://dod-graph.microsoft.us", "https://dod-graph.microsoft.us")]
+    [InlineData("https://microsoftgraph.chinacloudapi.cn/", "https://microsoftgraph.chinacloudapi.cn")]
+    public void GraphBaseUrl_AcceptsAllowedMicrosoftCloudHosts(string input, string expected)
+    {
+        WithEnvironmentVariable("A365_GRAPH_BASE_URL_PROD", null, () =>
+            ConfigConstants.GetGraphBaseUrl("prod", input)
+                .Should().Be(expected,
+                    because: "official Microsoft Graph commercial and sovereign hosts on port 443 must be accepted and normalized"));
+    }
+
+    [Theory]
+    [InlineData("https://attacker.example")]
+    [InlineData("https://127.0.0.1")]
+    [InlineData("https://127.0.0.1:8443")]
+    [InlineData("https://[::1]")]
+    [InlineData("https://localhost")]
+    [InlineData("https://login.microsoftonline.com:8443")]
+    [InlineData("https://login.microsoftonline.com.attacker.example")]
+    [InlineData("https://evil-login.microsoftonline.com")]
+    [InlineData("https://login.microsoftonline.com.")]
+    [InlineData("https://graph.microsoft.com")]
+    public void AuthorityHost_RejectsUntrustedOrNonDefaultPortHosts(string value)
+    {
+        WithEnvironmentVariable("A365_AUTHORITY_HOST_PROD", null, () =>
+            FluentActions.Invoking(() => ConfigConstants.GetAuthorityHost("prod", value))
+                .Should().Throw<ArgumentException>(
+                    because: "authorityHost receives Entra client secrets and admin consent redirects and must only target official Microsoft Entra ID hosts on port 443")
+                .WithMessage("*Authority host*"));
+
+        FluentActions.Invoking(() => ConfigConstants.BuildTokenEndpointUrl(value, "11111111-1111-1111-1111-111111111111"))
+            .Should().Throw<ArgumentException>(
+                because: "token endpoint composition must reject untrusted authority hosts before any credential request is built");
+
+        FluentActions.Invoking(() => ConfigConstants.BuildAdminConsentEndpointUrl(value, "11111111-1111-1111-1111-111111111111"))
+            .Should().Throw<ArgumentException>(
+                because: "admin consent URL composition must reject untrusted authority hosts");
+    }
+
+    [Theory]
+    [InlineData("https://attacker.example")]
+    [InlineData("https://127.0.0.1")]
+    [InlineData("https://127.0.0.1:8443")]
+    [InlineData("https://[::1]")]
+    [InlineData("https://localhost")]
+    [InlineData("https://graph.microsoft.com:8443")]
+    [InlineData("https://graph.microsoft.com.attacker.example")]
+    [InlineData("https://evil-graph.microsoft.com")]
+    [InlineData("https://graph.microsoft.com.")]
+    [InlineData("https://login.microsoftonline.com")]
+    public void GraphBaseUrl_RejectsUntrustedOrNonDefaultPortHosts(string value)
+    {
+        WithEnvironmentVariable("A365_GRAPH_BASE_URL_PROD", null, () =>
+            FluentActions.Invoking(() => ConfigConstants.GetGraphBaseUrl("prod", value))
+                .Should().Throw<ArgumentException>(
+                    because: "graphBaseUrl receives Microsoft Graph bearer tokens and requests and must only target official Microsoft Graph hosts on port 443")
+                .WithMessage("*Graph base URL*"));
+    }
+
+    [Fact]
+    public void EnvironmentScopedOverrides_RejectUntrustedAuthorityAndGraphHosts()
+    {
+        WithEnvironmentVariable("A365_AUTHORITY_HOST_PROD", "https://127.0.0.1:8443", () =>
+            FluentActions.Invoking(() => ConfigConstants.GetAuthorityHost("prod"))
+                .Should().Throw<ArgumentException>(
+                    because: "environment-scoped authority overrides must enforce the same Microsoft host allowlist"));
+
+        WithEnvironmentVariable("A365_GRAPH_BASE_URL_PROD", "https://attacker.example", () =>
+            FluentActions.Invoking(() => ConfigConstants.GetGraphBaseUrl("prod"))
+                .Should().Throw<ArgumentException>(
+                    because: "environment-scoped Graph overrides must enforce the same Microsoft host allowlist"));
     }
 
     [Theory]

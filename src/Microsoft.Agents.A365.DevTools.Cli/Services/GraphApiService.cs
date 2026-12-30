@@ -86,8 +86,10 @@ public class GraphApiService
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        GraphBaseUrl = ConfigConstants.GetGraphBaseUrl(config.Environment, config.GraphBaseUrl);
-        AuthorityHost = ConfigConstants.GetAuthorityHost(config.Environment, config.AuthorityHost);
+        var resolvedGraphBaseUrl = ConfigConstants.GetGraphBaseUrl(config.Environment, config.GraphBaseUrl);
+        var resolvedAuthorityHost = ConfigConstants.GetAuthorityHost(config.Environment, config.AuthorityHost);
+        _graphBaseUrl = resolvedGraphBaseUrl;
+        _authorityHost = resolvedAuthorityHost;
         if (!string.IsNullOrWhiteSpace(config.ClientAppId))
             CustomClientAppId = config.ClientAppId;
     }

@@ -229,10 +229,27 @@ public sealed class MsalBrowserCredential : TokenCredential
         _loginHint = loginHint;
         _forceRefresh = forceRefresh;
 
-        // Pin consent URLs (BuildAdminConsentUrl) to the cloud we authenticate against; default commercial.
-        _authorityHost = Uri.TryCreate(authority, UriKind.Absolute, out var authorityUri)
-            ? authorityUri.GetLeftPart(UriPartial.Authority)
-            : ConfigConstants.DefaultAuthorityHost;
+        // Pin consent URLs (BuildAdminConsentUrl) to the validated Microsoft cloud authority host.
+        var trimmedAuthority = authority?.Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedAuthority))
+        {
+            if (!Uri.TryCreate(trimmedAuthority, UriKind.Absolute, out var authorityUri) ||
+                !string.Equals(authorityUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrEmpty(authorityUri.UserInfo) ||
+                !string.IsNullOrEmpty(authorityUri.Query) ||
+                !string.IsNullOrEmpty(authorityUri.Fragment))
+            {
+                throw new ArgumentException(
+                    "Authority must be an absolute HTTPS URL without user info, query, or fragment.",
+                    nameof(authority));
+            }
+
+            _authorityHost = ConfigConstants.NormalizeAuthorityHost(authorityUri.GetLeftPart(UriPartial.Authority));
+        }
+        else
+        {
+            _authorityHost = ConfigConstants.DefaultAuthorityHost;
+        }
 
         // Get window handle for WAM on Windows
         // Try multiple sources: console window, foreground window, or desktop window
@@ -265,13 +282,13 @@ public sealed class MsalBrowserCredential : TokenCredential
             }
         }
 
-        var builder = string.IsNullOrWhiteSpace(authority)
+        var builder = string.IsNullOrWhiteSpace(trimmedAuthority)
             ? PublicClientApplicationBuilder
                 .Create(clientId)
                 .WithAuthority(AzureCloudInstance.AzurePublic, tenantId)
             : PublicClientApplicationBuilder
                 .Create(clientId)
-                .WithAuthority(authority);
+                .WithAuthority(trimmedAuthority);
 
         if (_authenticationMode == InteractiveAuthenticationMode.Wam)
         {

@@ -39,6 +39,7 @@ public class Agent365Config
         if (string.IsNullOrWhiteSpace(AgentIdentityDisplayName)) errors.Add("agentIdentityDisplayName is required.");
         ValidateAuthMode(AuthMode, errors);
         ValidateBlueprintSignInAudience(AgentBlueprintSignInAudience, errors);
+        ValidateCloudEndpoints(Environment, GraphBaseUrl, AuthorityHost, errors);
 
         // Validate custom blueprint permissions
         if (CustomBlueprintPermissions != null && CustomBlueprintPermissions.Count > 0)
@@ -85,6 +86,7 @@ public class Agent365Config
         if (string.IsNullOrWhiteSpace(AgentIdentityDisplayName)) errors.Add("agentIdentityDisplayName is required.");
         ValidateAuthMode(AuthMode, errors);
         ValidateBlueprintSignInAudience(AgentBlueprintSignInAudience, errors);
+        ValidateCloudEndpoints(Environment, GraphBaseUrl, AuthorityHost, errors);
 
         return errors;
     }
@@ -119,6 +121,37 @@ public class Agent365Config
         if (ConfigConstants.NormalizeBlueprintSignInAudience(value) is null)
         {
             errors.Add($"agentBlueprintSignInAudience '{value}' is invalid. Allowed values: {ConfigConstants.BlueprintSignInAudienceMultiTenant}, {ConfigConstants.BlueprintSignInAudienceSingleTenant}.");
+        }
+    }
+
+    private static void ValidateCloudEndpoints(string environment, string? graphBaseUrl, string? authorityHost, List<string> errors)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(graphBaseUrl))
+            {
+                _ = ConfigConstants.NormalizeGraphBaseUrl(graphBaseUrl);
+            }
+
+            _ = ConfigConstants.GetGraphBaseUrl(environment, graphBaseUrl);
+        }
+        catch (ArgumentException ex)
+        {
+            errors.Add(ex.Message);
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(authorityHost))
+            {
+                _ = ConfigConstants.NormalizeAuthorityHost(authorityHost);
+            }
+
+            _ = ConfigConstants.GetAuthorityHost(environment, authorityHost);
+        }
+        catch (ArgumentException ex)
+        {
+            errors.Add(ex.Message);
         }
     }
 

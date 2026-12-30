@@ -178,13 +178,14 @@ public class SetupHelpersConsentUrlTests
         var url = SetupHelpers.BuildCombinedConsentUrl(
             TenantId, BlueprintClientId,
             new[] { "Mail.Send" }, new[] { "McpServers.Mail.All" },
-            graphResourceUri: "https://graph.example",
-            authorityHost: "https://login.example");
+            graphResourceUri: "https://graph.microsoft.us",
+            authorityHost: "https://login.microsoftonline.us");
 
-        url.Should().StartWith($"https://login.example/{TenantId}/v2.0/adminconsent");
+        url.Should().StartWith($"https://login.microsoftonline.us/{TenantId}/v2.0/adminconsent",
+            because: "combined admin-consent URLs must target an allowed Microsoft Entra ID authority host");
         url.Should().Contain($"client_id={BlueprintClientId}");
-        url.Should().Contain(Uri.EscapeDataString("https://graph.example/Mail.Send"),
-            because: "Graph scopes in the consent URL must be fully-qualified resource URIs and URI-encoded — AAD rejects bare scope names or unencoded URIs in the adminconsent query string");
+        url.Should().Contain(Uri.EscapeDataString("https://graph.microsoft.us/Mail.Send"),
+            because: "Graph scopes in the consent URL must be fully-qualified resource URIs for an allowed Microsoft Graph host and URI-encoded — AAD rejects bare scope names or unencoded URIs in the adminconsent query string");
         url.Should().Contain($"redirect_uri={Uri.EscapeDataString(AuthenticationConstants.BlueprintConsentRedirectUri)}",
             because: "redirect_uri must be registered on the blueprint app — AADSTS500113 is returned if absent or unregistered");
     }

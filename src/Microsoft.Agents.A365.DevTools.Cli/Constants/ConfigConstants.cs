@@ -23,6 +23,24 @@ public static class ConfigConstants
     private const string AuthorityHostEnvVar = "A365_AUTHORITY_HOST";
     private const string GraphBaseUrlEnvVar = "A365_GRAPH_BASE_URL";
 
+    // Restrict authority and Graph overrides to Microsoft-operated cloud hosts on port 443.
+    private static readonly IReadOnlySet<string> AllowedAuthorityHosts =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "login.microsoftonline.com",
+            "login.microsoftonline.us",
+            "login.chinacloudapi.cn",
+        };
+
+    private static readonly IReadOnlySet<string> AllowedGraphHosts =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "graph.microsoft.com",
+            "graph.microsoft.us",
+            "dod-graph.microsoft.us",
+            "microsoftgraph.chinacloudapi.cn",
+        };
+
     /// <summary>
     /// Default static configuration file name (user-managed, version-controlled)
     /// </summary>
@@ -310,10 +328,10 @@ public static class ConfigConstants
         => $"{NormalizeAuthorityHost(authorityHost)}/{tenantId}/oauth2/v2.0/token";
 
     internal static string NormalizeAuthorityHost(string? authorityHost)
-        => NormalizeHttpsOrigin(authorityHost, DefaultAuthorityHost, "Authority host");
+        => NormalizeHttpsOrigin(authorityHost, DefaultAuthorityHost, "Authority host", AllowedAuthorityHosts);
 
     internal static string NormalizeGraphBaseUrl(string? graphBaseUrl)
-        => NormalizeHttpsOrigin(graphBaseUrl, GraphApiConstants.BaseUrl, "Graph base URL");
+        => NormalizeHttpsOrigin(graphBaseUrl, GraphApiConstants.BaseUrl, "Graph base URL", AllowedGraphHosts);
 
     /// <summary>
     /// Normalizes an environment key so arbitrary cloud names can map to env vars.
@@ -336,7 +354,11 @@ public static class ConfigConstants
     private static string? GetEnvironmentScopedValue(string prefix, string? environment)
         => Environment.GetEnvironmentVariable($"{prefix}_{NormalizeEnvironmentKey(environment)}");
 
-    private static string NormalizeHttpsOrigin(string? value, string fallback, string settingName)
+    private static string NormalizeHttpsOrigin(
+        string? value,
+        string fallback,
+        string settingName,
+        IReadOnlySet<string> allowedHosts)
     {
         var candidate = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
         var uri = ParseHttpsUri(candidate, settingName);
@@ -348,7 +370,17 @@ public static class ConfigConstants
                 $"{settingName} must be an HTTPS origin without a path, query, fragment, or user info.");
         }
 
-        return uri.GetLeftPart(UriPartial.Authority);
+        if (!uri.IsDefaultPort ||
+            uri.HostNameType != UriHostNameType.Dns ||
+            !allowedHosts.Contains(uri.Host))
+        {
+            var allowedList = string.Join(", ", allowedHosts.OrderBy(h => h, StringComparer.Ordinal));
+            throw new ArgumentException(
+                $"{settingName} host '{uri.Host}' is not an allowed Microsoft cloud host on port 443. " +
+                $"Allowed hosts: {allowedList}.");
+        }
+
+        return $"https://{uri.Host.ToLowerInvariant()}";
     }
 
     private static Uri ResolveDiscoverEndpointUri(string environment)
