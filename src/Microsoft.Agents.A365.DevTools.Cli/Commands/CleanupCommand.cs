@@ -841,10 +841,10 @@ public class CleanupCommand
                     updatedConfig["consent3Granted"] = false;
                     updatedConfig["lastUpdated"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
                     
-                    // Save updated config
+                    // Save updated config with owner-only permissions
                     var options = new JsonSerializerOptions { WriteIndented = true };
                     var updatedJson = JsonSerializer.Serialize(updatedConfig, options);
-                    await File.WriteAllTextAsync(generatedConfigPath, updatedJson);
+                    await FileSecurityHelper.WriteAllTextRestrictedAsync(generatedConfigPath, updatedJson, logger);
                     
                     logger.LogInformation("Instance data cleared from generated configuration (blueprint data preserved)");
                 }
@@ -1152,7 +1152,7 @@ public class CleanupCommand
                         var backupPath = $"a365.generated.config.backup-{timestamp}.json";
                         
                         logger.LogInformation("Backing up generated configuration to: {BackupPath}", backupPath);
-                        File.Copy(localGeneratedPath, backupPath);
+                        FileSecurityHelper.CopyFileRestricted(localGeneratedPath, backupPath, overwrite: false, logger);
                         
                         logger.LogInformation("Deleting local generated configuration file...");
                         File.Delete(localGeneratedPath);
@@ -1171,7 +1171,7 @@ public class CleanupCommand
                             $"a365.generated.config.backup-{timestamp}.json");
 
                         logger.LogInformation("Backing up global generated configuration to: {BackupPath}", globalBackupPath);
-                        File.Copy(globalGeneratedPath, globalBackupPath);
+                        FileSecurityHelper.CopyFileRestricted(globalGeneratedPath, globalBackupPath, overwrite: false, logger);
 
                         logger.LogInformation("Deleting global generated configuration file...");
                         File.Delete(globalGeneratedPath);
@@ -1185,7 +1185,7 @@ public class CleanupCommand
                         var staticBackupPath = Path.ChangeExtension(staticConfigPath, null) + $".backup-{timestamp}.json";
 
                         logger.LogInformation("Backing up configuration to: {BackupPath}", staticBackupPath);
-                        File.Copy(staticConfigPath, staticBackupPath);
+                        FileSecurityHelper.CopyFileRestricted(staticConfigPath, staticBackupPath, overwrite: false, logger);
 
                         logger.LogInformation("Deleting configuration file...");
                         File.Delete(staticConfigPath);

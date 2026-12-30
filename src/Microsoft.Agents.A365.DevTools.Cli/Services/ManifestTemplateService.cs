@@ -3,8 +3,10 @@
 
 using System.IO.Compression;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Extensions.Logging;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Services;
@@ -30,21 +32,14 @@ public class ManifestTemplateService
     /// <returns>True if extraction succeeded</returns>
     public bool ExtractTemplates(string workingDirectory)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+
         try
         {
-            if (!Directory.Exists(workingDirectory))
-            {
-                Directory.CreateDirectory(workingDirectory);
-            }
+            FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
 
             var assembly = Assembly.GetExecutingAssembly();
-            var resourceNames = new[]
-            {
-                "manifest.json",
-                "agenticUserTemplateManifest.json",
-                "color.png",
-                "outline.png"
-            };
+            var resourceNames = ArtifactIntegrityHelper.ManifestSourceFileNames;
 
             foreach (var resourceName in resourceNames)
             {
@@ -58,12 +53,13 @@ public class ManifestTemplateService
                 }
 
                 var targetPath = Path.Combine(workingDirectory, resourceName);
-                using var fileStream = File.Create(targetPath);
+                using var fileStream = FileSecurityHelper.CreateRestrictedFileStream(targetPath, FileMode.Create, FileAccess.Write, _logger);
                 stream.CopyTo(fileStream);
                 
                 _logger.LogDebug("Extracted template: {File}", resourceName);
             }
 
+            ArtifactIntegrityHelper.WriteManifestChecksums(workingDirectory, agentBlueprintId: null, resourceNames, _logger);
             _logger.LogInformation("Extracted manifest templates to {Directory}", workingDirectory);
             return true;
         }
@@ -72,6 +68,29 @@ public class ManifestTemplateService
             _logger.LogError(ex, "Failed to extract manifest templates");
             return false;
         }
+    }
+
+    /// <summary>
+    /// Reads an allowlisted embedded template file into memory without writing to disk (used for dry-run previews).
+    /// </summary>
+    public string? ReadEmbeddedTemplateText(string fileName)
+    {
+        if (!ArtifactIntegrityHelper.IsAllowedTemplateFileName(fileName))
+        {
+            _logger.LogError("Invalid manifest template file name: {File}", fileName);
+            return null;
+        }
+
+        var fullResourceName = $"{ResourcePrefix}{fileName}";
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(fullResourceName);
+        if (stream == null)
+        {
+            _logger.LogError("Embedded resource not found: {Resource}", fullResourceName);
+            return null;
+        }
+
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
     }
 
     /// <summary>
@@ -85,6 +104,14 @@ public class ManifestTemplateService
     /// <returns>True if the file already exists or was successfully extracted</returns>
     public bool EnsureTemplateFile(string workingDirectory, string fileName)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+
+        if (!ArtifactIntegrityHelper.IsAllowedTemplateFileName(fileName))
+        {
+            _logger.LogError("Invalid manifest template file name: {File}", fileName);
+            return false;
+        }
+
         var targetPath = Path.Combine(workingDirectory, fileName);
         if (File.Exists(targetPath))
         {
@@ -93,6 +120,11 @@ public class ManifestTemplateService
 
         try
         {
+            if (!Directory.Exists(workingDirectory))
+            {
+                FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            }
+
             var fullResourceName = $"{ResourcePrefix}{fileName}";
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(fullResourceName);
 
@@ -102,8 +134,15 @@ public class ManifestTemplateService
                 return false;
             }
 
-            using var fileStream = File.Create(targetPath);
-            stream.CopyTo(fileStream);
+            using (var fileStream = FileSecurityHelper.CreateRestrictedFileStream(targetPath, FileMode.Create, FileAccess.Write, _logger))
+            {
+                stream.CopyTo(fileStream);
+            }
+
+            if (File.Exists(Path.Combine(workingDirectory, ArtifactIntegrityHelper.ChecksumFileName)))
+            {
+                ArtifactIntegrityHelper.RecordArtifactChecksum(workingDirectory, fileName, logger: _logger);
+            }
 
             _logger.LogDebug("Extracted template: {File}", fileName);
             return true;
@@ -117,18 +156,33 @@ public class ManifestTemplateService
 
     /// <summary>
     /// Updates manifest files with agent-specific identifiers.
+    /// Returns false without modifying files when existing checksums fail verification and <paramref name="approveManifestChanges"/> is false.
     /// </summary>
     /// <param name="workingDirectory">Directory containing extracted templates</param>
     /// <param name="blueprintId">Agent blueprint ID to inject</param>
     /// <param name="agentDisplayName">Display name for the agent (optional)</param>
+    /// <param name="approveManifestChanges">True to allow re-baselining when existing checksums do not match</param>
     /// <returns>True if update succeeded</returns>
     public async Task<bool> UpdateManifestIdentifiersAsync(
         string workingDirectory,
         string blueprintId,
-        string? agentDisplayName = null)
+        string? agentDisplayName = null,
+        bool approveManifestChanges = false)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(blueprintId);
+
         try
         {
+            if (!Directory.Exists(workingDirectory))
+            {
+                FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
+            }
+            else
+            {
+                FileSecurityHelper.WarnIfDirectoryWritableByOthers(workingDirectory, _logger);
+            }
+
             // Update manifest.json
             var manifestPath = Path.Combine(workingDirectory, "manifest.json");
             if (!File.Exists(manifestPath))
@@ -137,7 +191,32 @@ public class ManifestTemplateService
                 return false;
             }
 
-            var manifestText = await File.ReadAllTextAsync(manifestPath);
+            var priorIntegrity = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+                workingDirectory, expectedBlueprintId: null, includePackageZip: false, logger: _logger);
+            if (priorIntegrity.ChecksumsPresent && !priorIntegrity.IsValid)
+            {
+                if (!approveManifestChanges)
+                {
+                    _logger.LogError(
+                        "Manifest integrity verification failed before updating identifiers ({Reason}). " +
+                        "Approve the modified manifest files (for example via 'a365 publish --approve-manifest-changes') to re-baseline.",
+                        priorIntegrity.FailureReason);
+                    return false;
+                }
+
+                _logger.LogWarning(
+                    "Existing manifest files were modified since the last CLI write ({Reason}); re-baselining because changes were approved.",
+                    priorIntegrity.FailureReason);
+            }
+
+            var snapshotBytes = new Dictionary<string, byte[]>(priorIntegrity.CapturedFileContents, StringComparer.OrdinalIgnoreCase);
+            if (!snapshotBytes.TryGetValue("manifest.json", out var capturedManifestBytes))
+            {
+                _logger.LogError("Manifest file not found at {Path}", manifestPath);
+                return false;
+            }
+
+            var manifestText = DecodeUtf8WithoutBom(capturedManifestBytes);
             var manifestNode = JsonNode.Parse(manifestText) ?? new JsonObject();
 
             // Update top-level id
@@ -176,27 +255,42 @@ public class ManifestTemplateService
                 ceObj["id"] = blueprintId;
             }
 
+            // Update webApplicationInfo.id (and resource) when present so binding checks stay consistent with PublishCommand.
+            if (manifestNode["webApplicationInfo"] is JsonObject webInfo)
+            {
+                webInfo["id"] = blueprintId;
+                webInfo["resource"] = $"api://{blueprintId}";
+            }
+
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             var updatedManifest = manifestNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(manifestPath, updatedManifest);
+            var updatedManifestBytes = utf8NoBom.GetBytes(updatedManifest);
+            await FileSecurityHelper.WriteAllBytesRestrictedAsync(manifestPath, updatedManifestBytes, _logger);
+            snapshotBytes["manifest.json"] = updatedManifestBytes;
             _logger.LogInformation("Updated manifest.json with blueprint ID: {Id}", blueprintId);
 
-            // Update agenticUserTemplateManifest.json
+            // Update agenticUserTemplateManifest.json from the captured snapshot
             var templateManifestPath = Path.Combine(workingDirectory, "agenticUserTemplateManifest.json");
-            if (!File.Exists(templateManifestPath))
+            if (!snapshotBytes.TryGetValue("agenticUserTemplateManifest.json", out var capturedTemplateBytes))
             {
                 _logger.LogError("Template manifest file not found at {Path}", templateManifestPath);
                 return false;
             }
 
-            var templateText = await File.ReadAllTextAsync(templateManifestPath);
+            var templateText = DecodeUtf8WithoutBom(capturedTemplateBytes);
             var templateNode = JsonNode.Parse(templateText) ?? new JsonObject();
 
             // Update agentIdentityBlueprintId (this replaces the old webApplicationInfo.id logic)
             templateNode["agentIdentityBlueprintId"] = blueprintId;
 
             var updatedTemplate = templateNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(templateManifestPath, updatedTemplate);
+            var updatedTemplateBytes = utf8NoBom.GetBytes(updatedTemplate);
+            await FileSecurityHelper.WriteAllBytesRestrictedAsync(templateManifestPath, updatedTemplateBytes, _logger);
+            snapshotBytes["agenticUserTemplateManifest.json"] = updatedTemplateBytes;
             _logger.LogInformation("Updated agenticUserTemplateManifest.json with agentIdentityBlueprintId: {Id}", blueprintId);
+
+            await ArtifactIntegrityHelper.WriteManifestChecksumsFromBytesAsync(
+                workingDirectory, blueprintId, snapshotBytes, _logger);
 
             return true;
         }
@@ -207,50 +301,106 @@ public class ManifestTemplateService
         }
     }
 
+    private static string DecodeUtf8WithoutBom(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
     /// <summary>
-    /// Creates a zip archive containing all manifest files.
+    /// Verifies manifest artifact SHA-256 checksums and blueprint ID consistency.
+    /// </summary>
+    public virtual Task<ManifestIntegrityResult> VerifyManifestIntegrityAsync(
+        string workingDirectory,
+        string? expectedBlueprintId = null,
+        bool includePackageZip = false) =>
+        ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(
+            workingDirectory, expectedBlueprintId, includePackageZip, _logger);
+
+    /// <summary>
+    /// Creates a zip archive containing all manifest files after verifying artifact integrity.
     /// </summary>
     /// <param name="workingDirectory">Directory containing manifest files</param>
     /// <param name="outputZipPath">Path where zip file should be created</param>
     /// <returns>True if zip creation succeeded</returns>
-    public async Task<bool> CreateManifestZipAsync(string workingDirectory, string outputZipPath)
+    public virtual Task<bool> CreateManifestZipAsync(string workingDirectory, string outputZipPath) =>
+        CreateManifestZipAsync(workingDirectory, outputZipPath, expectedBlueprintId: null);
+
+    /// <summary>
+    /// Creates a zip archive containing all manifest files after verifying artifact integrity and blueprint ID binding.
+    /// </summary>
+    public virtual async Task<bool> CreateManifestZipAsync(
+        string workingDirectory,
+        string outputZipPath,
+        string? expectedBlueprintId)
     {
         try
         {
+            ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+            ArgumentException.ThrowIfNullOrWhiteSpace(outputZipPath);
+
+            var integrity = await VerifyManifestIntegrityAsync(
+                workingDirectory,
+                expectedBlueprintId: expectedBlueprintId,
+                includePackageZip: false);
+
+            if (!integrity.IsValid)
+            {
+                _logger.LogError(
+                    "Manifest integrity verification failed before packaging: {Reason} Re-run 'a365 publish' to regenerate trusted manifest artifacts.",
+                    integrity.FailureReason);
+                return false;
+            }
+
+            if (integrity.MissingFiles.Count > 0)
+            {
+                _logger.LogWarning(
+                    "Recorded manifest asset(s) are missing: {Files}",
+                    string.Join(", ", integrity.MissingFiles));
+            }
+
             if (File.Exists(outputZipPath))
             {
                 File.Delete(outputZipPath);
             }
 
-            var filesToZip = new[]
-            {
-                "manifest.json",
-                "agenticUserTemplateManifest.json",
-                "color.png",
-                "outline.png"
-            };
+            var filesToZip = ArtifactIntegrityHelper.ManifestSourceFileNames;
 
-            using var zipStream = new FileStream(outputZipPath, FileMode.Create, FileAccess.ReadWrite);
-            using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create);
-
-            foreach (var fileName in filesToZip)
+            await using (var zipStream = FileSecurityHelper.CreateRestrictedFileStream(
+                outputZipPath, FileMode.Create, FileAccess.ReadWrite, _logger))
+            using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
             {
-                var filePath = Path.Combine(workingDirectory, fileName);
-                if (!File.Exists(filePath))
+                foreach (var fileName in filesToZip)
                 {
-                    _logger.LogWarning("Skipping missing file: {File}", fileName);
-                    continue;
-                }
+                    // Write the exact bytes verified above instead of reopening from disk to prevent verify-then-zip TOCTOU.
+                    if (!integrity.VerifiedFileContents.TryGetValue(fileName, out var verifiedBytes))
+                    {
+                        _logger.LogWarning("Skipping missing file: {File}", fileName);
+                        continue;
+                    }
 
-                var entry = archive.CreateEntry(fileName, CompressionLevel.Optimal);
-                await using var entryStream = entry.Open();
-                await using var fileStream = File.OpenRead(filePath);
-                await fileStream.CopyToAsync(entryStream);
-                
-                _logger.LogDebug("Added {File} to manifest.zip", fileName);
+                    var entry = archive.CreateEntry(fileName, CompressionLevel.Optimal);
+                    await using var entryStream = entry.Open();
+                    await entryStream.WriteAsync(verifiedBytes);
+
+                    _logger.LogDebug("Added {File} to manifest.zip", fileName);
+                }
             }
 
-            _logger.LogDebug("Created manifest archive: {ZipPath}", outputZipPath);
+            var zipSha256 = ArtifactIntegrityHelper.ComputeFileSha256(outputZipPath);
+            var fullWorkingDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDirectory));
+            var fullZipDir = Path.TrimEndingDirectorySeparator(
+                Path.GetDirectoryName(Path.GetFullPath(outputZipPath)) ?? string.Empty);
+
+            if (string.Equals(fullWorkingDir, fullZipDir, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetFileName(outputZipPath), "manifest.zip", StringComparison.OrdinalIgnoreCase))
+            {
+                await ArtifactIntegrityHelper.RecordArtifactChecksumAsync(
+                    workingDirectory, "manifest.zip", expectedBlueprintId, _logger);
+            }
+
+            _logger.LogDebug("Created manifest archive: {ZipPath} (SHA-256: {Sha256})", outputZipPath, zipSha256);
             return true;
         }
         catch (Exception ex)
@@ -385,23 +535,17 @@ public class ManifestTemplateService
     /// <returns>True if copy succeeded</returns>
     public async Task<bool> CopyAndSupplementManifestAsync(string sourceManifestDirectory, string workingDirectory)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceManifestDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+
         try
         {
-            if (!Directory.Exists(workingDirectory))
-            {
-                Directory.CreateDirectory(workingDirectory);
-            }
+            FileSecurityHelper.EnsureRestrictedDirectory(workingDirectory, _logger);
 
             var assembly = Assembly.GetExecutingAssembly();
 
             // Copy or extract each required file
-            var files = new[]
-            {
-                "manifest.json",
-                "agenticUserTemplateManifest.json",
-                "color.png",
-                "outline.png"
-            };
+            var files = ArtifactIntegrityHelper.ManifestSourceFileNames;
 
             foreach (var fileName in files)
             {
@@ -410,8 +554,7 @@ public class ManifestTemplateService
 
                 if (File.Exists(sourcePath))
                 {
-                    // Copy existing file
-                    File.Copy(sourcePath, destPath, overwrite: true);
+                    FileSecurityHelper.CopyFileRestricted(sourcePath, destPath, overwrite: true, _logger);
                     _logger.LogInformation("Copied existing file: {File}", fileName);
                 }
                 else
@@ -426,12 +569,13 @@ public class ManifestTemplateService
                         return false;
                     }
 
-                    using var fileStream = File.Create(destPath);
+                    using var fileStream = FileSecurityHelper.CreateRestrictedFileStream(destPath, FileMode.Create, FileAccess.Write, _logger);
                     await stream.CopyToAsync(fileStream);
                     _logger.LogInformation("Created from template: {File}", fileName);
                 }
             }
 
+            await ArtifactIntegrityHelper.WriteManifestChecksumsAsync(workingDirectory, agentBlueprintId: null, files, _logger);
             return true;
         }
         catch (Exception ex)

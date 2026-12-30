@@ -125,7 +125,7 @@ public static class ManifestHelper
 
         var jsonOptions = GetManifestSerializerOptions();
         var manifestJson = JsonSerializer.Serialize(manifest, jsonOptions);
-        await File.WriteAllTextAsync(manifestPath, manifestJson);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(manifestPath, manifestJson);
     }
 
     /// <summary>
@@ -141,6 +141,11 @@ public static class ManifestHelper
         }
 
         var jsonContent = await File.ReadAllTextAsync(manifestPath);
+        return ParseManifestJson(jsonContent);
+    }
+
+    internal static (List<JsonElement> servers, HashSet<string> serverNames) ParseManifestJson(string jsonContent)
+    {
         using var manifestDoc = JsonDocument.Parse(jsonContent);
         var manifestRoot = manifestDoc.RootElement;
 
@@ -156,7 +161,7 @@ public static class ManifestHelper
         foreach (var serverElement in serversElement.EnumerateArray())
         {
             servers.Add(serverElement.Clone());
-            
+
             var serverName = ExtractServerName(serverElement);
             if (!string.IsNullOrEmpty(serverName))
             {
@@ -237,7 +242,6 @@ public static class ManifestHelper
 
         foreach (var element in servers)
         {
-            // Prefer explicit "scope" in manifest
             if (element.TryGetProperty(McpConstants.ManifestProperties.Scope, out var scopeEl) &&
                 scopeEl.ValueKind == JsonValueKind.String)
             {
@@ -245,6 +249,13 @@ public static class ManifestHelper
                 if (!string.IsNullOrWhiteSpace(s) &&
                     !string.Equals(s, "null", StringComparison.OrdinalIgnoreCase))
                 {
+                    var invalidTokens = PermissionIntegrityHelper.FindInvalidScopeTokens(s);
+                    if (invalidTokens.Count > 0)
+                    {
+                        throw new InvalidDataException(
+                            $"ToolingManifest.json contains invalid scope value(s): {string.Join(", ", invalidTokens)}");
+                    }
+
                     AddScopeString(scopes, s);
                     continue;
                 }
@@ -298,6 +309,17 @@ public static class ManifestHelper
         bool excludeLegacyAtg = false,
         string? resolvedAtgAppId = null)
     {
+        string? jsonContent = File.Exists(manifestPath)
+            ? await File.ReadAllTextAsync(manifestPath)
+            : null;
+        return GetScopesByAudienceFromJson(jsonContent, excludeLegacyAtg, resolvedAtgAppId);
+    }
+
+    internal static Dictionary<string, string[]> GetScopesByAudienceFromJson(
+        string? jsonContent,
+        bool excludeLegacyAtg = false,
+        string? resolvedAtgAppId = null)
+    {
         var atgAppId = resolvedAtgAppId ?? McpConstants.WorkIQToolsProdAppId;
         var scopesByAudience = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -309,11 +331,10 @@ public static class ManifestHelper
             "McpServersMetadata.Read.All"
         };
 
-        var parsed = await ReadManifestAsync(manifestPath);
-        if (parsed is null)
+        if (jsonContent is null)
             return ToDictionary(scopesByAudience);
 
-        var (servers, _) = parsed.Value;
+        var (servers, _) = ParseManifestJson(jsonContent);
 
         foreach (var element in servers)
         {
@@ -324,7 +345,16 @@ public static class ManifestHelper
             {
                 var raw = scopeEl.GetString();
                 if (!string.Equals(raw, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    var invalidTokens = PermissionIntegrityHelper.FindInvalidScopeTokens(raw);
+                    if (invalidTokens.Count > 0)
+                    {
+                        throw new InvalidDataException(
+                            $"ToolingManifest.json contains invalid scope value(s): {string.Join(", ", invalidTokens)}");
+                    }
+
                     scope = raw;
+                }
             }
             if (string.IsNullOrWhiteSpace(scope))
             {
@@ -341,6 +371,12 @@ public static class ManifestHelper
             string? audience = null;
             if (element.TryGetProperty(McpConstants.ManifestProperties.Audience, out var audienceEl))
                 audience = audienceEl.GetString();
+
+            if (!PermissionIntegrityHelper.IsValidAudience(audience))
+            {
+                throw new InvalidDataException(
+                    $"ToolingManifest.json contains invalid audience value '{audience}'.");
+            }
 
             audience = McpConstants.ResolveAudienceOrAtgFallback(audience, atgAppId);
 
@@ -381,13 +417,22 @@ public static class ManifestHelper
         string manifestPath,
         string? resolvedAtgAppId = null)
     {
+        string? jsonContent = File.Exists(manifestPath)
+            ? await File.ReadAllTextAsync(manifestPath)
+            : null;
+        return GetServerNamesByAudienceFromJson(jsonContent, resolvedAtgAppId);
+    }
+
+    internal static Dictionary<string, List<string>> GetServerNamesByAudienceFromJson(
+        string? jsonContent,
+        string? resolvedAtgAppId = null)
+    {
         var atgAppId = resolvedAtgAppId ?? McpConstants.WorkIQToolsProdAppId;
         var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-        var parsed = await ReadManifestAsync(manifestPath);
-        if (parsed is null) return result;
+        if (jsonContent is null) return result;
 
-        var (servers, _) = parsed.Value;
+        var (servers, _) = ParseManifestJson(jsonContent);
 
         foreach (var element in servers)
         {

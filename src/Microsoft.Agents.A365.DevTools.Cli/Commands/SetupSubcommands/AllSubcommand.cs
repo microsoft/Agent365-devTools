@@ -166,6 +166,7 @@ internal static class AllSubcommand
                         "'a365 setup blueprint --endpoint-only --messaging-endpoint <url>'.");
 
         var blueprintAudienceOption = SetupHelpers.CreateBlueprintAudienceOption();
+        var approvePermissionChangesOption = SetupHelpers.CreateApprovePermissionChangesOption();
 
         command.AddOption(verboseOption);
         command.AddOption(dryRunOption);
@@ -180,6 +181,7 @@ internal static class AllSubcommand
         command.AddOption(skipSpProvisioningOption);
         command.AddOption(messagingEndpointOption);
         command.AddOption(blueprintAudienceOption);
+        command.AddOption(approvePermissionChangesOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -187,6 +189,7 @@ internal static class AllSubcommand
             var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
             var skipInfrastructure = context.ParseResult.GetValueForOption(skipInfrastructureOption);
             var skipRequirements = context.ParseResult.GetValueForOption(skipRequirementsOption);
+            var approvePermissionChanges = context.ParseResult.GetValueForOption(approvePermissionChangesOption);
             // --skip-sp-provisioning flag (off by default). Also auto-on when stdin is
             // redirected so CI / coding-agent / pipe scenarios don't hang on the per-SP
             // prompt loop.
@@ -362,12 +365,15 @@ internal static class AllSubcommand
                                     nonDwConfig.AgentBlueprintId = genConfig.AgentBlueprintId;
                                 if (!string.IsNullOrWhiteSpace(genConfig.AgenticAppId) && string.IsNullOrWhiteSpace(nonDwConfig.AgenticAppId))
                                     nonDwConfig.AgenticAppId = genConfig.AgenticAppId;
+                                nonDwConfig.PermissionBaseline ??= genConfig.PermissionBaseline;
                             }
                             catch (OperationCanceledException) { throw; }
                             catch (Exception ex)
                             {
                                 logger.LogDebug(ex, "Could not merge generated config in bootstrap mode; proceeding without stored IDs.");
                             }
+
+                            nonDwConfig.PermissionBaseline ??= PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(bootstrapGenPath, logger);
                         }
                     }
                 }
@@ -475,7 +481,8 @@ internal static class AllSubcommand
                     skipSpProvisioning: skipSpProvisioning,
                     messagingEndpointOverride: messagingEndpointFlag,
                     nonInteractive: Console.IsInputRedirected,
-                    skipObservabilityPermissions: skipObservabilityPermissions);
+                    skipObservabilityPermissions: skipObservabilityPermissions,
+                    approvePermissionChanges: approvePermissionChanges);
 
                 context.ExitCode = await NonDwBlueprintSetupOrchestrator.ExecuteAsync(nonDwCtx);
                 return;
@@ -557,6 +564,13 @@ internal static class AllSubcommand
                     {
                         await SetupHelpers.PersistBlueprintAudienceOverrideAsync(blueprintAudienceFlag, config.FullName, dwBootstrap.TenantId, logger);
                     }
+
+                    // Preserve any existing permission baseline from a same-tenant generated config so --agent-name runs cannot silently re-baseline.
+                    var dwBootstrapGenPath = Path.Combine(
+                        config.DirectoryName ?? Environment.CurrentDirectory,
+                        "a365.generated.config.json");
+                    dwBootstrap.PermissionBaseline = PermissionIntegrityHelper.TryLoadBaselineFromGeneratedConfig(dwBootstrapGenPath, logger);
+
                     setupConfig = dwBootstrap;
                 }
                 else
@@ -593,32 +607,6 @@ internal static class AllSubcommand
                 setupResults.InfrastructureSkipped = true;
                 setupResults.TenantId = setupConfig.TenantId;
 
-                // Validate all prerequisites in one pass
-                if (!skipRequirements)
-                {
-                    var checks = AllSubcommand.GetChecks(authValidator, clientAppValidator);
-
-                    try
-                    {
-                        await RequirementsSubcommand.RunChecksOrExitAsync(
-                            checks, setupConfig, logger, ct);
-                    }
-                    catch (Exception reqEx) when (reqEx is not OperationCanceledException && reqEx is not CleanExitException)
-                    {
-                        logger.LogError("Requirements check failed: {Message}", reqEx.Message);
-                        logger.LogDebug(reqEx, "Requirements check exception details");
-                        logger.LogInformation("To bypass requirement validation, rerun with --skip-requirements.");
-                        ExceptionHandler.ExitWithCleanup(1);
-                    }
-                }
-
-                logger.LogDebug("All validations passed. Starting setup execution...");
-
-                logger.LogInformation("Running all setup steps... (TraceId: {TraceId})", correlationId);
-                if (skipRequirements)
-                    logger.LogInformation("NOTE: Requirements validation skipped (--skip-requirements flag used)");
-                logger.LogInformation("");
-
                 var generatedConfigPath = Path.Combine(
                     config.DirectoryName ?? Environment.CurrentDirectory,
                     "a365.generated.config.json");
@@ -648,8 +636,38 @@ internal static class AllSubcommand
                     skipSpProvisioning: skipSpProvisioning,
                     messagingEndpointOverride: messagingEndpointFlag,
                     nonInteractive: Console.IsInputRedirected,
-                    skipObservabilityPermissions: skipObservabilityPermissions);
+                    skipObservabilityPermissions: skipObservabilityPermissions,
+                    approvePermissionChanges: approvePermissionChanges);
                 setupResults.ObservabilityPermissionsSkipped = ctx.ObservabilityPermissionsEffectivelySkipped;
+
+                // Validate permission definition files before requirement checks (which may mutate custom client apps) or Entra resource creation.
+                await ValidatePermissionManifestsPreFlightAsync(ctx);
+
+                // Validate all prerequisites in one pass
+                if (!skipRequirements)
+                {
+                    var checks = AllSubcommand.GetChecks(authValidator, clientAppValidator);
+
+                    try
+                    {
+                        await RequirementsSubcommand.RunChecksOrExitAsync(
+                            checks, setupConfig, logger, ct);
+                    }
+                    catch (Exception reqEx) when (reqEx is not OperationCanceledException && reqEx is not CleanExitException)
+                    {
+                        logger.LogError("Requirements check failed: {Message}", reqEx.Message);
+                        logger.LogDebug(reqEx, "Requirements check exception details");
+                        logger.LogInformation("To bypass requirement validation, rerun with --skip-requirements.");
+                        ExceptionHandler.ExitWithCleanup(1);
+                    }
+                }
+
+                logger.LogDebug("All validations passed. Starting setup execution...");
+
+                logger.LogInformation("Running all setup steps... (TraceId: {TraceId})", correlationId);
+                if (skipRequirements)
+                    logger.LogInformation("NOTE: Requirements validation skipped (--skip-requirements flag used)");
+                logger.LogInformation("");
 
                 // Step 1: Infrastructure (optional, DW only)
                 await ExecuteInfrastructureStepAsync(ctx);
@@ -1048,26 +1066,94 @@ internal static class AllSubcommand
     }
 
     /// <summary>
-    /// Step 3 (pre) — Removes stale custom permissions and builds the full resource permission
-    /// spec list from dynamic config values (AgentApplicationScopes, MCP manifest, CustomBlueprintPermissions).
-    /// Shared by both DW and non-DW flows so permissions are always consistent — the only difference
-    /// is that non-M365 agents exclude Messaging Bot API.
+    /// Validates permission definition files (ToolingManifest.json and custom blueprint permissions)
+    /// before creating Entra resources so malformed manifests fail fast without partial tenant setup.
+    /// </summary>
+    internal static async Task ValidatePermissionManifestsPreFlightAsync(SetupContext ctx)
+    {
+        var mcpManifestPath = Path.Combine(
+            ctx.Config.DeploymentProjectPath ?? string.Empty,
+            McpConstants.ToolingManifestFileName);
+        var manifestWarnings = new List<string>();
+        var manifestErrors = await PermissionIntegrityHelper.ValidateToolingManifestFileAsync(
+            mcpManifestPath, ctx.CancellationToken, manifestWarnings, ctx.Logger);
+        foreach (var warning in manifestWarnings)
+            ctx.Logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
+
+        if (manifestErrors.Count > 0)
+        {
+            foreach (var error in manifestErrors)
+                ctx.Logger.LogError("Invalid ToolingManifest.json: {Error}", error);
+            throw new SetupValidationException(
+                $"ToolingManifest.json validation failed: {string.Join("; ", manifestErrors)}");
+        }
+    }
+
+    /// <summary>
+    /// Step 3 (pre) — Validates permission manifests, confirms unexpected expansions, removes stale
+    /// custom permissions, and builds the full resource permission spec list.
     /// </summary>
     internal static async Task<(List<ResourcePermissionSpec> specs, string mcpResourceAppId, string[] mcpScopes, Dictionary<string, string[]> scopesByAudience, Dictionary<string, List<string>> serverNamesByAudience)> BuildPermissionSpecsAsync(SetupContext ctx)
     {
+        var mcpManifestPath = Path.Combine(
+            ctx.Config.DeploymentProjectPath ?? string.Empty,
+            McpConstants.ToolingManifestFileName);
+        var mcpResourceAppId = ConfigConstants.GetAgent365ToolsResourceAppId(ctx.Config.Environment);
+
+        var manifestWarnings = new List<string>();
+        var (manifestSnapshot, manifestErrors) = await PermissionIntegrityHelper.LoadAndValidateToolingManifestSnapshotAsync(
+            mcpManifestPath, mcpResourceAppId, ctx.CancellationToken, manifestWarnings, ctx.Logger);
+        foreach (var warning in manifestWarnings)
+            ctx.Logger.LogWarning("ToolingManifest.json warning: {Warning}", warning);
+
+        if (manifestErrors.Count > 0)
+        {
+            foreach (var error in manifestErrors)
+                ctx.Logger.LogError("Invalid ToolingManifest.json: {Error}", error);
+            throw new SetupValidationException(
+                $"ToolingManifest.json validation failed: {string.Join("; ", manifestErrors)}");
+        }
+
+        // Obtain approval for any unexpected permission expansion BEFORE any live Graph mutation (including stale-permission removal).
+        // Bootstrap (--agent-name) configs without CustomBlueprintPermissions preserve any prior custom baseline section.
+        var baselineScope = ctx.IsBootstrap && ctx.Config.CustomBlueprintPermissions is null
+            ? PermissionBaselineScope.Mcp
+            : PermissionBaselineScope.All;
+        var permDiff = await PermissionIntegrityHelper.EvaluateAsync(
+            ctx.Config,
+            ctx.ConfigFile.FullName,
+            mcpManifestPath,
+            mcpResourceAppId,
+            ctx.CancellationToken,
+            baselineScope,
+            toolingManifestSnapshot: manifestSnapshot);
+        var promptOnExpansion = ctx.ConfirmationProvider is not null &&
+            (!ctx.NonInteractive || ctx.ConfirmationProvider is not ConsoleConfirmationProvider);
+        var approved = await PermissionIntegrityHelper.ReviewAndConfirmChangesAsync(
+            permDiff,
+            ctx.Logger,
+            ctx.ConfirmationProvider,
+            promptOnExpansion,
+            approvePermissionChanges: ctx.ApprovePermissionChanges,
+            enforceApproval: true);
+        if (!approved)
+        {
+            throw new SetupValidationException(
+                "Permission configuration aborted because newly added permissions were not approved.");
+        }
+        ctx.Config.PermissionBaseline = permDiff.CurrentSnapshot;
+
         var desiredCustomIds = new HashSet<string>(
             (ctx.Config.CustomBlueprintPermissions ?? new List<CustomResourcePermission>())
                 .Select(p => p.ResourceAppId),
             StringComparer.OrdinalIgnoreCase);
         await PermissionsSubcommand.RemoveStaleCustomPermissionsAsync(
-            ctx.Logger, ctx.GraphApiService, ctx.BlueprintService, ctx.Config, desiredCustomIds, ctx.CancellationToken);
+            ctx.Logger, ctx.GraphApiService, ctx.BlueprintService, ctx.Config, desiredCustomIds, ctx.CancellationToken,
+            approvedMcpAudiences: manifestSnapshot.ScopesByAudience.Keys);
 
-        var mcpManifestPath = Path.Combine(
-            ctx.Config.DeploymentProjectPath ?? string.Empty,
-            McpConstants.ToolingManifestFileName);
-        var mcpResourceAppId = ConfigConstants.GetAgent365ToolsResourceAppId(ctx.Config.Environment);
-        var scopesByAudience = await ManifestHelper.GetScopesByAudienceAsync(mcpManifestPath, excludeLegacyAtg: false, resolvedAtgAppId: mcpResourceAppId);
-        var serverNamesByAudience = await ManifestHelper.GetServerNamesByAudienceAsync(mcpManifestPath, mcpResourceAppId);
+        // Reuse the exact approved in-memory manifest snapshot so concurrent disk edits cannot inject unapproved scopes.
+        var scopesByAudience = manifestSnapshot.ScopesByAudience;
+        var serverNamesByAudience = manifestSnapshot.ServerNamesByAudience;
         // V1-compatible: extract ATG scopes for consent URL helpers (empty for V2-only manifests)
         var mcpScopes = scopesByAudience.TryGetValue(mcpResourceAppId, out var atgScopes) ? atgScopes : Array.Empty<string>();
 
@@ -1175,7 +1261,7 @@ internal static class AllSubcommand
             staticFields["agentBlueprintSignInAudience"] = config.AgentBlueprintSignInAudience;
 
         var json = JsonSerializer.Serialize(staticFields, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(path, json);
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(path, json, logger);
         logger.LogDebug("Wrote bootstrap config to {Path}", path);
     }
 
@@ -1228,6 +1314,7 @@ internal static class AllSubcommand
 
         var configBackup = configPath + ".bak." + timestamp;
         File.Move(configPath, configBackup);
+        FileSecurityHelper.RestrictFilePermissions(configBackup, logger);
         logger.LogDebug("Backed up: {File}", Path.GetFileName(configBackup));
 
         var generatedPath = Path.Combine(configDir, "a365.generated.config.json");
@@ -1235,6 +1322,7 @@ internal static class AllSubcommand
         {
             var generatedBackup = generatedPath + ".bak." + timestamp;
             File.Move(generatedPath, generatedBackup);
+            FileSecurityHelper.RestrictFilePermissions(generatedBackup, logger);
             logger.LogDebug("Backed up: {File}", Path.GetFileName(generatedBackup));
         }
     }

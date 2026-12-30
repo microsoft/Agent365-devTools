@@ -75,6 +75,7 @@ public sealed class A365CreateInstanceRunner
         JsonObject instance = new JsonObject();
         if (File.Exists(generatedConfigPath))
         {
+            FileSecurityHelper.WarnIfOverlyPermissive(generatedConfigPath, _logger);
             try
             {
                 instance = JsonNode.Parse(await File.ReadAllTextAsync(generatedConfigPath, cancellationToken))!.AsObject();
@@ -109,23 +110,30 @@ public sealed class A365CreateInstanceRunner
             return false;
         }
 
-        var agentBlueprintClientSecret = instance.TryGetPropertyValue("agentBlueprintClientSecret", out var secretNode)
+        var storedSecret = instance.TryGetPropertyValue("agentBlueprintClientSecret", out var secretNode)
             ? secretNode?.GetValue<string>()
             : null;
 
         // Check if secret is protected (encrypted)
-        var isProtected = instance.TryGetPropertyValue("agentBlueprintClientSecretProtected", out var protectedNode)
+        var isProtected = (instance.TryGetPropertyValue("agentBlueprintClientSecretProtected", out var protectedNode)
             ? protectedNode?.GetValue<bool>() ?? false
-            : false;
+            : false) || SecretProtectionHelper.IsProtectedEnvelope(storedSecret);
 
-        // Decrypt the secret if it was encrypted
-        if (!string.IsNullOrWhiteSpace(agentBlueprintClientSecret) && isProtected)
+        // Decrypt the secret into a local plaintext variable for runtime Graph calls; never write plaintext back to disk.
+        var agentBlueprintClientSecret = storedSecret;
+        if (!string.IsNullOrWhiteSpace(storedSecret) && isProtected)
         {
-            agentBlueprintClientSecret = Microsoft.Agents.A365.DevTools.Cli.Helpers.SecretProtectionHelper.UnprotectSecret(
-                agentBlueprintClientSecret, 
-                isProtected, 
+            agentBlueprintClientSecret = SecretProtectionHelper.UnprotectSecret(
+                storedSecret,
+                isProtected,
                 _logger);
             _logger.LogInformation("Decrypted agent blueprint client secret");
+        }
+        else if (!string.IsNullOrWhiteSpace(storedSecret))
+        {
+            _logger.LogWarning("Encrypting unprotected blueprint client secret in '{Path}'.", generatedConfigPath);
+            storedSecret = SecretProtectionHelper.ProtectSecret(storedSecret, _logger);
+            isProtected = !string.Equals(storedSecret, agentBlueprintClientSecret, StringComparison.Ordinal);
         }
 
         if (string.IsNullOrWhiteSpace(agentBlueprintClientSecret))
@@ -133,10 +141,14 @@ public sealed class A365CreateInstanceRunner
             _logger.LogWarning("agentBlueprintClientSecret missing; downstream token exchange may fail");
         }
 
-        // Persist core blueprint data
+        // Persist core blueprint data with protected secret
         SetInstanceField(instance, "tenantId", tenantId);
         SetInstanceField(instance, "agentBlueprintId", agentBlueprintId);
-        SetInstanceField(instance, "agentBlueprintClientSecret", agentBlueprintClientSecret);
+        SetInstanceField(instance, "agentBlueprintClientSecret", storedSecret);
+        if (!string.IsNullOrWhiteSpace(storedSecret))
+        {
+            instance["agentBlueprintClientSecretProtected"] = isProtected;
+        }
 
         // Get environment (test/preprod/prod) for endpoint configuration
         var environment = GetConfig("environment");
@@ -1024,15 +1036,19 @@ public sealed class A365CreateInstanceRunner
         }
 
         instance[name] = value;
-        _logger.LogInformation("Added/Updated field {Name} = {Value}", name, value);
+        var isSensitive = name.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                          name.Contains("key", StringComparison.OrdinalIgnoreCase) ||
+                          name.Contains("password", StringComparison.OrdinalIgnoreCase);
+        _logger.LogInformation("Added/Updated field {Name} = {Value}", name, isSensitive ? "[REDACTED]" : value);
     }
 
     private async Task SaveInstanceAsync(string path, JsonObject instance, CancellationToken cancellationToken)
     {
-        await File.WriteAllTextAsync(
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(
             path,
             instance.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
-            cancellationToken);
+            _logger,
+            cancellationToken: cancellationToken);
         _logger.LogInformation("Saved instance state to {Path}", path);
     }
 

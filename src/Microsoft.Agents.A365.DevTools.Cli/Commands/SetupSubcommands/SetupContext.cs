@@ -110,6 +110,9 @@ internal sealed class SetupContext
     public bool ObservabilityPermissionsEffectivelySkipped =>
         SkipObservabilityPermissions && !SetupHelpers.CustomPermissionsRequestObservability(Config);
 
+    /// <summary>When true, newly added permission scopes are approved without an interactive prompt.</summary>
+    public bool ApprovePermissionChanges { get; }
+
     /// <summary>
     /// Overrides the az CLI login hint resolver used during blueprint creation.
     /// Null in production — injected as a no-op in tests to avoid spawning 'az account show'.
@@ -165,7 +168,8 @@ internal sealed class SetupContext
         bool skipSpProvisioning = false,
         string? messagingEndpointOverride = null,
         bool nonInteractive = false,
-        bool skipObservabilityPermissions = false)
+        bool skipObservabilityPermissions = false,
+        bool approvePermissionChanges = false)
     {
         Config = config;
         Results = results;
@@ -184,6 +188,7 @@ internal sealed class SetupContext
         SkipSpProvisioning = skipSpProvisioning;
         NonInteractive = nonInteractive;
         SkipObservabilityPermissions = skipObservabilityPermissions;
+        ApprovePermissionChanges = approvePermissionChanges;
         ConfigService = configService;
         Executor = executor;
         BackendConfigurator = backendConfigurator;

@@ -149,7 +149,7 @@ public static class FileHelper
             ? baseDir 
             : Path.Combine(baseDir, subdirectory);
         
-        Directory.CreateDirectory(targetDir);
+        FileSecurityHelper.EnsureRestrictedDirectory(targetDir);
         return targetDir;
     }
 }

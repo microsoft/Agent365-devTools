@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 using Microsoft.Agents.A365.DevTools.Cli.Models;
 using Microsoft.Extensions.Logging;
 
@@ -53,6 +54,12 @@ public class McpServerPermissionService
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serverName);
+
+        if (!PermissionIntegrityHelper.IsValidServerName(serverName))
+        {
+            _logger.LogError("Invalid MCP server name '{ServerName}'.", serverName);
+            return null;
+        }
 
         var displayName = McpConstants.BuildByoAppDisplayName(serverName);
 

@@ -353,6 +353,9 @@ internal static class NonDwBlueprintSetupOrchestrator
                 ctx.Results.PrerequisitesSkipped = ctx.SkipRequirements;
                 ctx.Results.InfrastructureSkipped = true;
 
+                // Validate permission definition files before any requirement auto-fixes, consent grants, or Entra resource creation.
+                await AllSubcommand.ValidatePermissionManifestsPreFlightAsync(ctx);
+
                 // Step 1: Requirements validation
                 if (!ctx.SkipRequirements)
                 {

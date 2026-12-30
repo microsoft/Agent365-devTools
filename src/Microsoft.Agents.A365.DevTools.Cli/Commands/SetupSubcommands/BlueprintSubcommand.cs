@@ -80,6 +80,11 @@ internal class BlueprintCreationResult
     /// Non-null indicates a tenant administrator must complete consent at this URL.
     /// </summary>
     public string? AdminConsentUrl { get; set; }
+
+    /// <summary>
+    /// True when custom blueprint permission reconciliation failed or was aborted (e.g. unapproved expansion).
+    /// </summary>
+    public bool CustomPermissionsFailed { get; set; }
 }
 
 /// <summary>
@@ -180,9 +185,10 @@ internal static class BlueprintSubcommand
             "--show-secret",
             description: "Display the stored blueprint client secret in plaintext.\n" +
                          "No setup steps are performed.\n" +
-                         "On Windows, requires the same machine and user account that ran setup.");
+                         "Requires the same machine and user account that ran setup.");
 
         var blueprintAudienceOption = SetupHelpers.CreateBlueprintAudienceOption();
+        var approvePermissionChangesOption = SetupHelpers.CreateApprovePermissionChangesOption();
 
         command.AddOption(agentNameOption);
         command.AddOption(tenantIdOption);
@@ -196,6 +202,7 @@ internal static class BlueprintSubcommand
         command.AddOption(m365Option);
         command.AddOption(showSecretOption);
         command.AddOption(blueprintAudienceOption);
+        command.AddOption(approvePermissionChangesOption);
 
         command.SetHandler(async (System.CommandLine.Invocation.InvocationContext context) =>
         {
@@ -207,6 +214,7 @@ internal static class BlueprintSubcommand
             var skipEndpointRegistration = context.ParseResult.GetValueForOption(skipEndpointRegistrationOption);
             var endpointOnly = context.ParseResult.GetValueForOption(endpointOnlyOption);
             var updateEndpoint = context.ParseResult.GetValueForOption(updateEndpointOption);
+            var approvePermissionChanges = context.ParseResult.GetValueForOption(approvePermissionChangesOption);
             // Distinguish "option omitted" from "explicitly passed empty" — the latter is a hard error,
             // not silently treated as omitted (which would later no-op or fall back to config).
             var messagingEndpointSpecified = context.ParseResult.CommandResult.FindResultFor(messagingEndpointOption) != null;
@@ -234,10 +242,12 @@ internal static class BlueprintSubcommand
                 {
                     try
                     {
+                        FileSecurityHelper.WarnIfOverlyPermissive(generatedConfigPath, logger);
                         var json = await File.ReadAllTextAsync(generatedConfigPath);
                         var node = JsonNode.Parse(json)?.AsObject();
                         storedSecret = node?["agentBlueprintClientSecret"]?.GetValue<string>();
-                        storedIsProtected = node?["agentBlueprintClientSecretProtected"]?.GetValue<bool>() ?? false;
+                        storedIsProtected = (node?["agentBlueprintClientSecretProtected"]?.GetValue<bool>() ?? false)
+                            || SecretProtectionHelper.IsProtectedEnvelope(storedSecret);
                     }
                     catch (Exception ex)
                     {
@@ -259,17 +269,19 @@ internal static class BlueprintSubcommand
 
                 var plaintext = Helpers.SecretProtectionHelper.UnprotectSecret(storedSecret, storedIsProtected, logger);
 
-                // If the secret was stored as DPAPI-protected but the result equals the input,
-                // decryption did not succeed (non-Windows host, different machine/user, or DPAPI error).
+                // If the secret was stored as protected but the result equals the input,
+                // decryption did not succeed (different machine/user, missing keyring/key file, or corrupt blob).
                 // Print an error rather than writing the encrypted blob to the terminal.
                 if (storedIsProtected && string.Equals(plaintext, storedSecret, StringComparison.Ordinal))
                 {
                     logger.LogError("Cannot decrypt the stored blueprint client secret.");
                     logger.LogInformation("");
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                        logger.LogInformation("The secret was encrypted for a different Windows user account or machine.");
-                    else
+                    if (OperatingSystem.IsWindows())
+                        logger.LogInformation("The secret was encrypted for a different user account, machine, or platform.");
+                    else if (!SecretProtectionHelper.IsProtectedEnvelope(storedSecret))
                         logger.LogInformation("The secret was encrypted with Windows DPAPI and cannot be decrypted on this platform.");
+                    else
+                        logger.LogInformation("The encryption key was not found in the OS credential store or local key file for this user account.");
                     logger.LogInformation("To generate a new client secret, run:");
                     logger.LogInformation("  a365 setup blueprint --agent-name <name>");
                     context.ExitCode = 1;
@@ -459,7 +471,7 @@ internal static class BlueprintSubcommand
             }
 
             // Normal blueprint creation (with optional endpoint skipping)
-            await CreateBlueprintImplementationAsync(
+            var blueprintCreationResult = await CreateBlueprintImplementationAsync(
                 setupConfig,
                 config,
                 executor,
@@ -478,13 +490,27 @@ internal static class BlueprintSubcommand
                 correlationId: correlationId,
                 confirmationProvider: confirmationProvider,
                 isM365: isM365,
-                options: new BlueprintCreationOptions(SignInAudience: blueprintAudienceFlag)
+                options: new BlueprintCreationOptions(SignInAudience: blueprintAudienceFlag),
+                approvePermissionChanges: approvePermissionChanges,
+                isBootstrap: !string.IsNullOrWhiteSpace(agentName)
                 );
+            if (ShouldFailBlueprintExitCode(blueprintCreationResult))
+            {
+                context.ExitCode = 1;
+            }
 
         });
 
         return command;
     }
+
+    internal static bool ShouldFailBlueprintExitCode(BlueprintCreationResult result) =>
+        !result.BlueprintCreated ||
+        result.CustomPermissionsFailed ||
+        result.GraphInheritablePermissionsFailed ||
+        !result.GraphPermissionsConfigured ||
+        !string.IsNullOrWhiteSpace(result.AdminConsentUrl) ||
+        result.ClientSecretManualActionRequired;
 
     /// <summary>
     /// Validates that mutually exclusive command options are not used together.
@@ -547,7 +573,9 @@ internal static class BlueprintSubcommand
         BlueprintCreationOptions? options = null,
         Func<Task<string?>>? loginHintResolver = null,
         IConfirmationProvider? confirmationProvider = null,
-        bool isM365 = false)
+        bool isM365 = false,
+        bool approvePermissionChanges = false,
+        bool isBootstrap = false)
     {
         logger.LogInformation("");
         logger.LogInformation("Creating agent blueprint...");
@@ -693,7 +721,21 @@ internal static class BlueprintSubcommand
             setupConfig.BotMessagingEndpoint = derivedMessagingEndpoint;
         }
 
-        await File.WriteAllTextAsync(generatedConfigPath, generatedConfig.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), cancellationToken);
+        if (setupConfig.PermissionBaseline is not null && generatedConfig["permissionBaseline"] is null)
+        {
+            generatedConfig["permissionBaseline"] = JsonSerializer.SerializeToNode(
+                setupConfig.PermissionBaseline,
+                new JsonSerializerOptions
+                {
+                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+                });
+        }
+
+        await FileSecurityHelper.WriteAllTextRestrictedAsync(
+            generatedConfigPath,
+            generatedConfig.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
+            logger,
+            cancellationToken: cancellationToken);
 
         // ========================================================================
         // Phase 2.5: Create Client Secret (logging handled by method)
@@ -766,9 +808,10 @@ internal static class BlueprintSubcommand
         // Always run (even when config is empty) so that permissions removed from config are
         // also removed from Azure AD.
         // (When isSetupAll, AllSubcommand handles this at Step 5 — do not apply twice.)
+        var customPermissionsFailed = false;
         if (!isSetupAll)
         {
-            await PermissionsSubcommand.ConfigureCustomPermissionsAsync(
+            var customOk = await PermissionsSubcommand.ConfigureCustomPermissionsAsync(
                 config.FullName,
                 logger,
                 configService,
@@ -777,7 +820,11 @@ internal static class BlueprintSubcommand
                 blueprintService,
                 setupConfig,
                 isSetupAll: false,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken,
+                confirmationProvider: confirmationProvider,
+                approvePermissionChanges: approvePermissionChanges,
+                isBootstrap: isBootstrap);
+            customPermissionsFailed = !customOk;
         }
 
         if (!isSetupAll)
@@ -822,7 +869,8 @@ internal static class BlueprintSubcommand
             GraphInheritablePermissionsError = blueprintResult.graphInheritablePermissionsError,
             FederatedCredentialConfigured = blueprintResult.ficConfigured,
             FederatedCredentialError = blueprintResult.ficError,
-            AdminConsentUrl = blueprintResult.adminConsentUrl
+            AdminConsentUrl = blueprintResult.adminConsentUrl,
+            CustomPermissionsFailed = customPermissionsFailed
         };
     }
 
@@ -862,9 +910,10 @@ internal static class BlueprintSubcommand
 
         setupConfig.AgentBlueprintClientSecret = storedSecret;
         setupConfig.AgentBlueprintClientSecretProtected =
-            generatedConfig["agentBlueprintClientSecretProtected"] is JsonValue protectedNode &&
-            protectedNode.TryGetValue<bool>(out var isProtected) &&
-            isProtected;
+            (generatedConfig["agentBlueprintClientSecretProtected"] is JsonValue protectedNode &&
+             protectedNode.TryGetValue<bool>(out var isProtected) &&
+             isProtected)
+            || SecretProtectionHelper.IsProtectedEnvelope(storedSecret);
         logger.LogDebug("Loaded the existing blueprint client secret from generated configuration.");
     }
 
@@ -2228,6 +2277,21 @@ internal static class BlueprintSubcommand
         using var clientSecretScope = logger.Indent();
         try
         {
+            // Verify local secret protection before mutating Entra via addPassword so key-store errors never orphan a credential.
+            try
+            {
+                SecretProtectionHelper.EnsureProtectionReady(logger);
+            }
+            catch (Exception preflightEx)
+            {
+                logger.LogError(
+                    preflightEx,
+                    "Local secret protection is unavailable ({Message}). Aborting client secret creation before modifying Entra ID.",
+                    preflightEx.Message);
+                logger.LogWarning("Verify local credential storage (HOME/XDG_CONFIG_HOME or OS credential store) and re-run 'a365 setup blueprint'.");
+                return false;
+            }
+
             // No pre-flight owner check: right after creation the owner edge hasn't replicated, so a
             // one-shot check false-negatives. addPassword below retries that lag; a genuine non-owner
             // surfaces as Authorization_RequestDenied in the catch, with guidance there.
@@ -2276,11 +2340,12 @@ internal static class BlueprintSubcommand
             // may not yet recognize the caller as owner when addPassword is called immediately after
             // creation). Do NOT retry on Authorization_RequestDenied (permanent permission failure).
             var retryHelper = new RetryHelper(logger);
-            var passwordResponse = await retryHelper.ExecuteWithRetryAsync(
-                async token => await httpClient.PostAsync(
-                    addPasswordUrl,
-                    new StringContent(secretBodyJson, System.Text.Encoding.UTF8, "application/json"),
-                    token),
+            using var passwordResponse = await retryHelper.ExecuteWithRetryAsync(
+                async token =>
+                {
+                    using var content = new StringContent(secretBodyJson, System.Text.Encoding.UTF8, "application/json");
+                    return await httpClient.PostAsync(addPasswordUrl, content, token);
+                },
                 async (response, token) =>
                 {
                     if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -2319,17 +2384,46 @@ internal static class BlueprintSubcommand
             }
 
             var secretText = secretTextNode.GetValue<string>(); // lgtm[cs/cleartext-storage-of-sensitive-information] - immediately protected by ProtectSecret below
-            var protectedSecret = Microsoft.Agents.A365.DevTools.Cli.Helpers.SecretProtectionHelper.ProtectSecret(secretText, logger);
 
-            var isProtected = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-            setupConfig.AgentBlueprintClientSecret = protectedSecret;
-            setupConfig.AgentBlueprintClientSecretProtected = isProtected;
+            string protectedSecret;
+            bool isProtected;
+            try
+            {
+                protectedSecret = SecretProtectionHelper.ProtectSecret(secretText, logger);
+                isProtected = !string.Equals(protectedSecret, secretText, StringComparison.Ordinal);
+                setupConfig.AgentBlueprintClientSecret = protectedSecret;
+                setupConfig.AgentBlueprintClientSecretProtected = isProtected;
 
-            // Save to the explicit path so the write always lands in the same file that the
-            // generatedConfig JsonObject write above targeted - prevents a path divergence on
-            // macOS where Environment.CurrentDirectory (getcwd, symlink-resolved) can differ
-            // from config.DirectoryName (unresolved) when a symlink is in the path.
-            await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+                // Save to the explicit path so the write always lands in the same file that the
+                // generatedConfig JsonObject write above targeted - prevents a path divergence on
+                // macOS where Environment.CurrentDirectory (getcwd, symlink-resolved) can differ
+                // from config.DirectoryName (unresolved) when a symlink is in the path.
+                await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+            }
+            catch (Exception persistEx)
+            {
+                // The credential already exists in Entra ID; display it once to stdout and surface recovery steps so it is not orphaned.
+                setupConfig.AgentBlueprintClientSecret = null;
+                setupConfig.AgentBlueprintClientSecretProtected = false;
+                try
+                {
+                    await configService.SaveStateAsync(setupConfig, generatedConfigPath);
+                }
+                catch (Exception fallbackSaveEx)
+                {
+                    logger.LogDebug(fallbackSaveEx, "Could not save non-secret state after secret protection failure.");
+                }
+
+                logger.LogError(
+                    persistEx,
+                    "A client secret was created in Entra ID, but local secret protection or saving failed: {Message}",
+                    persistEx.Message);
+                Console.WriteLine($"        Blueprint client secret: {secretText}");
+                logger.LogWarning("Copy this secret now or delete the newly created credential in Entra ID so it is not left orphaned:");
+                logger.LogWarning("  https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Credentials/appId/{AppId}", blueprintAppId);
+                logger.LogWarning("After fixing local secret storage, store the secret or re-run 'a365 setup blueprint'.");
+                return false;
+            }
 
             logger.LogInformation("Client secret created successfully!");
             // Console.WriteLine bypasses the log formatter's indent scope (the secret is never written
@@ -2338,7 +2432,7 @@ internal static class BlueprintSubcommand
             logger.LogDebug("Blueprint client secret: [displayed to terminal]");
             logger.LogWarning("Copy this value now — it will not be shown again automatically.");
             if (isProtected)
-                logger.LogWarning("To retrieve it later, run 'a365 setup blueprint --show-secret' from the same folder, Windows machine, and user account.");
+                logger.LogWarning("To retrieve it later, run 'a365 setup blueprint --show-secret' from the same folder, machine, and user account.");
             else
                 logger.LogWarning("To retrieve it later, run 'a365 setup blueprint --show-secret' from the same folder.");
             logger.LogInformation("");

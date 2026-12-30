@@ -609,6 +609,12 @@ public class Agent365Config
     [JsonPropertyName("completedAt")]
     public DateTime? CompletedAt { get; set; }
 
+    /// <summary>
+    /// Persisted integrity hashes and permission snapshots for a365.config.json and ToolingManifest.json.
+    /// </summary>
+    [JsonPropertyName("permissionBaseline")]
+    public PermissionIntegrityBaseline? PermissionBaseline { get; set; }
+
     #endregion
 
     // ========================================================================
@@ -686,18 +692,21 @@ public class Agent365Config
         var config = GetGeneratedConfig() as Dictionary<string, object?>
             ?? throw new InvalidOperationException("GetGeneratedConfig must return Dictionary<string, object?>");
 
-        // Decrypt agentBlueprintClientSecret if protected
+        // Decrypt agentBlueprintClientSecret if protected or carrying an encrypted envelope prefix
         if (config.TryGetValue("agentBlueprintClientSecret", out var secretObj) &&
-            config.TryGetValue("agentBlueprintClientSecretProtected", out var protectedObj) &&
-            secretObj is string encryptedSecret &&
-            protectedObj is bool isProtected &&
-            isProtected)
+            secretObj is string encryptedSecret)
         {
-            var decryptedSecret = Helpers.SecretProtectionHelper.UnprotectSecret(
-                encryptedSecret,
-                isProtected,
-                logger);
-            config["agentBlueprintClientSecret"] = decryptedSecret;
+            var isProtected = config.TryGetValue("agentBlueprintClientSecretProtected", out var protectedObj) &&
+                              protectedObj is bool protectedFlag &&
+                              protectedFlag;
+            if (isProtected || Helpers.SecretProtectionHelper.IsProtectedEnvelope(encryptedSecret))
+            {
+                var decryptedSecret = Helpers.SecretProtectionHelper.UnprotectSecret(
+                    encryptedSecret,
+                    isProtected || Helpers.SecretProtectionHelper.IsProtectedEnvelope(encryptedSecret),
+                    logger);
+                config["agentBlueprintClientSecret"] = decryptedSecret;
+            }
         }
 
         return config;

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Text.Json.Serialization;
+using Microsoft.Agents.A365.DevTools.Cli.Helpers;
 
 namespace Microsoft.Agents.A365.DevTools.Cli.Models;
 
@@ -112,7 +113,22 @@ public class ToolingManifest
             var server = McpServers[i];
             if (!server.IsValid())
             {
-                errors.Add($"Server at index {i} is invalid: missing required fields");
+                errors.Add($"Server at index {i} is invalid: missing required fields or malformed scope/audience");
+            }
+
+            if (!string.IsNullOrWhiteSpace(server.Scope) &&
+                !string.Equals(server.Scope, "null", StringComparison.OrdinalIgnoreCase))
+            {
+                var invalidScopes = PermissionIntegrityHelper.FindInvalidScopeTokens(server.Scope);
+                if (invalidScopes.Count > 0)
+                {
+                    errors.Add($"Server at index {i} has invalid scope value(s): {string.Join(", ", invalidScopes)}");
+                }
+            }
+
+            if (!PermissionIntegrityHelper.IsValidAudience(server.Audience))
+            {
+                errors.Add($"Server at index {i} has an invalid audience value");
             }
         }
 

@@ -20,15 +20,18 @@ namespace Microsoft.Agents.A365.DevTools.Cli.Tests.Helpers;
 public class ProjectSettingsSyncHelperTests : IDisposable
 {
     private readonly string _tempRoot;
+    private readonly IDisposable _secretKeyScope;
 
     public ProjectSettingsSyncHelperTests()
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), "A365_ProjectSettingsSyncTests_" + Guid.NewGuid());
         Directory.CreateDirectory(_tempRoot);
+        _secretKeyScope = SecretProtectionHelper.UseTestFallbackKeyPath(Path.Combine(_tempRoot, "secret.key"));
     }
 
     public void Dispose()
     {
+        _secretKeyScope.Dispose();
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { /* ignore */ }
     }
 

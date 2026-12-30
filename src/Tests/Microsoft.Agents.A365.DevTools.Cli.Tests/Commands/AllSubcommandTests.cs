@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.CommandLine;
 using FluentAssertions;
 using Microsoft.Agents.A365.DevTools.Cli.Commands.SetupSubcommands;
 using Microsoft.Agents.A365.DevTools.Cli.Constants;
@@ -615,5 +616,69 @@ public class AllSubcommandTests : IDisposable
             because: "GetObservabilityApiAppId throws for ambiguous AzureUSGovernment, so it must be resolved only after an Observability custom entry is detected");
         act().Should().BeFalse(
             because: "non-Observability custom permissions must not opt back into Observability handling");
+    }
+
+    [Fact]
+    public async Task SetupAll_AiTeammatePath_InvalidToolingManifest_AbortsBeforeRequirementChecks()
+    {
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(manifestPath, """
+            {
+              "mcpServers": [
+                {
+                  "mcpServerName": "../invalid-server",
+                  "scope": "Bad\\Scope"
+                }
+              ]
+            }
+            """);
+
+        var config = new Agent365Config
+        {
+            AiTeammate = true,
+            TenantId = "11111111-1111-1111-1111-111111111111",
+            ClientAppId = "22222222-2222-2222-2222-222222222222",
+            AgentIdentityDisplayName = "Test AI Teammate",
+            AgentBlueprintDisplayName = "Test AI Teammate Blueprint",
+            DeploymentProjectPath = _tempDir
+        };
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        configService.LoadAsync(Arg.Any<string>(), Arg.Any<string>()).Returns(config);
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        var backendConfigurator = Substitute.For<ITeamsGraphBackendConfigurator>();
+        var authValidator = Substitute.For<AzureAuthValidator>(NullLogger<AzureAuthValidator>.Instance, executor);
+        var platformDetector = Substitute.ForPartsOf<PlatformDetector>(NullLogger<PlatformDetector>.Instance);
+        var graphService = Substitute.ForPartsOf<GraphApiService>();
+        var blueprintService = Substitute.ForPartsOf<AgentBlueprintService>(NullLogger<AgentBlueprintService>.Instance, graphService);
+        var blueprintLookupService = Substitute.ForPartsOf<BlueprintLookupService>(NullLogger<BlueprintLookupService>.Instance, graphService);
+        var federatedCredentialService = Substitute.ForPartsOf<FederatedCredentialService>(NullLogger<FederatedCredentialService>.Instance, graphService);
+        var clientAppValidator = Substitute.For<IClientAppValidator>();
+        var confirmationProvider = Substitute.For<IConfirmationProvider>();
+
+        var root = new RootCommand();
+        root.AddCommand(AllSubcommand.CreateCommand(
+            logger,
+            configService,
+            executor,
+            backendConfigurator,
+            authValidator,
+            platformDetector,
+            graphService,
+            blueprintService,
+            clientAppValidator,
+            blueprintLookupService,
+            federatedCredentialService,
+            confirmationProvider: confirmationProvider));
+
+        // System.CommandLine catches CleanExitException(1) thrown by ExceptionHandler.ExitWithCleanup(1).
+        var exitCode = await root.InvokeAsync(["all"]);
+
+        exitCode.Should().Be(1,
+            because: "an invalid ToolingManifest.json must fail setup on the AI Teammate path");
+        await authValidator.DidNotReceive().ValidateAuthenticationAsync(Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        await clientAppValidator.DidNotReceive().EnsureValidClientAppAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
     }
 }
