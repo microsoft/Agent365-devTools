@@ -289,9 +289,11 @@ class Program
 
         var isHelpOrVersion = args.Any(a => a is "--help" or "-h" or "--version");
         var isShowSecret = args.Any(a => a.Equals("--show-secret", StringComparison.Ordinal)
-            || a.StartsWith("--show-secret=", StringComparison.Ordinal));
+            || a.StartsWith("--show-secret=", StringComparison.Ordinal)
+            || a.StartsWith("--show-secret:", StringComparison.Ordinal));
         var isDryRun = args.Any(a => a.Equals("--dry-run", StringComparison.Ordinal)
-            || a.StartsWith("--dry-run=", StringComparison.Ordinal));
+            || a.StartsWith("--dry-run=", StringComparison.Ordinal)
+            || a.StartsWith("--dry-run:", StringComparison.Ordinal));
         return !isHelpOrVersion && !isShowSecret && !isDryRun;
     }
 

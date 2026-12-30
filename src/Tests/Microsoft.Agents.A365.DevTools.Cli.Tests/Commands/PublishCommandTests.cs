@@ -180,6 +180,10 @@ public class PublishCommandTests : IDisposable
                 because: "publish --dry-run must never mutate or back up a365.config.json");
             Program.ShouldRunStartupClientAppResolution(["publish", "--dry-run"]).Should().BeFalse(
                 because: "startup client-app repair must be suppressed when --dry-run is supplied");
+            Program.ShouldRunStartupClientAppResolution(["publish", "--dry-run=true"]).Should().BeFalse(
+                because: "startup client-app repair must be suppressed when --dry-run=true is supplied");
+            Program.ShouldRunStartupClientAppResolution(["publish", "--dry-run:true"]).Should().BeFalse(
+                because: "System.CommandLine accepts ':' as an option delimiter so --dry-run:true must also suppress startup repairs");
         }
         finally
         {
