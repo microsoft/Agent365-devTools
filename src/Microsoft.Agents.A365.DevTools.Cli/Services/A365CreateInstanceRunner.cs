@@ -109,6 +109,39 @@ public sealed class A365CreateInstanceRunner
             return false;
         }
 
+        // Get environment (test/preprod/prod) for endpoint configuration
+        var environment = GetConfig("environment");
+        if (string.IsNullOrWhiteSpace(environment))
+        {
+            environment = "preprod"; // default
+            _logger.LogInformation("Environment not specified in config, using default: {Env}", environment);
+        }
+        else
+        {
+            _logger.LogInformation("Using environment from config: {Env}", environment);
+        }
+
+        // Validate cloud endpoints before decrypting the stored client secret.
+        var configuredGraphBaseUrl = GetConfig("graphBaseUrl");
+        var configuredAuthorityHost = GetConfig("authorityHost");
+        try
+        {
+            ConfigConstants.EnsureUnambiguousEnvironment(environment);
+            var resolvedGraphBaseUrl = ConfigConstants.GetGraphBaseUrl(
+                environment,
+                string.IsNullOrWhiteSpace(configuredGraphBaseUrl) ? null : configuredGraphBaseUrl);
+            var resolvedAuthorityHost = ConfigConstants.GetAuthorityHost(
+                environment,
+                string.IsNullOrWhiteSpace(configuredAuthorityHost) ? null : configuredAuthorityHost);
+            _graphService.GraphBaseUrl = resolvedGraphBaseUrl;
+            _graphService.AuthorityHost = resolvedAuthorityHost;
+        }
+        catch (ArgumentException ex)
+        {
+            _logger.LogError(ex, "Invalid cloud configuration in {Path}: {Message}", configPath, ex.Message);
+            return false;
+        }
+
         var agentBlueprintClientSecret = instance.TryGetPropertyValue("agentBlueprintClientSecret", out var secretNode)
             ? secretNode?.GetValue<string>()
             : null;
@@ -137,38 +170,6 @@ public sealed class A365CreateInstanceRunner
         SetInstanceField(instance, "tenantId", tenantId);
         SetInstanceField(instance, "agentBlueprintId", agentBlueprintId);
         SetInstanceField(instance, "agentBlueprintClientSecret", agentBlueprintClientSecret);
-
-        // Get environment (test/preprod/prod) for endpoint configuration
-        var environment = GetConfig("environment");
-        if (string.IsNullOrWhiteSpace(environment))
-        {
-            environment = "preprod"; // default
-            _logger.LogInformation("Environment not specified in config, using default: {Env}", environment);
-        }
-        else
-        {
-            _logger.LogInformation("Using environment from config: {Env}", environment);
-        }
-
-        // Wire the sovereign/government cloud endpoints so all Graph calls and client-credential
-        // token acquisition target the correct national cloud (commercial by default).
-        var configuredGraphBaseUrl = GetConfig("graphBaseUrl");
-        var configuredAuthorityHost = GetConfig("authorityHost");
-        try
-        {
-            ConfigConstants.EnsureUnambiguousEnvironment(environment);
-            _graphService.GraphBaseUrl = ConfigConstants.GetGraphBaseUrl(
-                environment,
-                string.IsNullOrWhiteSpace(configuredGraphBaseUrl) ? null : configuredGraphBaseUrl);
-            _graphService.AuthorityHost = ConfigConstants.GetAuthorityHost(
-                environment,
-                string.IsNullOrWhiteSpace(configuredAuthorityHost) ? null : configuredAuthorityHost);
-        }
-        catch (ArgumentException ex)
-        {
-            _logger.LogError(ex, "Invalid cloud configuration in {Path}: {Message}", configPath, ex.Message);
-            return false;
-        }
 
         var configuredClientAppId = GetConfig("clientAppId");
         if (!string.IsNullOrWhiteSpace(configuredClientAppId))

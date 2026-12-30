@@ -376,7 +376,7 @@ public static class ConfigConstants
         {
             var allowedList = string.Join(", ", allowedHosts.OrderBy(h => h, StringComparer.Ordinal));
             throw new ArgumentException(
-                $"{settingName} host '{uri.Host}' is not an allowed Microsoft cloud host on port 443. " +
+                $"{settingName} '{uri.Host}' is not an allowed Microsoft cloud host on port 443. " +
                 $"Allowed hosts: {allowedList}.");
         }
 

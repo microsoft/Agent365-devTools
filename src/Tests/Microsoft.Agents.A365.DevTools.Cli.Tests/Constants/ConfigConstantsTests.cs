@@ -214,6 +214,11 @@ public class ConfigConstantsTests
     }
 
     [Theory]
+    [InlineData("http://graph.microsoft.com")]
+    [InlineData("https://user@graph.microsoft.com")]
+    [InlineData("https://graph.microsoft.com/v1.0")]
+    [InlineData("https://graph.microsoft.com?query=value")]
+    [InlineData("https://graph.microsoft.com/#fragment")]
     [InlineData("http://graph.example")]
     [InlineData("https://user@graph.example")]
     [InlineData("https://graph.example/path")]
@@ -223,7 +228,22 @@ public class ConfigConstantsTests
     {
         WithEnvironmentVariable("A365_GRAPH_BASE_URL_GCC_HIGH", null, () =>
             FluentActions.Invoking(() => ConfigConstants.GetGraphBaseUrl("gcc-high", value))
-                .Should().Throw<ArgumentException>());
+                .Should().Throw<ArgumentException>(
+                    because: "origin-only HTTPS validation must reject scheme, userinfo, path, query, and fragment components even on allowed Microsoft Graph hosts"));
+    }
+
+    [Theory]
+    [InlineData("http://login.microsoftonline.com")]
+    [InlineData("https://user@login.microsoftonline.com")]
+    [InlineData("https://login.microsoftonline.us/tenant")]
+    [InlineData("https://login.microsoftonline.us?query=value")]
+    [InlineData("https://login.microsoftonline.us/#fragment")]
+    public void AuthorityHost_RejectsValuesThatAreNotHttpsOrigins(string value)
+    {
+        WithEnvironmentVariable("A365_AUTHORITY_HOST_GCC_HIGH", null, () =>
+            FluentActions.Invoking(() => ConfigConstants.GetAuthorityHost("gcc-high", value))
+                .Should().Throw<ArgumentException>(
+                    because: "origin-only HTTPS validation must reject scheme, userinfo, path, query, and fragment components even on allowed Microsoft Entra ID hosts"));
     }
 
     private static void WithEnvironmentVariable(string name, string? value, Action assertion)

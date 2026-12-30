@@ -746,11 +746,11 @@ public class Agent365ConfigServiceTests : IDisposable
     [InlineData("https://127.0.0.1:8443", "https://graph.microsoft.com")]
     [InlineData("https://attacker.example", "https://graph.microsoft.com")]
     [InlineData("https://login.microsoftonline.com", "https://attacker.example")]
-    public async Task LoadAsync_WithUntrustedCloudEndpoint_ThrowsConfigurationValidationException(
+    public async Task LoadAsync_WithDisallowedCloudEndpoint_ThrowsConfigurationValidationException(
         string authorityHost,
         string graphBaseUrl)
     {
-        var configPath = Path.Combine(_testDirectory, "untrusted-cloud.config.json");
+        var configPath = Path.Combine(_testDirectory, "disallowed-cloud.config.json");
         await File.WriteAllTextAsync(
             configPath,
             $$"""
@@ -764,14 +764,14 @@ public class Agent365ConfigServiceTests : IDisposable
             }
             """);
 
-        var act = () => _service.LoadAsync(configPath, Path.Combine(_testDirectory, "untrusted-cloud.generated.json"));
+        var act = () => _service.LoadAsync(configPath, Path.Combine(_testDirectory, "disallowed-cloud.generated.json"));
 
         await act.Should().ThrowAsync<ConfigurationValidationException>(
             because: "version-controlled a365.config.json must not redirect authentication or Graph calls to non-Microsoft hosts");
     }
 
     [Fact]
-    public async Task TryResolveClientAppIdAsync_WithUntrustedAuthorityHost_DoesNotAlterGraphEndpointsOrQueryGraph()
+    public async Task TryResolveClientAppIdAsync_WithDisallowedAuthorityHost_DoesNotAlterGraphEndpointsOrQueryGraph()
     {
         const string tenantId = "12345678-1234-1234-1234-123456789012";
         var originalCwd = Environment.CurrentDirectory;
