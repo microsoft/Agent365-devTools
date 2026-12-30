@@ -1505,4 +1505,96 @@ public sealed class PermissionsSubcommandIntegrityExitCodeTests : IDisposable
         diff.CurrentSnapshot.ConfigFileSha256.Should().BeNull(
             because: "config file hashes from another tenant must not be carried forward");
     }
+
+    [Fact]
+    public async Task AllSubcommand_BuildPermissionSpecsAsync_ProtectsApprovedMcpAudienceEvenIfRemovedFromDiskDuringConfirmation()
+    {
+        const string tenantId = "12345678-1234-1234-1234-123456789012";
+        const string blueprintId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        const string blueprintSpId = "11111111-2222-3333-4444-555555555555";
+        const string approvedV2Audience = "22222222-3333-4444-5555-666666666666";
+
+        var configPath = Path.Combine(_tempDir, "a365.config.json");
+        var manifestPath = Path.Combine(_tempDir, "ToolingManifest.json");
+        await File.WriteAllTextAsync(configPath, "{}");
+        await File.WriteAllTextAsync(manifestPath, $$"""
+        {
+          "mcpServers": [
+            {
+              "mcpServerName": "mcp_ApprovedV2",
+              "scope": "McpServers.Approved.All",
+              "audience": "{{approvedV2Audience}}"
+            }
+          ]
+        }
+        """);
+
+        var config = new Agent365Config
+        {
+            TenantId = tenantId,
+            AgentBlueprintId = blueprintId,
+            AgentBlueprintServicePrincipalObjectId = blueprintSpId,
+            DeploymentProjectPath = _tempDir,
+            PermissionBaseline = new PermissionIntegrityBaseline
+            {
+                TenantId = tenantId,
+                KnownCustomPermissions = new Dictionary<string, List<string>>(),
+                KnownMcpPermissions = new Dictionary<string, List<string>>
+                {
+                    ["ea9ffc3e-8a23-4a7d-836d-234d7c7565c1"] = ["McpServersMetadata.Read.All"]
+                }
+            }
+        };
+
+        var confirmation = Substitute.For<IConfirmationProvider>();
+        confirmation.ConfirmAsync(Arg.Any<string>()).Returns(async _ =>
+        {
+            // Remove the approved V2 audience from disk while confirmation is open.
+            await File.WriteAllTextAsync(manifestPath, """{"mcpServers":[]}""");
+            return true;
+        });
+
+        var logger = Substitute.For<ILogger>();
+        var configService = Substitute.For<IConfigService>();
+        var executor = Substitute.For<CommandExecutor>(NullLogger<CommandExecutor>.Instance);
+        var authValidator = Substitute.For<AzureAuthValidator>(NullLogger<AzureAuthValidator>.Instance, executor);
+        var platformDetector = Substitute.ForPartsOf<PlatformDetector>(NullLogger<PlatformDetector>.Instance);
+        var backendConfigurator = Substitute.For<ITeamsGraphBackendConfigurator>();
+        var graphService = CreateUnverifiedAdminGraphService();
+        var blueprintService = CreateSucceedingBlueprintService(graphService);
+        blueprintService.ListInheritablePermissionsAsync(
+                tenantId, blueprintId, Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>())
+            .Returns([(approvedV2Audience, true, false)]);
+        var blueprintLookupService = Substitute.ForPartsOf<BlueprintLookupService>(NullLogger<BlueprintLookupService>.Instance, graphService);
+        var federatedCredentialService = Substitute.ForPartsOf<FederatedCredentialService>(NullLogger<FederatedCredentialService>.Instance, graphService);
+        var clientAppValidator = Substitute.For<IClientAppValidator>();
+
+        var ctx = new SetupContext(
+            config: config,
+            results: new SetupResults(),
+            logger: logger,
+            configFile: new FileInfo(configPath),
+            generatedConfigPath: Path.Combine(_tempDir, "a365.generated.config.json"),
+            correlationId: "approved-mcp-protect-test",
+            skipInfrastructure: true,
+            skipRequirements: true,
+            cancellationToken: CancellationToken.None,
+            configService: configService,
+            executor: executor,
+            backendConfigurator: backendConfigurator,
+            authValidator: authValidator,
+            platformDetector: platformDetector,
+            graphApiService: graphService,
+            blueprintService: blueprintService,
+            blueprintLookupService: blueprintLookupService,
+            federatedCredentialService: federatedCredentialService,
+            clientAppValidator: clientAppValidator,
+            confirmationProvider: confirmation,
+            nonInteractive: false);
+
+        await AllSubcommand.BuildPermissionSpecsAsync(ctx);
+
+        await blueprintService.DidNotReceive().RemoveInheritablePermissionsAsync(
+            tenantId, blueprintId, approvedV2Audience, Arg.Any<IEnumerable<string>?>(), Arg.Any<CancellationToken>());
+    }
 }

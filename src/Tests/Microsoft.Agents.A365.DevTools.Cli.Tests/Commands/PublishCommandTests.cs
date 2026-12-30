@@ -865,4 +865,19 @@ public class PublishCommandTests : IDisposable
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
         }
     }
+
+    [Fact]
+    public async Task PublishCommand_WithDryRunAndAgentName_DoesNotInvokeBootstrapResolver()
+    {
+        var resolver = Substitute.For<IBootstrapConfigResolver>();
+        var root = new RootCommand();
+        root.AddCommand(PublishCommand.CreateCommand(_logger, _configService, _manifestTemplateService, resolver));
+
+        var exitCode = await root.InvokeAsync(["publish", "--dry-run", "--agent-name", "NamedAgent"]);
+
+        exitCode.Should().Be(0,
+            because: "publish --dry-run --agent-name must fall back to the read-only generic preview cleanly");
+        await resolver.DidNotReceive().ResolveAsync(
+            Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<FileInfo>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
 }

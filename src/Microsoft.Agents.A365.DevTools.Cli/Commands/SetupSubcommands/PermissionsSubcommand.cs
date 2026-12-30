@@ -901,7 +901,8 @@ internal static class PermissionsSubcommand
         AgentBlueprintService blueprintService,
         Models.Agent365Config setupConfig,
         HashSet<string> desiredCustomIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IEnumerable<string>? approvedMcpAudiences = null)
     {
         // Resource app IDs owned by standard setup subcommands — never remove these
         var envAtgAppId = ConfigConstants.GetAgent365ToolsResourceAppId(setupConfig.Environment);
@@ -915,13 +916,20 @@ internal static class PermissionsSubcommand
             AuthenticationConstants.MicrosoftGraphResourceAppId,
         };
 
-        // Protect V2 MCP audience GUIDs — these are managed by 'setup permissions mcp',
-        // not by custom-permission reconciliation. Without this, re-running 'setup blueprint'
-        // would treat them as stale and remove them.
-        var manifestPath = Path.Combine(setupConfig.DeploymentProjectPath ?? string.Empty, McpConstants.ToolingManifestFileName);
-        var mcpAudiences = await ManifestHelper.GetScopesByAudienceAsync(manifestPath, resolvedAtgAppId: envAtgAppId);
-        foreach (var audienceId in mcpAudiences.Keys)
-            protectedIds.Add(audienceId);
+        // Protect V2 MCP audience GUIDs — reuse the approved in-memory snapshot when supplied so a
+        // concurrent edit to ToolingManifest.json cannot cause approved MCP permissions to be revoked.
+        if (approvedMcpAudiences is not null)
+        {
+            foreach (var audienceId in approvedMcpAudiences)
+                protectedIds.Add(audienceId);
+        }
+        else
+        {
+            var manifestPath = Path.Combine(setupConfig.DeploymentProjectPath ?? string.Empty, McpConstants.ToolingManifestFileName);
+            var mcpAudiences = await ManifestHelper.GetScopesByAudienceAsync(manifestPath, resolvedAtgAppId: envAtgAppId);
+            foreach (var audienceId in mcpAudiences.Keys)
+                protectedIds.Add(audienceId);
+        }
 
         // Must match RequiredPermissionGrantScopes exactly so the PowerShell token acquired
         // for inheritable permissions is reused (same cache key) rather than triggering

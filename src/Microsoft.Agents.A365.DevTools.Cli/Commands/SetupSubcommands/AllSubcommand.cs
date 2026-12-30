@@ -1148,7 +1148,8 @@ internal static class AllSubcommand
                 .Select(p => p.ResourceAppId),
             StringComparer.OrdinalIgnoreCase);
         await PermissionsSubcommand.RemoveStaleCustomPermissionsAsync(
-            ctx.Logger, ctx.GraphApiService, ctx.BlueprintService, ctx.Config, desiredCustomIds, ctx.CancellationToken);
+            ctx.Logger, ctx.GraphApiService, ctx.BlueprintService, ctx.Config, desiredCustomIds, ctx.CancellationToken,
+            approvedMcpAudiences: manifestSnapshot.ScopesByAudience.Keys);
 
         // Reuse the exact approved in-memory manifest snapshot so concurrent disk edits cannot inject unapproved scopes.
         var scopesByAudience = manifestSnapshot.ScopesByAudience;

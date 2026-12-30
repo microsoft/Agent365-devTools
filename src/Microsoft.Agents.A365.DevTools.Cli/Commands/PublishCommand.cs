@@ -118,8 +118,12 @@ public class PublishCommand
             Agent365Config? dryRunConfig = null;
             if (dryRun)
             {
-                dryRunConfig = await DryRunHelper.TryLoadConfigForDryRunAsync(
-                    agentName, tenantIdFlag, configFile, resolver, configService, isCleanupMode: true, ct);
+                // Never invoke the interactive bootstrap resolver during --dry-run (it can offer to provision a client app);
+                // named-agent dry runs fall back to the read-only generic preview.
+                dryRunConfig = string.IsNullOrWhiteSpace(agentName)
+                    ? await DryRunHelper.TryLoadConfigForDryRunAsync(
+                        agentName: null, tenantIdFlag, configFile, resolver, configService, isCleanupMode: true, ct)
+                    : null;
 
                 if (dryRunConfig is null)
                 {
