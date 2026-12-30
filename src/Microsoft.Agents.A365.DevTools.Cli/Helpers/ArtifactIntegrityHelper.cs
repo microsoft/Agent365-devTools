@@ -499,6 +499,20 @@ public static class ArtifactIntegrityHelper
                 }
             }
 
+            if (verifyFileChecksums)
+            {
+                // Treat newly added manifest source files absent from existing checksum metadata as unapproved modifications.
+                var recordedFiles = new HashSet<string>(metadata.Files.Keys, StringComparer.OrdinalIgnoreCase);
+                foreach (var sourceFileName in capturedFiles.Keys)
+                {
+                    if (!recordedFiles.Contains(sourceFileName) &&
+                        !result.ModifiedFiles.Contains(sourceFileName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        result.ModifiedFiles.Add(sourceFileName);
+                    }
+                }
+            }
+
             if (result.ModifiedFiles.Count > 0 || result.HasRequiredMissingFiles)
             {
                 result.IsValid = false;

@@ -358,6 +358,25 @@ public sealed class ArtifactIntegrityHelperTests : IDisposable
         afterVerify.IsValid.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task VerifyManifestIntegrityAsync_WhenNewSourceFileAddedNotInChecksums_FailsClosed()
+    {
+        const string blueprintId = "11111111-2222-3333-4444-555555555555";
+        _service.ExtractTemplates(_tempDir).Should().BeTrue();
+        File.Delete(Path.Combine(_tempDir, "color.png"));
+        (await _service.UpdateManifestIdentifiersAsync(_tempDir, blueprintId, "JsonOnly Agent")).Should().BeTrue();
+
+        // Add color.png after checksums were recorded without re-baselining.
+        await File.WriteAllBytesAsync(Path.Combine(_tempDir, "color.png"), [0x89, 0x50, 0x4E, 0x47, 0x01]);
+
+        var result = await ArtifactIntegrityHelper.VerifyManifestIntegrityAsync(_tempDir, expectedBlueprintId: blueprintId);
+        result.IsValid.Should().BeFalse(
+            because: "a newly added source artifact absent from existing checksum metadata must require approval before packaging");
+        result.ModifiedFiles.Should().Contain("color.png");
+        result.VerifiedFileContents.Should().BeEmpty(
+            because: "unverified artifacts must never populate VerifiedFileContents");
+    }
+
     private sealed class PostVerifyTamperingManifestTemplateService(
         ILogger<ManifestTemplateService> logger,
         string pathToTamper) : ManifestTemplateService(logger)
