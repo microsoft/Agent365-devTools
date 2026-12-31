@@ -40,22 +40,31 @@ internal record RawRegisterArgs(
 /// </summary>
 internal class RegisterCommandExecutor
 {
+    // Transient platform failure during managed identity setup; the service cleans up its own record, so a same-name retry is safe (#544).
+    internal const string TransientIdentityNotFoundMessage = "The requested identity was not found";
+
+    internal static readonly TimeSpan[] AddRetryDelays =
+        [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30)];
+
     private readonly ILogger _logger;
     private readonly IAgent365ToolingService _toolingService;
     private readonly GraphApiService? _graphApiService;
     private readonly RetryHelper _retryHelper;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
 
     internal RegisterCommandExecutor(
         ILogger logger,
         IAgent365ToolingService toolingService,
         GraphApiService? graphApiService,
-        RetryHelper? retryHelper = null)
+        RetryHelper? retryHelper = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _logger = logger;
         _toolingService = toolingService;
         _graphApiService = graphApiService;
         // Injectable so tests can supply a zero-delay RetryHelper (mirrors GraphApiService / ArmApiService).
         _retryHelper = retryHelper ?? new RetryHelper(logger, maxRetries: 5, baseDelaySeconds: 3);
+        _delay = delay ?? Task.Delay;
     }
 
     internal sealed record ResolvedInput
@@ -147,41 +156,10 @@ internal class RegisterCommandExecutor
 
         var addRequest = BuildRequest(input, apps);
 
-        AddMcpServerResponse? addResponse;
-        try
-        {
-            addResponse = await _toolingService.AddMcpServerAsync(addRequest);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError("Failed to register MCP server '{ServerName}': {Error}", input.ServerName, ex.Message);
-            _logger.LogDebug("Exception details: {Exception}", ex.ToString());
-            _logger.LogWarning("Entra app registrations were NOT rolled back. Delete them manually in the Azure portal if needed.");
-            return false;
-        }
-
+        var addResponse = await AddMcpServerWithRetryAsync(addRequest, ct);
         if (addResponse is null || !addResponse.IsSuccess)
         {
-            var errorMsg = addResponse?.Message ?? "No response received";
-
-            if (errorMsg.Contains("violates a database constraint", StringComparison.OrdinalIgnoreCase)
-                || errorMsg.Contains("delete the existing record", StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine();
-                var prevColor = Console.ForegroundColor;
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"ERROR: A server named '{input.ServerName}' already exists. Please choose a different name.");
-                Console.ForegroundColor = prevColor;
-                _logger.LogError("A server named '{ServerName}' already exists. Please choose a different name.", input.ServerName);
-                _logger.LogDebug("Raw server error: {Error}", errorMsg);
-            }
-            else
-            {
-                _logger.LogError("Failed to add MCP server {ServerName}: {Error}", input.ServerName, errorMsg);
-            }
-
-            _logger.LogWarning("Entra app registrations were NOT rolled back. Delete them manually in the Azure portal if needed.");
-            Console.WriteLine($"Entra app registrations were NOT rolled back. Delete them manually in the Azure portal if needed.");
+            await HandleAddFailureAsync(input.ServerName, apps, addResponse, tenantId);
             return false;
         }
 
@@ -191,6 +169,147 @@ internal class RegisterCommandExecutor
 
         DisplayResults(input, addResponse.Server?.RemoteMCPServerProxyRedirectUri, warnings);
         return true;
+    }
+
+    // Retries only the transient identity error; every other outcome is returned as-is (#544).
+    internal async Task<AddMcpServerResponse?> AddMcpServerWithRetryAsync(AddMcpServerRequest request, CancellationToken ct)
+    {
+        var maxAttempts = AddRetryDelays.Length + 1;
+        for (var attempt = 1; ; attempt++)
+        {
+            AddMcpServerResponse? response;
+            try
+            {
+                response = await _toolingService.AddMcpServerAsync(request, cancellationToken: ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug("Exception details: {Exception}", ex.ToString());
+                return new AddMcpServerResponse { Status = "Failed", Message = ex.Message, IsOutcomeUnknown = true };
+            }
+
+            if (response is null || response.IsSuccess || attempt >= maxAttempts || !IsTransientIdentityNotFound(response))
+            {
+                return response;
+            }
+
+            var delay = AddRetryDelays[attempt - 1];
+            _logger.LogWarning(
+                "Server registration hit a transient identity error (attempt {Attempt} of {MaxAttempts}, correlation ID {CorrelationId}). Retrying in {DelaySeconds} seconds...",
+                attempt, maxAttempts, response.CorrelationId ?? "<unknown>", (int)delay.TotalSeconds);
+
+            try
+            {
+                await _delay(delay, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning("Registration retry cancelled.");
+                return response;
+            }
+        }
+    }
+
+    private static bool IsTransientIdentityNotFound(AddMcpServerResponse response) =>
+        !response.IsOutcomeUnknown
+        && response.Message?.Contains(TransientIdentityNotFoundMessage, StringComparison.OrdinalIgnoreCase) == true;
+
+    private async Task HandleAddFailureAsync(string serverName, EntraAppSet apps, AddMcpServerResponse? response, string tenantId)
+    {
+        var errorMsg = response?.Message ?? "No response received";
+
+        if (errorMsg.Contains("violates a database constraint", StringComparison.OrdinalIgnoreCase)
+            || errorMsg.Contains("delete the existing record", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine();
+            var prevColor = Console.ForegroundColor;
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"ERROR: A server named '{serverName}' already exists. Please choose a different name.");
+            Console.ForegroundColor = prevColor;
+            _logger.LogError("A server named '{ServerName}' already exists. Please choose a different name.", serverName);
+            _logger.LogDebug("Raw server error: {Error}", errorMsg);
+        }
+        else
+        {
+            _logger.LogError("Failed to add MCP server {ServerName}: {Error}", serverName, errorMsg);
+        }
+
+        if (!string.IsNullOrWhiteSpace(response?.CorrelationId))
+        {
+            _logger.LogError("Correlation ID: {CorrelationId} (include it when contacting support)", response.CorrelationId);
+        }
+
+        // An unknown outcome means the server may hold the registration, so deleting its apps could break it.
+        if (response is null || response.IsOutcomeUnknown)
+        {
+            _logger.LogWarning(
+                "The registration outcome is unknown, so Entra app registrations were NOT rolled back. If the server is not registered, delete them manually: {Apps}",
+                string.Join(", ", GetCreatedApps(apps).Select(a => $"{a.Name} (appId {a.ClientId})")));
+            return;
+        }
+
+        await RollbackEntraAppsAsync(apps, tenantId);
+    }
+
+    // Best-effort, cancellation-independent cleanup; failures are reported but never replace the original error.
+    internal async Task RollbackEntraAppsAsync(EntraAppSet apps, string tenantId)
+    {
+        _logger.LogInformation("Rolling back Entra app registrations created by this command...");
+
+        var leftovers = new List<string>();
+        foreach (var app in GetCreatedApps(apps))
+        {
+            if (!await TryDeleteEntraAppAsync(tenantId, app.ObjectId, app.ClientId, app.Name))
+            {
+                leftovers.Add($"{app.Name} (appId {app.ClientId})");
+            }
+        }
+
+        if (leftovers.Count > 0)
+        {
+            _logger.LogWarning("Rollback incomplete. Delete these Entra app registrations manually: {Apps}", string.Join(", ", leftovers));
+        }
+    }
+
+    private static IEnumerable<(string Name, string? ClientId, string ObjectId)> GetCreatedApps(EntraAppSet apps)
+    {
+        if (!string.IsNullOrWhiteSpace(apps.PublicClientsObjectId))
+        {
+            yield return (apps.PublicClientsAppName, apps.PublicClientsClientId, apps.PublicClientsObjectId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(apps.RemoteProxyObjectId))
+        {
+            yield return (apps.RemoteProxyAppName, apps.RemoteProxyClientId, apps.RemoteProxyObjectId);
+        }
+
+        yield return (apps.A365AppName, apps.A365AppClientId, apps.A365AppObjectId);
+    }
+
+    private async Task<bool> TryDeleteEntraAppAsync(string tenantId, string objectId, string? clientId, string appName)
+    {
+        if (_graphApiService is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (await _graphApiService.DeleteEntraAppAsync(tenantId, objectId, CancellationToken.None))
+            {
+                _logger.LogInformation("Rolled back Entra app '{AppName}' (objectId {ObjectId})", appName, objectId);
+                return true;
+            }
+
+            _logger.LogError("Failed to delete Entra app '{AppName}' (clientId {ClientId}, objectId {ObjectId}).", appName, clientId ?? "<unknown>", objectId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError("Exception deleting Entra app '{AppName}' (clientId {ClientId}, objectId {ObjectId}): {Error}", appName, clientId ?? "<unknown>", objectId, ex.Message);
+            _logger.LogDebug("Exception details: {Exception}", ex.ToString());
+        }
+
+        return false;
     }
 
     internal async Task<ResolvedInput?> ResolveInputsAsync(RawRegisterArgs args)
@@ -629,7 +748,14 @@ internal class RegisterCommandExecutor
             var remoteProxyApp = await provisioner.CreateProxyAppAsync(
                 input.ServerName, tenantId, suffix: "RemoteProxy", roleDisplay: "Remote Proxy",
                 serviceTreeId: input.ServiceTreeId, lifetimeMonths: input.SecretLifetimeMonths);
-            if (remoteProxyApp == null) return null;
+            if (remoteProxyApp == null)
+            {
+                if (!await TryDeleteEntraAppAsync(tenantId, a365ProxyApp.ObjectId, a365ProxyApp.ClientId, a365ProxyApp.AppName))
+                {
+                    _logger.LogWarning("Delete Entra app '{AppName}' (appId {ClientId}) manually.", a365ProxyApp.AppName, a365ProxyApp.ClientId);
+                }
+                return null;
+            }
 
             remoteProxyClientId = remoteProxyApp.ClientId;
             remoteProxySecret = remoteProxyApp.Secret;
