@@ -39,6 +39,18 @@ public class AddMcpServerResponse
     /// </summary>
     [JsonIgnore]
     public bool IsSuccess => Status?.Equals("Success", StringComparison.OrdinalIgnoreCase) ?? false;
+
+    /// <summary>
+    /// Correlation ID of the add request, for support escalation. Set by the client, not the server payload.
+    /// </summary>
+    [JsonIgnore]
+    public string? CorrelationId { get; set; }
+
+    /// <summary>
+    /// True when the request failed without a definitive server answer (exception or timeout), so the server may have registered it.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsOutcomeUnknown { get; set; }
 }
 
 /// <summary>

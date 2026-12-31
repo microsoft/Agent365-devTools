@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `a365 setup all` and `a365 setup blueprint` can now create a single-tenant agent blueprint, for tenants whose app policy blocks multi-tenant apps, through `--blueprint-audience AzureADMyOrg` or the `agentBlueprintSignInAudience` config setting; multi-tenant remains the default (#543).
 
+### Fixed
+
+- `a365 develop-mcp register-external-mcp-server` now retries the transient "The requested identity was not found" service failure, removes the Entra app registrations it created when registration fails, and prints the correlation ID to share with support (#544).
+
 ## [3.0.0] - 2026-12-08
 
 ### Breaking Changes

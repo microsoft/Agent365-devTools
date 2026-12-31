@@ -759,11 +759,11 @@ public class Agent365ToolingService : IAgent365ToolingService
         if (string.IsNullOrWhiteSpace(request.ServerName))
             throw new ArgumentException("Server name cannot be null or empty", nameof(request.ServerName));
 
+        var correlationId = Internal.HttpClientFactory.GenerateCorrelationId();
+
         try
         {
             var endpointUrl = BuildAddMcpServerUrl(_environment);
-
-            var correlationId = Internal.HttpClientFactory.GenerateCorrelationId();
 
             _logger.LogDebug("Adding MCP server {ServerName} (CorrelationId: {CorrelationId})", request.ServerName, correlationId);
             _logger.LogDebug("Environment: {Env}", _environment);
@@ -804,7 +804,16 @@ public class Agent365ToolingService : IAgent365ToolingService
             {
                 // Try to extract error details from server response
                 var errorMessage = ExtractErrorMessage(responseContent) ?? $"Server returned {response.StatusCode}";
-                return new AddMcpServerResponse { Status = "Failed", Message = errorMessage };
+                var serverCorrelationId = response.Headers.TryGetValues(Internal.HttpClientFactory.CorrelationIdHeaderName, out var values)
+                    ? values.FirstOrDefault()
+                    : null;
+                return new AddMcpServerResponse
+                {
+                    Status = "Failed",
+                    Message = errorMessage,
+                    CorrelationId = string.IsNullOrWhiteSpace(serverCorrelationId) ? correlationId : serverCorrelationId,
+                    IsOutcomeUnknown = response.StatusCode is System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.GatewayTimeout,
+                };
             }
 
             if (string.IsNullOrWhiteSpace(responseContent))
@@ -828,7 +837,13 @@ public class Agent365ToolingService : IAgent365ToolingService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to add MCP server {ServerName}", request.ServerName);
-            return new AddMcpServerResponse { Status = "Failed", Message = "Failed to add MCP server. See logs for details." };
+            return new AddMcpServerResponse
+            {
+                Status = "Failed",
+                Message = "Failed to add MCP server. See logs for details.",
+                CorrelationId = correlationId,
+                IsOutcomeUnknown = true,
+            };
         }
     }
 
